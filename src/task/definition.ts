@@ -48,6 +48,8 @@ export interface TaskDefinition {
   readonly fallbackModels?: readonly string[];
   /** Run in a fresh git worktree of `cwd` (agents). */
   readonly worktree?: boolean;
+  /** Runs as root, outside the sandbox, as the exact command the owner approved with `frely task local approve <name> --root` (see root.ts). Part of the hash only when true. */
+  readonly root?: true;
   readonly schedule?: TaskSchedule;
   /** A resident service: restarted when it exits, no run timeout, never with a schedule (see keep-alive.ts). `stopped` is the owner's stop, kept across restarts and not part of the hash. */
   readonly keepAlive?: { readonly healthUrl?: string; readonly stopped?: boolean };
@@ -71,6 +73,7 @@ export interface TaskDefinitionInput {
   readonly model?: string;
   readonly fallbackModels?: readonly string[];
   readonly worktree?: boolean;
+  readonly root?: boolean;
   readonly keepAlive?: { readonly healthUrl?: string };
 }
 
@@ -84,12 +87,14 @@ export function isLoopbackUrl(text: string): boolean {
   try { const url = new URL(text); return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]") && url.username === "" && url.password === ""; } catch { return false; }
 }
 
-export function taskHash(definition: Pick<TaskDefinition, "runner" | "command" | "cwd" | "network" | "env" | "timeoutSec" | "model" | "fallbackModels" | "worktree"> & { keepAlive?: { healthUrl?: string } }): string {
+export function taskHash(definition: Pick<TaskDefinition, "runner" | "command" | "cwd" | "network" | "env" | "timeoutSec" | "model" | "fallbackModels" | "worktree"> & { keepAlive?: { healthUrl?: string }; root?: boolean }): string {
   const canonical = JSON.stringify({
     runner: definition.runner, command: definition.command, cwd: definition.cwd, network: [...definition.network].sort(),
     env: Object.fromEntries(Object.entries(definition.env).sort(([a], [b]) => a.localeCompare(b))), timeoutSec: definition.timeoutSec,
     model: definition.model ?? null, fallbackModels: definition.fallbackModels ?? [], worktree: definition.worktree ?? false,
     ...(definition.keepAlive ? { keepAlive: { healthUrl: definition.keepAlive.healthUrl ?? null } } : {}),
+    // Only when true, so the hash of every task that is not a root task stays what it was.
+    ...(definition.root ? { root: true } : {}),
   });
   return createHash("sha256").update(canonical).digest("hex");
 }
@@ -110,6 +115,15 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
   }
   if (input.keepAlive && runner !== "script") throw new Error("Only a script can be kept alive.");
   if (input.keepAlive?.healthUrl !== undefined && !isLoopbackUrl(input.keepAlive.healthUrl)) throw new Error("--health-url must be http://127.0.0.1:<port>/... or http://localhost:<port>/... (this computer only).");
+  if (input.root === true) {
+    if (runner !== "script") throw new Error("--root is only for a plain script command, not an agent.");
+    if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("--root is not supported on this system (macOS and Linux only).");
+    if (Object.keys(env).length > 0) throw new Error("--root cannot be combined with --env: a root task runs with a fixed environment.");
+    if (network.length > 0) throw new Error("--root cannot be combined with --net: a root task does not run in the sandbox, so site limits do not apply.");
+    if (input.model !== undefined || (input.fallbackModels?.length ?? 0) > 0) throw new Error("--root cannot be combined with --model or --fallback-model: a root task gets no model proxy.");
+    if (input.keepAlive) throw new Error("--root cannot be combined with --keep-alive.");
+    if (input.worktree === true) throw new Error("--root cannot be combined with a worktree.");
+  }
   const timeoutSec = input.keepAlive ? MAX_TIMEOUT_SEC : (input.timeoutSec ?? DEFAULT_TIMEOUT_SEC);
   if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC) throw new Error(`The timeout must be 1 to ${MAX_TIMEOUT_SEC} seconds.`);
   const stamp = now.toISOString();
@@ -119,6 +133,7 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
     ...(input.fallbackModels === undefined || input.fallbackModels.length === 0 ? {} : { fallbackModels: [...input.fallbackModels] }),
     ...(input.worktree === true ? { worktree: true } : {}),
     ...(input.keepAlive ? { keepAlive: { ...(input.keepAlive.healthUrl === undefined ? {} : { healthUrl: input.keepAlive.healthUrl }) } } : {}),
+    ...(input.root === true ? { root: true as const } : {}),
   };
   const hash = taskHash(core);
   // Approvals follow the sites: a site that stays keeps its approval.

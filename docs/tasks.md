@@ -3,10 +3,11 @@
 `frely task` defines commands that run on this computer, by hand or on a cron schedule, inside the Frely command sandbox.
 
 ```
-frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--cron "<m h dom mon dow>" [--tz <zone>]] [--replace] -- <command...>
+frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--cron "<m h dom mon dow>" [--tz <zone>]] [--replace] [--root] (-- <command...> | --command-file <path>)
 frely task local list | show <name> | remove <name>
 frely task local schedule <name> (--cron "<m h dom mon dow>" [--tz <zone>] | --pause | --resume | --clear)
 frely task local approve <name>
+frely task local approve <name> --root [--revoke]
 frely task local start <name> [--wait [--wait-sec <n>]]
 frely result list [<name>]                 # task runs and item calls share runs, result and cancel
 frely result [<runId>|--last] [--wait [--wait-sec <n>]]
@@ -44,6 +45,17 @@ Five cron fields in an IANA time zone (default: this computer's). When both day-
 - The sandbox lets a run reach only the sites you approved: the agent's own service (`api.openai.com`, `api.anthropic.com`, ...) is asked for through an approval link the first time (`frely task local approve <name>`; `frely agent run` asks by itself).
 - With `--agent` the task folder should be a git repository: the agent works in its own git worktree of it, so nothing is committed to your main branch or pushed. The result holds the agent's last answer and a short summary of the changes (`frely result`).
 - `frely doctor agent` checks which agents are installed. `frely agent setup <id>` gives an agent the Frely Skill.
+
+## Running a task as root (`--root`)
+
+`frely task local add <name> --root -- <command...>` (or `--command-file <path>`, which reads the command text from a file, up to 16 KiB; any task can use it) defines a task that runs as root on this computer, outside the sandbox, after the owner approves it. macOS and Linux only; only for a plain script: it cannot be combined with `--env`, `--net`, `--model`, `--keep-alive` or an agent.
+
+- **Approval.** `frely task local approve <name> --root`, run by the owner in a terminal on this computer (never inside the AI sandbox), prints the full text that will run as root and asks for `yes`. One privileged step then follows: the macOS administrator dialog, or `sudo` in the terminal on Linux. It writes a root-owned copy `<name>-<definition hash>.sh` (macOS `/Library/Application Support/Frely/root-tasks/`, Linux `/usr/local/lib/frely/root-tasks/`; the text travels inline, no file you can write is copied) and a sudoers rule `/etc/sudoers.d/frely-task-<name>` that lets your account run exactly that file, with no arguments and no password, checked with `visudo -cf` before it is moved into place. Approving again replaces the older copies.
+- **What the pin covers.** The command text, nothing it calls. Files the text runs from places you can write (your home folder, a task folder, `/tmp`) are not protected: whoever can change them can run code as root. Keep a root task's text to commands in root-owned places, or put the whole script in the command (`--command-file`).
+- **A run.** `sudo -n <pinned file>` with no arguments, in `/`, with a fixed environment (`PATH`, `LANG`, `HOME=/`, `TERM`), the usual timeout, log and run record. `$FRELY_TASK_INPUT` and the task's folder are not passed. If the pinned file for the current definition is missing (never approved, or the task changed) or sudo has no rule, the run fails and says to run the approve command. Schedules, `start` and the web controls work as for any task; none of them changes the definition, so the pin stays valid.
+- **Revoke.** `frely task local approve <name> --root --revoke` removes the copies and the sudoers rule. `remove` and `add --replace` leave an approval in place and say so.
+- **Not shared.** A root task cannot be shared as an A2A service: callers supply input.
+- `list` and `show` tell whether a task runs as root and whether its current version is approved; the web report only carries that it runs as root.
 
 ## Sharing a task as an A2A service
 

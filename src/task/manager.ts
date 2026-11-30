@@ -43,7 +43,9 @@ export async function startTask(name: string, options: { trigger?: TaskTrigger; 
   const trigger = options.trigger ?? "manual";
   const definition = await getDefinition(name);
   if (!definition) throw new TaskError("unknown_task", `No task named ${name}. See frely task local list.`);
-  if (!isSandboxDisabled()) {
+  // A root task runs through its pinned copy, not the sandbox, so the sandbox checks do not apply to it; callers' input never reaches root.
+  if (definition.root === true && options.input !== undefined) throw new TaskError("invalid", `${name} runs as root and takes no input.`);
+  if (definition.root !== true && !isSandboxDisabled()) {
     const reason = sandboxUnavailableReason();
     if (reason) throw new TaskError("sandbox_unavailable", `Tasks run on this computer only inside the Frely sandbox, and it cannot run here (${reason}). On Linux install bubblewrap, socat and ripgrep; Windows is not supported.`);
   }

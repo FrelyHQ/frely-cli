@@ -42,6 +42,7 @@ export function freeLoopbackPort(): Promise<number> {
 
 /** Why a definition may not be shared as it is (T3, T7); undefined when it may. */
 export async function shareRefusal(definition: TaskDefinition, options: Pick<ShareOptions, "chargeMyCredit" | "workspace">, providers = listLocalProviders): Promise<string | undefined> {
+  if (definition.root === true) return `${definition.name} runs as root and cannot be shared: callers supply its input, and nothing a caller sends may reach a root run.`;
   if (definition.model !== undefined && !options.chargeMyCredit) {
     const local = (await providers()).some((provider) => !provider.pending && provider.models.includes(definition.model!));
     if (!local) return `${definition.model} is not a model registered on this computer (frely provider add). Calls to it would use the Frely gateway and deduct model fees from your Credit. Share with --charge-my-credit if you accept that.`;
