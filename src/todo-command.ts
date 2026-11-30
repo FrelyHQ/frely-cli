@@ -82,7 +82,7 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
     const parsed = parseTodoArgs(rest, []);
     const todoId = parsed.positional[0];
     if (!todoId) throw new Error("Usage: frely task show <todoId> [--json]");
-    const result = await io.call("task.show", { todoId }) as { todo?: Todo; steps?: Step[] };
+    const result = await io.call("task.read", { todoId }) as { todo?: Todo; steps?: Step[] };
     emit(result, parsed.json, () => `${line(result.todo ?? {})}${result.todo?.description ? `${result.todo.description}\n` : ""}${(result.steps ?? []).map(stepLine).join("") || "  (no steps)\n"}`);
     return 0;
   }
@@ -90,7 +90,7 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
     const parsed = parseTodoArgs(rest, ["--description", "--step", "--device"]);
     const title = parsed.positional.join(" ").trim();
     if (!title) throw new Error("Usage: frely task add <title> [--description <text>] [--step <instruction> [--device <id>]]... [--json]");
-    const result = await io.call("task.add", { title, ...(one(parsed, "--description") ? { description: one(parsed, "--description") } : {}), ...(parsed.flags.has("--step") ? { steps: steps(parsed) } : {}) }) as { todo?: Todo };
+    const result = await io.call("task.create", { title, ...(one(parsed, "--description") ? { description: one(parsed, "--description") } : {}), ...(parsed.flags.has("--step") ? { steps: steps(parsed) } : {}) }) as { todo?: Todo };
     emit(result, parsed.json, () => `Created ${result.todo?.id}\n`);
     return 0;
   }
@@ -99,7 +99,7 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
     const todoId = parsed.positional[0];
     if (!todoId) throw new Error(action === "archive" ? "Usage: frely task archive <todoId>" : "Usage: frely task update <todoId> [--title <t>] [--description <t>] [--status open|in_progress|done|cancelled|archived]");
     const input: Record<string, unknown> = { todoId };
-    if (action === "archive") input.status = "archived";
+    if (action === "archive") { const archived = await io.call("task.delete", { todoId }) as { todo?: Todo }; emit(archived, parsed.json, () => `Deleted ${archived.todo?.id}\n`); return 0; }
     else {
       if (one(parsed, "--title") !== undefined) input.title = one(parsed, "--title");
       if (one(parsed, "--description") !== undefined) input.description = one(parsed, "--description");
@@ -115,7 +115,7 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
     const parsed = parseTodoArgs(rest, ["--step", "--device"]);
     const todoId = parsed.positional[0];
     if (!todoId) throw new Error("Usage: frely task plan <todoId> [--step <instruction> [--device <id>]]... [--json] (replaces the steps that have not started; no --step clears them)");
-    const result = await io.call("task.plan", { todoId, steps: steps(parsed) }) as { steps?: Step[] };
+    const result = await io.call("task.update", { todoId, steps: steps(parsed) }) as { steps?: Step[] };
     emit(result, parsed.json, () => (result.steps ?? []).map(stepLine).join("") || "  (no steps)\n");
     return 0;
   }
@@ -126,7 +126,11 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
       const [todoId, ...words] = parsed.positional;
       const instruction = words.join(" ").trim();
       if (!todoId || !instruction) throw new Error("Usage: frely task step add <todoId> <instruction> [--device <id>] [--json]");
-      const result = await io.call("task.step_add", { todoId, instruction, ...(one(parsed, "--device") ? { deviceId: one(parsed, "--device") } : {}), ...(one(parsed, "--executor") ? { executor: oneOf(AGENT_IDS, one(parsed, "--executor")!, "--executor") } : {}) }) as { steps?: Step[] };
+      // task.update replaces the steps that have not started, so appending one means sending the pending ones again with the new one last.
+      const current = await io.call("task.read", { todoId }) as { steps?: Array<{ status?: string; instruction?: string; deviceId?: string | null; executor?: string | null; scriptFiles?: string[] }> };
+      const kept = (current.steps ?? []).filter((step) => step.status === "pending").map((step) => ({ instruction: step.instruction, ...(step.deviceId ? { deviceId: step.deviceId } : {}), ...(step.executor === "script" ? { script: true, files: step.scriptFiles ?? [] } : step.executor ? { executor: step.executor } : {}) }));
+      const added = { instruction, ...(one(parsed, "--device") ? { deviceId: one(parsed, "--device") } : {}), ...(one(parsed, "--executor") ? { executor: oneOf(AGENT_IDS, one(parsed, "--executor")!, "--executor") } : {}) };
+      const result = await io.call("task.update", { todoId, steps: [...kept, added] }) as { steps?: Step[] };
       emit(result, parsed.json, () => (result.steps ?? []).map(stepLine).join(""));
       return 0;
     }
@@ -134,14 +138,14 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
       const parsed = parseTodoArgs(rest.slice(1), ["--instruction", "--device", "--executor", "--status", "--result"]);
       const [todoId, stepId] = parsed.positional;
       if (!todoId || !stepId) throw new Error("Usage: frely task step update <todoId> <stepId> [--instruction <t>] [--device <id>] [--executor <agent>] [--status pending|succeeded|failed|skipped|cancelled] [--result <text>] [--json]");
-      const input: Record<string, unknown> = { todoId, stepId };
+      const input: Record<string, unknown> = {};
       if (one(parsed, "--instruction") !== undefined) input.instruction = one(parsed, "--instruction");
       if (one(parsed, "--device") !== undefined) input.deviceId = one(parsed, "--device");
       if (one(parsed, "--status")) input.status = oneOf(TODO_STEP_STATUSES, one(parsed, "--status")!, "--status");
       if (one(parsed, "--result") !== undefined) input.resultSummary = one(parsed, "--result");
-      if (Object.keys(input).length === 2) throw new Error("Nothing to update: pass --instruction, --device, --executor, --status or --result.");
-      const result = await io.call("task.step_update", input) as { step?: Step };
-      emit(result, parsed.json, () => stepLine(result.step ?? {}));
+      if (Object.keys(input).length === 0) throw new Error("Nothing to update: pass --instruction, --device, --executor, --status or --result.");
+      const result = await io.call("task.update", { todoId, steps: [{ id: stepId, ...input }] }) as { steps?: Step[] };
+      emit(result, parsed.json, () => (result.steps ?? []).filter((step) => step.id === stepId).map(stepLine).join(""));
       return 0;
     }
     throw new Error("Usage: frely task step add|update");
@@ -152,8 +156,8 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
     const todoId = parsed.positional[0];
     const file = one(parsed, "--script"), deviceId = one(parsed, "--device"), every = Number(one(parsed, "--every"));
     if (!todoId || !file || !deviceId || !Number.isInteger(every)) throw new Error("Usage: frely task condition add <todoId> --script <file> --device <id> --every <minutes> [--json] (the script runs on that device in the sandbox, with no network and no credentials; exit code 0 means met)");
-    const result = await io.call("task.condition_add", { todoId, deviceId, script: await readFile(file, "utf8"), intervalMinutes: every }) as { condition?: { id?: string; nextCheckAt?: string | null } };
-    emit(result, parsed.json, () => `Added script condition ${result.condition?.id}. Approve device access for this task on the web so the script's hash is signed; an edited script needs that approval again.\n`);
+    const result = await io.call("task.update", { todoId, condition: { deviceId, script: await readFile(file, "utf8"), intervalMinutes: every } }) as { conditions?: Array<{ id?: string; type?: string }> };
+    emit(result, parsed.json, () => `Set the script condition ${result.conditions?.find((item) => item.type === "script")?.id ?? ""}. Approve device access for this task on the web so the script's hash is signed; an edited script needs that approval again.\n`);
     return 0;
   }
   if (action === "schedule") {
@@ -161,8 +165,8 @@ export async function runTodoCommand(args: readonly string[], io: TodoCommandIo)
     const taskId = parsed.positional[0];
     const cron = one(parsed, "--cron"), timezone = one(parsed, "--tz");
     if (!taskId || !cron || !timezone) throw new Error("Usage: frely task schedule <taskId> --cron \"<m h dom mon dow>\" --tz <zone> [--until <iso>] [--json] (recurring, at most hourly; the plan restarts on each fire; the owner approves device access on the web)");
-    const result = await io.call("task.schedule_add", { todoId: taskId, cron, timezone, ...(one(parsed, "--until") ? { until: one(parsed, "--until") } : {}) }) as { condition?: { id?: string; nextCheckAt?: string | null } };
-    emit(result, parsed.json, () => `Scheduled ${taskId} (condition ${result.condition?.id}${result.condition?.nextCheckAt ? `, next ${result.condition.nextCheckAt}` : ""}).\n`);
+    const result = await io.call("task.update", { todoId: taskId, schedule: { cron, timezone, ...(one(parsed, "--until") ? { until: one(parsed, "--until") } : {}) } }) as { conditions?: Array<{ id?: string; type?: string; nextCheckAt?: string | null }> };
+    emit(result, parsed.json, () => { const cond = result.conditions?.find((item) => item.type === "cron"); return `Scheduled ${taskId} (condition ${cond?.id}${cond?.nextCheckAt ? `, next ${cond.nextCheckAt}` : ""}).\n`; });
     return 0;
   }
   io.out(`${USAGE}\n`);

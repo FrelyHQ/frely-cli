@@ -94,7 +94,7 @@ export async function taskRunRecordCommand(action: "result" | "cancel" | "runs",
 export function sandboxedTaskCommand(action: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env.SANDBOX_RUNTIME !== "1" || action === undefined || action === "help" || action === "--help") return undefined;
   return "frely task local cannot run inside the Frely command sandbox: the task files in ~/.config/frely are hidden from it, so nothing would be saved. "
-    + "Do not retry it here. Either ask the owner to run the same command in their own terminal, or schedule the work through FrelyMCP: frely_call task.add, task.step_add with script: true and the device id, then task.schedule_add with a cron and timezone. "
+    + "Do not retry it here. Either ask the owner to run the same command in their own terminal, or schedule the work through FrelyMCP: frely_call task.create with a step (script: true and the device id) and a schedule (cron and timezone). "
     + "Only if the owner explicitly wants this command run here, request_permission with resource \"unsandboxed\" and this exact command.";
 }
 

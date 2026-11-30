@@ -16,7 +16,7 @@ test("add sends the title, the description and the steps in order with their dev
   const h = harness({ todo: { id: "td_1" } });
   const code = await runTodoCommand(["add", "Ship", "it", "--description", "d", "--step", "build", "--device", "dev_1", "--step", "test"], h.io);
   assert.equal(code, 0);
-  assert.deepEqual(h.calls, [{ name: "task.add", input: { title: "Ship it", description: "d", steps: [{ instruction: "build", deviceId: "dev_1" }, { instruction: "test" }] } }]);
+  assert.deepEqual(h.calls, [{ name: "task.create", input: { title: "Ship it", description: "d", steps: [{ instruction: "build", deviceId: "dev_1" }, { instruction: "test" }] } }]);
   assert.equal(h.text(), "Created td_1\n");
 });
 
@@ -28,10 +28,10 @@ test("list maps its flags to the task.list input and validates the status", asyn
   await assert.rejects(() => runTodoCommand(["list", "--status", "nope"], harness().io), /--status must be one of/);
 });
 
-test("archive is task.update with status archived (the only delete)", async () => {
+test("archive is task.delete", async () => {
   const h = harness({ todo: { id: "td_1", status: "archived" } });
   await runTodoCommand(["archive", "td_1"], h.io);
-  assert.deepEqual(h.calls, [{ name: "task.update", input: { todoId: "td_1", status: "archived" } }]);
+  assert.deepEqual(h.calls, [{ name: "task.delete", input: { todoId: "td_1" } }]);
 });
 
 test("update needs something to change, and a step status must be a manual one", async () => {
@@ -39,13 +39,13 @@ test("update needs something to change, and a step status must be a manual one",
   await assert.rejects(() => runTodoCommand(["step", "update", "td_1", "tds_1", "--status", "running"], harness().io), /--status must be one of/);
   const h = harness({ step: { id: "tds_1", seq: 1, status: "succeeded", instruction: "x" } });
   await runTodoCommand(["step", "update", "td_1", "tds_1", "--status", "succeeded", "--result", "ok"], h.io);
-  assert.deepEqual(h.calls[0], { name: "task.step_update", input: { todoId: "td_1", stepId: "tds_1", status: "succeeded", resultSummary: "ok" } });
+  assert.deepEqual(h.calls[0], { name: "task.update", input: { todoId: "td_1", steps: [{ id: "tds_1", status: "succeeded", resultSummary: "ok" }] } });
 });
 
 test("plan with no --step clears the unstarted steps; --json prints the raw result", async () => {
   const h = harness({ steps: [] });
   await runTodoCommand(["plan", "td_1", "--json"], h.io);
-  assert.deepEqual(h.calls[0], { name: "task.plan", input: { todoId: "td_1", steps: [] } });
+  assert.deepEqual(h.calls[0], { name: "task.update", input: { todoId: "td_1", steps: [] } });
   assert.equal(h.text(), '{"steps":[]}\n');
 });
 
@@ -53,11 +53,11 @@ test("an unknown option is refused and no call is made", () => {
   assert.throws(() => parseTodoArgs(["--bogus", "x"], []), /Unknown option --bogus/);
 });
 
-test("schedule sends the cron, the zone and an optional end to task.schedule_add", async () => {
+test("schedule sends the cron, the zone and an optional end to task.update", async () => {
   const h = harness({ condition: { id: "tdc_1", nextCheckAt: "2026-11-28T01:30:00Z" } });
   const code = await runTodoCommand(["schedule", "td_1", "--cron", "30 9 * * *", "--tz", "Asia/Shanghai", "--until", "2027-01-01T00:00:00Z"], h.io);
   assert.equal(code, 0);
-  assert.deepEqual(h.calls, [{ name: "task.schedule_add", input: { todoId: "td_1", cron: "30 9 * * *", timezone: "Asia/Shanghai", until: "2027-01-01T00:00:00Z" } }]);
+  assert.deepEqual(h.calls, [{ name: "task.update", input: { todoId: "td_1", schedule: { cron: "30 9 * * *", timezone: "Asia/Shanghai", until: "2027-01-01T00:00:00Z" } } }]);
   assert.match(h.text(), /Scheduled td_1/);
 });
 

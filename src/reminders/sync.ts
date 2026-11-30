@@ -51,7 +51,7 @@ async function readTodos(call: Call): Promise<TodoFacts[]> {
   for (const status of LIVE) {
     const list = await call("task.list", { status: [status], pageSize: 100 }) as { items?: Array<{ id: string; title: string; status: string; steps?: { total?: number } }> };
     for (const item of list.items ?? []) {
-      const shown = await call("task.show", { todoId: item.id }) as { conditions?: Array<{ type?: string; fired?: boolean; nextCheckAt?: string | null }> };
+      const shown = await call("task.read", { todoId: item.id }) as { conditions?: Array<{ type?: string; fired?: boolean; nextCheckAt?: string | null }> };
       out.push({ id: item.id, title: item.title, status: item.status, steps: item.steps?.total ?? 0, nextFireAt: nextFireOf(shown.conditions ?? []) });
     }
   }
