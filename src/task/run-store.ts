@@ -34,6 +34,8 @@ export interface TaskRunSnapshot {
   readonly credentials?: readonly string[];
   /** A resident service: no timeout, and the log rotates by size. */
   readonly keepAlive?: true;
+  /** Runs as root through its pinned copy (root.ts), not in the sandbox; `hash` names the copy. */
+  readonly root?: true;
 }
 export type TaskWorkspace = "none" | "read" | "worktree";
 
@@ -85,6 +87,7 @@ export function snapshotOf(definition: TaskDefinition, sites: readonly string[],
     ...(definition.fallbackModels === undefined ? {} : { fallbackModels: definition.fallbackModels }),
     ...(definition.worktree === true ? { worktree: true } : {}),
     ...(definition.keepAlive ? { keepAlive: true as const } : {}),
+    ...(definition.root === true ? { root: true as const } : {}),
   };
 }
 

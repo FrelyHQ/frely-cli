@@ -9,7 +9,7 @@ import { effectiveTaskStatus, listTaskRuns } from "./run-store.js";
  * What this computer tells the web Tasks page about its local tasks (`frely task local`). The field list below is the whole report:
  * never the command, script, environment values, sites, folder, logs or output. `tests` pin it.
  */
-export const LOCAL_TASK_REPORT_FIELDS = ["name", "description", "runner", "mode", "cron", "timezone", "enabled", "nextRunAt", "editedAt", "hash", "runs", "running", "restarts", "lastExit", "healthy"] as const;
+export const LOCAL_TASK_REPORT_FIELDS = ["name", "description", "runner", "mode", "root", "cron", "timezone", "enabled", "nextRunAt", "editedAt", "hash", "runs", "running", "restarts", "lastExit", "healthy"] as const;
 export const LOCAL_TASK_RUN_FIELDS = ["startedAt", "endedAt", "status", "exitCode"] as const;
 const MAX_REPORTED = 50;
 const RECENT_RUNS = 5;
@@ -19,6 +19,8 @@ export interface LocalTaskReport {
   description?: string;
   runner: string;
   mode: "cron" | "manual" | "keep_alive";
+  /** Present (true) only for a task that runs as root. */
+  root?: true;
   cron?: string;
   timezone?: string;
   enabled: boolean;
@@ -49,7 +51,7 @@ export async function localTasksReport(now = Date.now()): Promise<LocalTaskRepor
       : undefined;
     return {
       name: definition.name, ...(definition.description ? { description: definition.description } : {}), runner: definition.runner,
-      mode: definition.keepAlive ? "keep_alive" as const : schedule ? "cron" as const : "manual" as const, ...(schedule ? { cron: schedule.cron, timezone: schedule.timezone } : {}),
+      mode: definition.keepAlive ? "keep_alive" as const : schedule ? "cron" as const : "manual" as const, ...(definition.root === true ? { root: true as const } : {}), ...(schedule ? { cron: schedule.cron, timezone: schedule.timezone } : {}),
       enabled: definition.keepAlive ? definition.keepAlive.stopped !== true : schedule?.enabled === true, ...(service ?? {}),
       ...(nextRunAt ? { nextRunAt } : {}), editedAt: definition.updatedAt, hash: createHash("sha256").update(definition.hash).digest("hex").slice(0, 8), runs: recent,
     };
