@@ -362,6 +362,48 @@ export async function redeemInstallToken(
 }
 
 /**
+ * A gift code and no sign-in or email: the server makes an account that holds only the gift (its email is a placeholder), approves this CLI's own
+ * device code for it and claims the code, so no browser or mailbox is needed. The caller polls with finishDeviceLogin. Only a link whose giver
+ * allows it works; the error then says to give an email instead.
+ */
+export async function claimGiftAnonymously(
+  relayInput: string | undefined,
+  shareCode: string,
+): Promise<{ relayUrl: string; device: DeviceCodeResponse; user: PublicUser }> {
+  const relayUrl = normalizeRelayUrl(relayInput);
+  await probeCredentialStore();
+  const unreachable = (error: unknown): never => {
+    if (error instanceof TypeError || (error instanceof Error && error.message === "Frely request timed out.")) {
+      throw new Error(`Could not reach ${new URL(relayUrl).host}. Check this computer's internet connection (and proxy settings), then run the command again.`);
+    }
+    throw error;
+  };
+  const device = await requestDeviceCode(relayUrl).catch(unreachable);
+  const response = await fetchWithTimeout(`${relayUrl}/api/auth/device/anonymous-claim`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: relayUrl, accept: "application/json" },
+    body: JSON.stringify({ shareCode, userCode: device.user_code }),
+    redirect: "error",
+  }).catch(unreachable);
+  const payload = await safeJson(response);
+  debugAuth(`stage=anonymous-claim status=${response.status}`);
+  if (!response.ok) throw new Error(anonymousClaimError(payload, response.status));
+  return { relayUrl, device, user: parseUser(objectPayload(payload, "gift claim")) };
+}
+
+/** Every anonymous-claim failure names the next step. */
+export function anonymousClaimError(payload: unknown, status: number): string {
+  const root = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
+  const error = root.error && typeof root.error === "object" ? root.error as Record<string, unknown> : {};
+  const code = typeof error.code === "string" ? error.code : "";
+  if (code === "creator_share_anonymous_unavailable") return "This gift cannot be claimed without an account. Run the same command again with --email <address>: Frely emails one code and the gift is claimed on that account.";
+  if (code === "creator_share_link_unavailable" || code === "creator_share_link_not_found") return "This gift link is invalid, used up or expired. Ask the person who sent it for a new one.";
+  if (status === 429 || /rate/u.test(code)) return "Too many new accounts were made from this network recently. Wait a while, or run the same command with --email <address>.";
+  const message = typeof error.message === "string" && error.message ? error.message.replace(/\s*$/u, "") : `Frely refused the gift claim (HTTP ${status}).`;
+  return /[.!?]$/u.test(message) ? message : `${message}.`;
+}
+
+/**
  * Asks the server to show a device MCP request on the approval page for this device code, so one browser approval signs the CLI in
  * and enables device MCP. False when the server does not support it (older deployment) or refuses; the caller then uses the separate MCP approval.
  */
