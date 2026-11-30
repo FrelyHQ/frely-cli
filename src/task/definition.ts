@@ -96,6 +96,7 @@ export function taskHash(definition: Pick<TaskDefinition, "runner" | "command" |
 
 export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefinition, now = new Date()): TaskDefinition {
   if (!TASK_NAME.test(input.name)) throw new Error("A task name is lower-case letters, digits and dashes (at most 63).");
+  if (input.name === "tailscale-route-fix") throw new Error("The name tailscale-route-fix is reserved for the Tailscale route helper (frely link route-fix).");
   const runner = input.runner ?? "script";
   if (!RUNNERS.includes(runner)) throw new Error(`Unknown runner ${JSON.stringify(runner)}. Use ${RUNNERS.join(" or ")}.`);
   const command = input.command.trim();

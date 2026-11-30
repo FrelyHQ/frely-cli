@@ -205,3 +205,7 @@ test("task local refuses to run inside the command sandbox instead of saving int
   assert.equal(await getDefinition("x"), undefined);
   assert.match(lines.join(""), /FrelyMCP/u);
 });
+
+test("the route helper's name cannot be used by a task", () => {
+  assert.throws(() => buildDefinition({ name: "tailscale-route-fix", command: "echo hi", cwd: "/tmp" }), /reserved/u);
+});
