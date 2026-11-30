@@ -51,6 +51,7 @@ import type { InstallRecord } from "./skill/registry.js";
 import { taskWorkerMain } from "./task/worker.js";
 import { superviseTasks } from "./task/scheduler.js";
 import { localTasksReport } from "./task/report.js";
+import { runRouteFixCommand } from "./route-fix/index.js";
 import { listTaskShares } from "./task/share-store.js";
 import { superviseTaskShares, unshareTask } from "./task/share.js";
 import { runOutcome, startRun, workerMain } from "./agent/run.js";
@@ -996,6 +997,11 @@ async function main(): Promise<void> {
   if (command === "link" && args[1] === "local") {
     if (args[2] === undefined) { stdout.write(subcommandUsage("link.local")); return; }
     await runLocalMcpCommand({ args, write: (text) => { stdout.write(text); } });
+    return;
+  }
+  if (command === "link" && args[1] === "route-fix") {
+    if (args[2] === undefined) { stdout.write(subcommandUsage("link.route-fix")); return; }
+    process.exitCode = await runRouteFixCommand(args.slice(2), (text) => { stdout.write(text); });
     return;
   }
   if (command === "link" && args[1] === "workspace") {

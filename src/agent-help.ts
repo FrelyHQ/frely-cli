@@ -14,6 +14,9 @@ export const COMMANDS = [
   { id: "link.local.list", usage: "frely link local list [--json]", auth: "none", effect: "read", purpose: "List MCP servers on this device that remote clients could use: loopback HTTP servers found automatically plus ones added by hand. Every server is off for remote clients until the owner turns it on in the web console." },
   { id: "link.local.add", usage: "frely link local add <name> --url <http://127.0.0.1:port/path> [--header K=V] | frely link local add <name> [--env K=V] -- <command> [args...]", auth: "none", effect: "local-write", purpose: "Add a local MCP server by loopback URL or by the command that starts it (stdio). It is connected once to check it works; it stays off for remote clients until the owner turns it on in the web console." },
   { id: "link.local.remove", usage: "frely link local remove <name>", auth: "none", effect: "local-write", purpose: "Remove a manually added local MCP server." },
+  { id: "link.route-fix.install", usage: "frely link route-fix install", auth: "none", effect: "local-write", purpose: "macOS only: install the Tailscale route helper, a root LaunchDaemon that keeps 100.64.0.0/11 and 100.96.0.0/11 on the Tailscale interface when Shadowrocket runs next to Tailscale. Asks for the Mac's administrator approval once, in a desktop session on the Mac itself; the owner runs it, not an AI." },
+  { id: "link.route-fix.status", usage: "frely link route-fix status [--json]", auth: "none", effect: "read", purpose: "Show whether the Tailscale route helper is installed, running, and whether the routes are in place." },
+  { id: "link.route-fix.remove", usage: "frely link route-fix remove", auth: "none", effect: "local-write", purpose: "Remove the Tailscale route helper and its two routes (asks for the administrator approval). The web Tasks page can also uninstall it without a password." },
   { id: "link.status", usage: "frely link status [--json]", auth: "none", effect: "read", purpose: "Show the remote-control state (not enabled by default / on / off and locked here), its URL, workspace, authorization expiry and background service state. Makes no network request." },
   { id: "link.off", usage: "frely link off", auth: "account", effect: "remote-write", purpose: "Turn remote control off and lock it on this computer: revoke the authorization for every connected client, uninstall the background service (kept running provider-only when local Providers exist) and write a local lock. The web page cannot turn it on again; only frely link on here can." },
   { id: "agent.list", usage: "frely agent list [--json]", auth: "none", effect: "read", purpose: "List the agents frely-cli can drive (pi, codex, claude-code) with whether each is installed here, its version and what it can do (run a task, read the Frely Skill, use the Frely gateway), then the local Agents (repositories this computer runs). frely-cli does not install agents; `frely agent status <id>` prints how to install one." },
@@ -137,7 +140,7 @@ const AGENT_GROUPS: readonly { key: string; title: string; test: (id: string) =>
 ];
 
 /** Commands meant for services, not for an Agent to pick; listed in the summary only with --all. */
-const INTERNAL_IDS: ReadonlySet<string> = new Set(["network", "item.run"]);
+const INTERNAL_IDS: ReadonlySet<string> = new Set(["network", "item.run", "link.route-fix.install", "link.route-fix.status", "link.route-fix.remove"]);
 
 /** Examples and confirmation notes, shown only in the detail view. Keep to commands an Agent runs often. */
 const DETAILS: Readonly<Record<string, { examples?: readonly string[]; confirm?: string }>> = {
@@ -272,7 +275,7 @@ const GROUPS: readonly { title: string; ids: readonly string[] }[] = [
   { title: "Runs", ids: ["result", "result.list", "result.cancel"] },
   { title: "Marketplace items", ids: ["item.install", "item.update", "item.publish", "item.trust", "item.tools", "item.call", "item.status", "item.remove", "item.config"] },
   { title: "Control your devices", ids: ["device.list", "device.run", "device.ps", "device.logs", "device.kill", "device.read", "device.ls", "device.grep", "device.edit", "device.permission", "file.put", "file.drop", "file.get", "file.list"] },
-  { title: "Let others control this computer", ids: ["link.on", "link.workspace", "link.local", "link.lifecycle", "link.computer", "link.proxy", "link.tunnel"] },
+  { title: "Let others control this computer", ids: ["link.on", "link.workspace", "link.local", "link.route-fix", "link.lifecycle", "link.computer", "link.proxy", "link.tunnel"] },
   { title: "Services this computer shares", ids: ["service.share", "service.share.http", "service.share.task", "service.manage"] },
   { title: "Providers", ids: ["provider.add", "provider.list", "provider.remove", "provider.key"] },
   { title: "Frely App", ids: ["app"] },
@@ -307,6 +310,7 @@ const SHORT_USAGE: Readonly<Record<string, string>> = {
   "link.on": "frely link on [--workspace <path>] [--days 1..365] [--no-browser] [--json]",
   "link.workspace": "frely link workspace list|add <path> [--primary]|remove <path>",
   "link.local": "frely link local list|add <name> (--url <address>|-- <command>)|remove <name>",
+  "link.route-fix": "frely link route-fix install|status [--json]|remove",
   "link.lifecycle": "frely link status|off",
   "link.computer": "frely link computer on|off|status",
   "link.proxy": "frely link proxy [<url> [--no-proxy <list>] | --clear]",
@@ -369,7 +373,7 @@ export function subcommandUsage(group: string): string {
 
 export function linkUsage(): string {
   return "Remote control — let others control this computer (MCP clients, frely device run from another computer, hosted Agents).\n\nUsage:\n"
-    + ["link.on", "link.workspace", "link.local", "link.lifecycle"].map((id) => "  " + SHORT_USAGE[id] + "\n").join("")
+    + ["link.on", "link.workspace", "link.local", "link.route-fix", "link.lifecycle"].map((id) => "  " + SHORT_USAGE[id] + "\n").join("")
     + "\nStatus: frely link status [--json]; diagnostics: frely doctor [-v] [--json]\n\n"
     + "Run frely link on on the computer to control. It asks for browser approval the first time (the home directory, or --workspace) and when authorization has expired, installs and starts the background service, and prints the MCP URL. Add that URL to ChatGPT, Claude Code on another computer, or another HTTP MCP client, then authorize with OAuth.\n"
     + "Prompts go to stderr; stdout contains only the URL or JSON. --days 1..365 renews now; the URL stays the same.\n"
