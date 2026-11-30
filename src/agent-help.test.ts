@@ -126,7 +126,7 @@ test("every agent help command belongs to a group and examples point at real com
     assert.ok(commands.some((command) => command.id === id), `${name} lists ${id}`);
   }
   const internal = (agentHelpView({ name: "internal" }).value as { commands: { id: string }[] }).commands.map((command) => command.id).sort();
-  assert.deepEqual(internal, ["item.run", "link.route-fix.install", "link.route-fix.remove", "link.route-fix.status", "network"]);
+  assert.deepEqual(internal, ["item.run", "network"]);
   for (const id of ["login", "api", "item.call", "item.install", "link.on", "device.permission", "service.share.http"]) {
     const entry = (agentHelpView({ name: id }).value as { commands: { id: string; examples?: string[] }[] }).commands.find((command) => command.id === id);
     assert.ok(entry?.examples?.length, `${id} has examples`);

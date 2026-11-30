@@ -4,13 +4,12 @@ import { buildSchedule, getDefinition, listDefinitions, updateDefinitions, type 
 import { defaultManagerDeps, startTask, type ManagerDeps } from "./manager.js";
 import { keepAliveFacts, readKeepAliveState, restartKeepAlive, startKeepAlive, stopKeepAlive } from "./keep-alive.js";
 import { effectiveTaskStatus, listTaskRuns } from "./run-store.js";
-import { controlRouteFix, readRouteFix, ROUTE_FIX_DESCRIPTION, ROUTE_FIX_INSTALL_COMMAND, ROUTE_FIX_NAME, type RouteFixAction } from "../route-fix/index.js";
 
 /**
  * What this computer tells the web Tasks page about its local tasks (`frely task local`). The field list below is the whole report:
  * never the command, script, environment values, sites, folder, logs or output. `tests` pin it.
  */
-export const LOCAL_TASK_REPORT_FIELDS = ["name", "description", "runner", "mode", "cron", "timezone", "enabled", "nextRunAt", "editedAt", "hash", "runs", "running", "restarts", "lastExit", "healthy", "installed", "routesOk", "interface", "lastFixAt", "lastError", "outdated", "installCommand"] as const;
+export const LOCAL_TASK_REPORT_FIELDS = ["name", "description", "runner", "mode", "cron", "timezone", "enabled", "nextRunAt", "editedAt", "hash", "runs", "running", "restarts", "lastExit", "healthy"] as const;
 export const LOCAL_TASK_RUN_FIELDS = ["startedAt", "endedAt", "status", "exitCode"] as const;
 const MAX_REPORTED = 50;
 const RECENT_RUNS = 5;
@@ -19,7 +18,7 @@ export interface LocalTaskReport {
   name: string;
   description?: string;
   runner: string;
-  mode: "cron" | "manual" | "keep_alive" | "system";
+  mode: "cron" | "manual" | "keep_alive";
   cron?: string;
   timezone?: string;
   enabled: boolean;
@@ -32,34 +31,12 @@ export interface LocalTaskReport {
   restarts?: number;
   lastExit?: number | null;
   healthy?: boolean;
-  /** The Tailscale route helper only (mode "system"): a root helper this computer's owner installed once; the web can pause, resume, run now or uninstall it. */
-  installed?: boolean;
-  routesOk?: boolean;
-  interface?: string;
-  lastFixAt?: string;
-  lastError?: string;
-  outdated?: boolean;
-  /** Shown when it is not installed: the one command to run on the Mac. */
-  installCommand?: string;
   runs: { startedAt?: string; endedAt?: string; status: string; exitCode?: number | null }[];
 }
 
-async function routeFixReport(): Promise<LocalTaskReport | undefined> {
-  const info = await readRouteFix().catch(() => undefined);
-  if (!info) return undefined;
-  const runs = info.events.filter((event) => event.result === "fixed" || event.result === "error").map((event) => ({ startedAt: event.at, endedAt: event.at, status: event.result === "error" ? "failed" : "completed" }));
-  return {
-    name: ROUTE_FIX_NAME, description: ROUTE_FIX_DESCRIPTION, runner: "system", mode: "system", enabled: info.installed && info.enabled,
-    editedAt: info.lastRunAt ?? new Date(0).toISOString(), hash: "00000000", installed: info.installed,
-    ...(info.installed ? { running: info.running, outdated: info.outdated } : { installCommand: ROUTE_FIX_INSTALL_COMMAND }),
-    ...(info.routesOk === undefined ? {} : { routesOk: info.routesOk }), ...(info.interface ? { interface: info.interface } : {}),
-    ...(info.lastFixAt ? { lastFixAt: info.lastFixAt } : {}), ...(info.error ? { lastError: info.error } : {}), runs,
-  };
-}
-
 export async function localTasksReport(now = Date.now()): Promise<LocalTaskReport[]> {
-  const [definitions, runs, health, system] = await Promise.all([listDefinitions(), listTaskRuns(), readKeepAliveState(), routeFixReport()]);
-  const reported = definitions.slice(0, MAX_REPORTED).map((definition) => {
+  const [definitions, runs, health] = await Promise.all([listDefinitions(), listTaskRuns(), readKeepAliveState()]);
+  return definitions.slice(0, MAX_REPORTED).map((definition) => {
     const schedule = definition.schedule;
     let nextRunAt: string | undefined;
     if (schedule?.enabled) {
@@ -77,7 +54,6 @@ export async function localTasksReport(now = Date.now()): Promise<LocalTaskRepor
       ...(nextRunAt ? { nextRunAt } : {}), editedAt: definition.updatedAt, hash: createHash("sha256").update(definition.hash).digest("hex").slice(0, 8), runs: recent,
     };
   });
-  return system ? [system, ...reported] : reported;
 }
 
 /** Relay-made hidden tool: the owner's web actions on a local task. Only the schedule changes; the definition (command, sites, folder) never does, so no new approval is needed. */
@@ -86,10 +62,6 @@ export const LOCAL_TASK_CONTROL_TOOL = "task_local_control";
 export async function controlLocalTask(args: Record<string, unknown>, deps: ManagerDeps = defaultManagerDeps): Promise<Record<string, unknown>> {
   const action = args.action;
   const name = typeof args.name === "string" ? args.name : "";
-  if (name === ROUTE_FIX_NAME) {
-    if (action !== "run" && action !== "pause" && action !== "resume" && action !== "uninstall") throw new Error("action must be one of run, pause, resume, uninstall.");
-    return controlRouteFix(action as RouteFixAction);
-  }
   const definition: TaskDefinition | undefined = name ? await getDefinition(name) : undefined;
   if (!definition) throw new Error("No task with that name on this computer.");
   if (action === "stop" || action === "start" || action === "restart" || (action === "run" && definition.keepAlive)) {

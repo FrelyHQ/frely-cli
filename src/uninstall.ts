@@ -208,7 +208,6 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     if ((await readFile(path, "utf8").catch(() => "")).includes(PROFILE_MARKER)) notes.push(`${path} still has the "${PROFILE_MARKER}" PATH lines added by install.sh; they are harmless, remove them by hand if you want.`);
   }
   if (deps.platform === "darwin") notes.push("macOS may still list Open Computer Use under Accessibility / Screen Recording; remove it in System Settings if you enabled computer use.");
-  if (deps.platform === "darwin" && await access("/Library/PrivilegedHelperTools/cloud.frely.route-fix").then(() => true, () => false)) notes.push("The Tailscale route helper is a root LaunchDaemon and stays until you run `frely link route-fix remove` (before uninstalling frely) or remove it on the web Tasks page.");
   notes.push("The Device MCP URL you added to MCP clients (Claude, ChatGPT, ...) stops working for this device; delete that connection in the client.");
   notes.push("Marketplace items installed with `frely item install` are not removed.");
   return { steps, keeps, notes };
