@@ -53,7 +53,7 @@ test("is read only", async () => {
     assert.equal((await fetch(`${url}/_file?path=a.txt`, { method: "POST" })).status, 405);
 });
 test("refuses broad roots and parses arguments", async () => {
-    assert.notEqual(rootRefusal("/"), null);
+    assert.notEqual(rootRefusal(process.platform === "win32" ? "C:\\" : "/"), null);
     assert.notEqual(rootRefusal(process.env.HOME ?? "/root"), null);
     assert.equal(parseFolderShareArguments(["/tmp/x"]).ttlHours, 8);
     assert.equal(parseFolderShareArguments(["/tmp/x", "--ttl", "24h"]).ttlHours, 24);

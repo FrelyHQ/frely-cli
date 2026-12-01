@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { pathProtection, type PathProtection } from "../runtime/protected-paths.js";
 
@@ -29,7 +29,7 @@ export interface FolderListing { readonly path: string; readonly total: number; 
 export function rootRefusal(root: string): string | null {
   const real = resolve(root);
   const home = resolve(homedir());
-  if (real === sep || real === home || real === resolve(home, "..")) return "That folder is too broad to share.";
+  if (real === parse(real).root || real === home || real === resolve(home, "..")) return "That folder is too broad to share.";
   const parts = real.split(sep).filter(Boolean);
   if (parts.length === 1 && process.platform !== "win32") return "That folder is too broad to share.";
   if (parts.length === 2 && (parts[0] === "Users" || parts[0] === "home") && parts[1] === basename(home)) return "That folder is too broad to share.";
