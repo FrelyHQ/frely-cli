@@ -84,3 +84,10 @@ test("a malformed or hostile share session is refused before anything is written
   bad((v) => { v.url = "https://other.example.test/"; });
   assert.throws(() => parseShareGrant(null), /invalid share session/u);
 });
+
+test("a folder share carries its /f link; a malformed one is refused", () => {
+  const ok = parseShareGrant({ ...grantValue(), folder: { code: "AbCdEfGhIj", url: "https://frely.cloud/f/AbCdEfGhIj", visibility: "self" } });
+  assert.equal(ok.folder?.url, "https://frely.cloud/f/AbCdEfGhIj");
+  assert.throws(() => parseShareGrant({ ...grantValue(), folder: { code: "x", url: "https://frely.cloud/f/x", visibility: "self" } }), /invalid share session/u);
+  assert.throws(() => parseShareGrant({ ...grantValue(), folder: { code: "AbCdEfGhIj", url: "http://frely.cloud/f/AbCdEfGhIj", visibility: "self" } }), /invalid share session/u);
+});

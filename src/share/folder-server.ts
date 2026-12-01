@@ -45,10 +45,11 @@ export interface FolderServerOptions {
 
 function refuse(response: ServerResponse, status: number, message: string): void {
   if (response.headersSent) { response.destroy(); return; }
-  response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+  response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", ...CORS });
   response.end(`${message}\n`);
 }
 
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, HEAD, OPTIONS", "access-control-allow-headers": "range", "access-control-expose-headers": "content-range, content-length, accept-ranges" } as const;
 const hidden = (name: string): boolean => name.startsWith(".");
 
 /** The path under the root, or null when it escapes it, names a dot file, or is protected. Symlinks are resolved and must stay inside. */
@@ -121,6 +122,7 @@ async function serveFile(root: string, query: URLSearchParams, request: Incoming
     "accept-ranges": "bytes",
     "cache-control": "no-store",
     "last-modified": info.mtime.toUTCString(),
+    ...CORS,
   };
   if (range) {
     response.writeHead(206, { ...headers, "content-range": `bytes ${range.start}-${range.end}/${info.size}`, "content-length": range.end - range.start + 1 });
@@ -142,6 +144,8 @@ export async function startFolderServer(options: FolderServerOptions): Promise<F
   if (protection.readBlocked(root)) throw new Error("That folder holds credentials and cannot be shared.");
   const server: Server = createServer((request, response) => {
     void (async () => {
+      // The page on frely.cloud reads the listing and files across origins; the share edge has already checked the viewer's token.
+      if (request.method === "OPTIONS") { response.writeHead(204, { ...CORS, "access-control-max-age": "600" }); response.end(); return; }
       if (request.method !== "GET" && request.method !== "HEAD") return refuse(response, 405, "Read only");
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/_list") {
@@ -150,7 +154,7 @@ export async function startFolderServer(options: FolderServerOptions): Promise<F
           ...(url.searchParams.get("sort") ? { sort: url.searchParams.get("sort")! } : {}), ...(url.searchParams.get("order") ? { order: url.searchParams.get("order")! } : {}),
         }, protection);
         if (!listing) return refuse(response, 404, "Not found");
-        response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", ...CORS });
         response.end(request.method === "HEAD" ? undefined : JSON.stringify(listing));
         return;
       }

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { frpcConfigToml, type ShareGrant } from "./frpc-config.js";
 import { ensureFrpc } from "./frpc.js";
 import { startGateway } from "./gateway.js";
@@ -102,7 +102,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = await control.create({ ...(options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}) });
+    grant = await control.create({ ...(options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder" } : {}) });
   } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
   let gateway: Awaited<ReturnType<typeof startGateway>> | undefined, frpc: FrpcProcess | undefined, directory: string | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined, expiry: ReturnType<typeof setTimeout> | undefined, configTimer: ReturnType<typeof setTimeout> | undefined;
@@ -151,10 +151,10 @@ function describe(reason: string | undefined): string {
 }
 
 function announce(grant: ShareGrant, options: ShareOptions, write: (text: string) => void): void {
-  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.url, expiresAt: grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
-  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.url}\n`);
+  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
+  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.url}\n`);
   write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.expiresAt}.\n`);
-  write("Anyone with the link can open it. Press Ctrl+C to stop.\n");
+  write(grant.folder ? `Only you can open it until you change that on the link page (${grant.folder.visibility}). Press Ctrl+C to stop.\n` : "Anyone with the link can open it. Press Ctrl+C to stop.\n");
 }
 
 export function probeLoopback(port: number): Promise<boolean> {
