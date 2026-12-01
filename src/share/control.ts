@@ -11,7 +11,7 @@ const SHARES_PATH = "/api/user/device-relay/shares";
 export interface ShareHeartbeat { readonly active: boolean; readonly reason?: string; readonly remainingBytes: number; readonly expiresAt: string }
 
 export interface ShareControl {
-  create(input: { ttlSeconds?: number }): Promise<ShareGrant>;
+  create(input: { ttlSeconds?: number; folderLabel?: string }): Promise<ShareGrant>;
   heartbeat(sessionId: string): Promise<ShareHeartbeat>;
   revoke(sessionId: string): Promise<void>;
 }
@@ -23,8 +23,8 @@ type CallResult = { isError?: boolean; content?: unknown; structuredContent?: un
  * approval, so the first call answers with an approval code and link, and this waits for the decision with the shared approval wait and then
  * repeats the call once. Heartbeat and revoke of the running session use Frely's share route as the signed-in user.
  */
-export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
-  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}) };
+export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
+  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}) };
   const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: "shares.create", arguments: arguments_ }) as Promise<CallResult>;
   let result = await call(args);
   const hint = permissionHint(result);
@@ -54,7 +54,7 @@ export async function accountShareControl(): Promise<ShareControl> {
   return {
     async create(input) {
       const controller = await openController();
-      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}) }); }
+      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}) }); }
       finally { await controller.close().catch(() => undefined); }
     },
     async heartbeat(sessionId) {

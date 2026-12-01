@@ -2,14 +2,19 @@ import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { frpcConfigToml, type ShareGrant } from "./frpc-config.js";
 import { ensureFrpc } from "./frpc.js";
 import { startGateway } from "./gateway.js";
+import { startFolderServer, type FolderServer } from "./folder-server.js";
 import { accountShareControl, type ShareControl } from "./control.js";
+
+export const FOLDER_DEFAULT_TTL_HOURS = 8;
 
 export interface ShareOptions {
   readonly port: number;
+  /** `--type folder`: a read-only server over this folder is started on loopback and `port` is ignored. */
+  readonly folder?: string;
   /** Lifetime of the link in hours; the relay caps it at 24. */
   readonly ttlHours?: number;
   readonly rewriteHost?: boolean;
@@ -22,6 +27,7 @@ export interface ShareDeps {
   readonly control: () => Promise<ShareControl>;
   readonly ensureFrpc: () => Promise<string>;
   readonly startGateway: typeof startGateway;
+  readonly startFolderServer?: typeof startFolderServer;
   readonly spawnFrpc: (binary: string, configPath: string) => FrpcProcess;
   readonly probe: (port: number) => Promise<boolean>;
   readonly write: (text: string) => void;
@@ -34,6 +40,29 @@ export interface ShareDeps {
 const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_FAILURES = 3;
 const MIB = 1024 * 1024;
+
+/** `frely service share --type folder <path> [--ttl 8h|24h]`: the arguments after the type words. */
+export function parseFolderShareArguments(args: readonly string[]): ShareOptions {
+  let folder: string | undefined, ttlHours = FOLDER_DEFAULT_TTL_HOURS, json = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--ttl" || arg.startsWith("--ttl=")) {
+      const value = (arg === "--ttl" ? args[++i] : arg.slice("--ttl=".length)) ?? "";
+      const match = /^(\d+(?:\.\d+)?)(h|d)?$/u.exec(value);
+      ttlHours = match ? Number(match[1]) * (match[2] === "d" ? 24 : 1) : NaN;
+      if (!Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24) throw new Error("--ttl must be 8h or 24h (up to 24 hours).");
+    } else if (arg === "--json") json = true;
+    else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.\n${folderShareUsage()}`);
+    else if (folder === undefined) folder = arg;
+    else throw new Error(`Usage: ${folderShareUsage()}`);
+  }
+  if (folder === undefined) throw new Error(`Usage: ${folderShareUsage()}`);
+  return { port: 0, folder, ttlHours, json };
+}
+
+export function folderShareUsage(): string {
+  return "frely service share --type folder <path> [--ttl 8h|24h] [--json]";
+}
 
 export function parseShareArguments(args: readonly string[]): ShareOptions {
   let port: number | undefined, ttlHours: number | undefined;
@@ -63,14 +92,22 @@ export function shareUsage(): string {
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
 export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<number> {
   const say = (text: string) => { if (!options.json) deps.write(text); };
-  if (!(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
-  const binary = await deps.ensureFrpc();
-  const control = await deps.control();
-  const grant = await control.create({ ...(options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}) });
+  let folderServer: FolderServer | undefined;
+  let port = options.port;
+  if (options.folder !== undefined) {
+    folderServer = await (deps.startFolderServer ?? startFolderServer)({ root: options.folder });
+    port = folderServer.port;
+  } else if (!(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
+  let control: ShareControl, grant: ShareGrant, binary: string;
+  try {
+    binary = await deps.ensureFrpc();
+    control = await deps.control();
+    grant = await control.create({ ...(options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder" } : {}) });
+  } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
   let gateway: Awaited<ReturnType<typeof startGateway>> | undefined, frpc: FrpcProcess | undefined, directory: string | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined, expiry: ReturnType<typeof setTimeout> | undefined, configTimer: ReturnType<typeof setTimeout> | undefined;
   try {
-    gateway = await deps.startGateway({ host: new URL(grant.url).hostname, targetPort: options.port, ...(options.rewriteHost ? { rewriteHost: true } : {}) });
+    gateway = await deps.startGateway({ host: new URL(grant.url).hostname, targetPort: port, ...(options.rewriteHost ? { rewriteHost: true } : {}) });
     directory = await mkdtemp(join(tmpdir(), "frely-share-"));
     await chmod(directory, 0o700).catch(() => undefined);
     const configPath = join(directory, "frpc.toml");
@@ -101,6 +138,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
     if (configTimer) clearTimeout(configTimer);
     frpc?.kill();
     await gateway?.close().catch(() => undefined);
+    await folderServer?.close().catch(() => undefined);
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     await control.revoke(grant.id).catch(() => undefined);
   }
@@ -113,10 +151,10 @@ function describe(reason: string | undefined): string {
 }
 
 function announce(grant: ShareGrant, options: ShareOptions, write: (text: string) => void): void {
-  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.url, expiresAt: grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
-  write(`Sharing http://127.0.0.1:${options.port}\n  ${grant.url}\n`);
+  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
+  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.url}\n`);
   write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.expiresAt}.\n`);
-  write("Anyone with the link can open it. Press Ctrl+C to stop.\n");
+  write(grant.folder ? `Only you can open it until you change that on the link page (${grant.folder.visibility}). Press Ctrl+C to stop.\n` : "Anyone with the link can open it. Press Ctrl+C to stop.\n");
 }
 
 export function probeLoopback(port: number): Promise<boolean> {
@@ -140,8 +178,8 @@ export function spawnFrpcProcess(binary: string, configPath: string): FrpcProces
   return { done, kill: () => { child.kill(); } };
 }
 
-export async function runShareCommand(args: readonly string[], io: { write: (text: string) => void; interactive: boolean }): Promise<number> {
-  const options = parseShareArguments(args);
+export async function runShareCommand(args: readonly string[], io: { write: (text: string) => void; interactive: boolean }, kind: "http" | "folder" = "http"): Promise<number> {
+  const options = kind === "folder" ? parseFolderShareArguments(args) : parseShareArguments(args);
   const controller = new AbortController();
   const onSignal = () => controller.abort();
   process.once("SIGINT", onSignal);
