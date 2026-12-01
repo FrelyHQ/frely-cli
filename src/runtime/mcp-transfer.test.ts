@@ -7,8 +7,8 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "./mcp.js";
-import { preferredAddress } from "./web-fetch.js";
-import { checkedTransferHeaders, isTransferStoreHost, transferDownload, transferUpload } from "./transfer.js";
+import { checkedTarget, preferredAddress } from "./web-fetch.js";
+import { TRANSFER_FAKE_IP_RANGE, checkedTransferHeaders, isTransferStoreHost, transferDownload, transferUpload } from "./transfer.js";
 import { Workspace } from "./workspace.js";
 
 async function withClient(run: (client: Client, root: string) => Promise<void>) {
@@ -128,3 +128,13 @@ test("transfer_check answers whether a path can be written, and writes nothing",
   const denied = await client.callTool({ name: "transfer_check", arguments: { path: "a.bin" } });
   assert.equal(denied.isError, true);
 }));
+
+test("a proxy's fake-IP answer (198.18.0.0/15) is accepted for transfers, other private ranges are not", async () => {
+  const url = new URL("https://acct.r2.cloudflarestorage.com/x");
+  const check = (address: string) => checkedTarget(url, { allow: [TRANSFER_FAKE_IP_RANGE], resolve: async () => [address] });
+  assert.deepEqual(await check("198.18.5.153"), { address: "198.18.5.153" });
+  assert.deepEqual(await check("198.19.255.1"), { address: "198.19.255.1" });
+  for (const address of ["10.0.0.5", "127.0.0.1", "169.254.169.254", "192.168.1.1"]) await assert.rejects(check(address), /private or local network/u, address);
+  // web_fetch passes no allow list, so it still refuses the fake-IP range.
+  await assert.rejects(checkedTarget(url, { resolve: async () => ["198.18.5.153"] }), /private or local network/u);
+});
