@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFolderServer, rootRefusal, type FolderServer } from "./folder-server.js";
 import { parseFolderShareArguments } from "./run.js";
@@ -54,7 +54,7 @@ test("is read only", async () => {
 });
 test("refuses broad roots and parses arguments", async () => {
     assert.notEqual(rootRefusal(process.platform === "win32" ? "C:\\" : "/"), null);
-    assert.notEqual(rootRefusal(process.env.HOME ?? "/root"), null);
+    assert.notEqual(rootRefusal(homedir()), null);
     assert.equal(parseFolderShareArguments(["/tmp/x"]).ttlHours, 8);
     assert.equal(parseFolderShareArguments(["/tmp/x", "--ttl", "24h"]).ttlHours, 24);
     assert.throws(() => parseFolderShareArguments(["--ttl", "8h"]));
