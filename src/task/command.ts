@@ -3,12 +3,14 @@ import { resolve } from "node:path";
 import { getAgent } from "../agents/registry.js";
 import { approveSites, type ApprovalDeps } from "../agent/local/approvals.js";
 import { ControllerError, EXIT } from "../controller/client.js";
-import { buildDefinition, buildSchedule, getDefinition, listDefinitions, removeDefinition, saveDefinition, updateDefinitions, type TaskDefinition } from "./definition.js";
+import { MAX_COMMAND_BYTES, TASK_NAME, buildDefinition, buildSchedule, getDefinition, listDefinitions, removeDefinition, saveDefinition, updateDefinitions, type TaskDefinition } from "./definition.js";
 import { approvedSites } from "./definition.js";
 import { cancelTaskRun, defaultManagerDeps, describeRun, startTask, TaskError, waitForTaskRun, type ManagerDeps } from "./manager.js";
 import { effectiveTaskStatus, listTaskRuns, resolveTaskRun, taskLogPath } from "./run-store.js";
 import { nextCronTime, parseCron } from "./cron.js";
 import { startKeepAlive, stopKeepAlive } from "./keep-alive.js";
+import { approveCommand, approveShell, isRootApproved, privilegedStep, revokeCommand, revokeShell, rootPlatform, rootScriptText, type RootApprovalDeps } from "./root.js";
+import { createInterface } from "node:readline/promises";
 
 export interface TaskIo {
   out(text: string): void;
@@ -17,12 +19,13 @@ export interface TaskIo {
 }
 
 export const TASK_USAGE = `Usage:
-  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--agent pi|codex|claude-code] -- <command or prompt...>
+  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root] [--agent pi|codex|claude-code] (-- <command or prompt...> | --command-file <path>)
   frely task local list [--json]
   frely task local show <name> [--json]
   frely task local remove <name>
   frely task local schedule <name> (--cron "<m h dom mon dow>" [--tz <zone>] | --pause | --resume | --clear)
   frely task local approve <name>
+  frely task local approve <name> --root [--revoke]    (a --root task: the owner approves the exact command to run as root, at a terminal)
   frely task local stop <name>    (a keep-alive service: stop it and keep it stopped)
   frely task local start <name> [--wait [--wait-sec <n>]] [--json]
 Runs (task runs and item calls share these):
@@ -47,7 +50,7 @@ function values(args: readonly string[], name: string): string[] {
 }
 const value = (args: readonly string[], name: string): string | undefined => values(args, name).at(-1);
 
-const FLAGS_WITH_VALUE = new Set(["--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent"]);
+const FLAGS_WITH_VALUE = new Set(["--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file"]);
 function positional(args: readonly string[]): string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -99,7 +102,7 @@ export function sandboxedTaskCommand(action: string | undefined, env: NodeJS.Pro
 }
 
 /** Runs `frely task ...`; returns the exit code. */
-export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps } = {}): Promise<number> {
+export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps; root?: RootApprovalDeps } = {}): Promise<number> {
   try {
     const [action, ...rest] = args;
     const inSandbox = sandboxedTaskCommand(action);
@@ -110,7 +113,7 @@ export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: 
       case "show": return await show(rest, io);
       case "remove": return await remove(rest, io);
       case "schedule": return await schedule(rest, io);
-      case "approve": return await approve(rest, io, deps.approval);
+      case "approve": return has(rest, "--root") ? await approveRoot(rest, io, deps.root) : await approve(rest, io, deps.approval);
       case "start": return await start(rest, io, deps);
       case "stop": return await stop(rest, io);
       case "handled": return await handledCommand(rest, io);
@@ -152,7 +155,10 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   const options = split < 0 ? args : args.slice(0, split);
   const commandWords = split < 0 ? [] : args.slice(split + 1);
   const [name] = positional(options);
-  if (!name || commandWords.length === 0) return fail(TASK_USAGE);
+  const commandFile = value(options, "--command-file");
+  if (commandFile !== undefined && commandWords.length > 0) return fail("--command-file and a command after -- cannot be used together.");
+  if (!name || (commandWords.length === 0 && commandFile === undefined)) return fail(TASK_USAGE);
+  if (has(options, "--revoke")) return fail("--revoke belongs to frely task local approve <name> --root --revoke.");
   const cwd = resolve(value(options, "--cwd") ?? process.cwd());
   if (!(await stat(cwd).then((info) => info.isDirectory(), () => false))) return fail(`The task folder ${cwd} does not exist.`);
   const previous = await getDefinition(name);
@@ -164,7 +170,8 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   const agentName = value(options, "--agent");
   const agent = agentName === undefined ? undefined : getAgent(agentName);
   // An agent's prompt is plain words; a script's command is quoted word by word.
-  const command = agent !== undefined ? commandWords.join(" ") : commandWords.length === 1 ? commandWords[0]! : commandWords.map(shellQuote).join(" ");
+  const fileText = commandFile === undefined ? undefined : await readCommandFile(commandFile);
+  const command = fileText !== undefined ? fileText : agent !== undefined ? commandWords.join(" ") : commandWords.length === 1 ? commandWords[0]! : commandWords.map(shellQuote).join(" ");
   if (fallbacks.length > 0 && model === undefined) return fail("--fallback-model needs --model.");
   const keepAlive = has(options, "--keep-alive");
   const healthUrl = value(options, "--health-url");
@@ -176,6 +183,7 @@ async function add(args: string[], io: TaskIo): Promise<number> {
     ...(timeout === undefined ? {} : { timeoutSec: Number(timeout) }),
     ...(model === undefined ? {} : { model }), ...(fallbacks.length > 0 ? { fallbackModels: fallbacks } : {}),
     ...(keepAlive ? { keepAlive: { ...(healthUrl === undefined ? {} : { healthUrl }) } } : {}),
+    ...(has(options, "--root") ? { root: true } : {}),
   }, previous);
   const cron = value(options, "--cron");
   if (cron !== undefined) { const zone = value(options, "--tz"); definition = { ...definition, schedule: buildSchedule(cron, zone) }; }
@@ -187,8 +195,19 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   io.out(`  can reach: ${definition.network.length ? `${definition.network.join(", ")} after your approval (frely task local approve ${name})` : "nothing outside this computer"}\n`);
   if (definition.keepAlive) io.out(`  keep-alive: restarted when it exits (1 s, doubling, at most 5 minutes apart)${definition.keepAlive.healthUrl ? `; restarted after 3 failed checks of ${definition.keepAlive.healthUrl}` : ""}. The background service runs it; run frely link on if it is not running.\n  stop it with: frely task local stop ${name}\n`);
   if (definition.schedule) io.out(`  schedule: ${definition.schedule.cron} (${definition.schedule.timezone}). The background service starts it; run frely link on if it is not running.\n`);
+  if (definition.root) io.out(`  runs as ROOT, outside the sandbox, only after you approve exactly this command at a terminal: ${approveCommand(name)}\n`);
+  if (previous?.root) io.out(`Note: an earlier root approval of ${name} may remain on this computer (its pinned copy and sudo rule). Remove it with: ${revokeCommand(name)}\n`);
   io.out(`Start it with: frely task local start ${name}\n`);
   return EXIT.ok;
+}
+
+/** The command text of `--command-file`: read as it is, same 16 KiB limit as a command typed after `--`. */
+async function readCommandFile(path: string): Promise<string> {
+  const file = resolve(path);
+  const info = await stat(file).catch(() => undefined);
+  if (!info?.isFile()) return fail(`--command-file ${file} is not a file.`);
+  if (info.size > MAX_COMMAND_BYTES) return fail(`--command-file ${file} is larger than 16 KiB.`);
+  return readFile(file, "utf8");
 }
 
 function scheduleText(definition: TaskDefinition): string {
@@ -199,29 +218,37 @@ function scheduleText(definition: TaskDefinition): string {
   return `${item.cron} (${item.timezone})${item.enabled ? `, next ${next === undefined ? "never" : new Date(next).toISOString()}` : ", paused"}`;
 }
 
+/** For a root task: whether the pinned copy of the definition as it is now exists. */
+const rootApproved = (definition: TaskDefinition): Promise<boolean> => (definition.root ? isRootApproved(definition).catch(() => false) : Promise.resolve(false));
+const rootText = (definition: TaskDefinition, approved: boolean): string => (definition.root ? ` [root: ${approved ? "approved" : "NOT approved"}]` : "");
+
 async function list(args: string[], io: TaskIo): Promise<number> {
   const definitions = await listDefinitions();
+  const approvedRoot = new Map(await Promise.all(definitions.map(async (item) => [item.name, await rootApproved(item)] as const)));
   if (has(args, "--json")) {
-    io.out(`${JSON.stringify({ tasks: definitions.map((item) => ({ name: item.name, runner: item.runner, command: item.command, cwd: item.cwd, network: item.network, approved: approvedSites(item), timeoutSec: item.timeoutSec, schedule: item.schedule ?? null, hash: item.hash })) }, null, 2)}\n`);
+    io.out(`${JSON.stringify({ tasks: definitions.map((item) => ({ name: item.name, runner: item.runner, command: item.command, cwd: item.cwd, network: item.network, approved: approvedSites(item), timeoutSec: item.timeoutSec, schedule: item.schedule ?? null, hash: item.hash, ...(item.root ? { root: true, rootApproved: approvedRoot.get(item.name) === true } : {}) })) }, null, 2)}\n`);
     return EXIT.ok;
   }
   if (definitions.length === 0) { io.out("No tasks. Add one with frely task local add <name> -- <command>.\n"); return EXIT.ok; }
-  io.out(definitions.map((item) => `${item.name}\t${item.runner}\t${scheduleText(item)}\t${item.cwd}`).join("\n") + "\n");
+  io.out(definitions.map((item) => `${item.name}\t${item.runner}${rootText(item, approvedRoot.get(item.name) === true)}\t${scheduleText(item)}\t${item.cwd}`).join("\n") + "\n");
   return EXIT.ok;
 }
 
 async function show(args: string[], io: TaskIo): Promise<number> {
   const definition = await requireDefinition(positional(args)[0]);
-  if (has(args, "--json")) { io.out(`${JSON.stringify({ ...definition, approved: approvedSites(definition) }, null, 2)}\n`); return EXIT.ok; }
-  io.out(`${definition.name} (${definition.runner})${definition.model ? `\n  model: ${definition.model}${definition.fallbackModels?.length ? ` -> ${definition.fallbackModels.join(" -> ")}` : ""}` : ""}\n  runs: ${definition.command}\n  folder: ${definition.cwd}\n  timeout: ${definition.timeoutSec}s\n  sites: ${definition.network.join(", ") || "none"}${definition.network.length ? ` (approved now: ${approvedSites(definition).join(", ") || "none"})` : ""}\n  schedule: ${scheduleText(definition)}\n  definition hash: ${definition.hash.slice(0, 16)}\n`);
+  const approvedRoot = await rootApproved(definition);
+  if (has(args, "--json")) { io.out(`${JSON.stringify({ ...definition, approved: approvedSites(definition), ...(definition.root ? { rootApproved: approvedRoot } : {}) }, null, 2)}\n`); return EXIT.ok; }
+  io.out(`${definition.name} (${definition.runner})${definition.model ? `\n  model: ${definition.model}${definition.fallbackModels?.length ? ` -> ${definition.fallbackModels.join(" -> ")}` : ""}` : ""}\n  runs: ${definition.command}\n  folder: ${definition.cwd}\n  timeout: ${definition.timeoutSec}s\n  sites: ${definition.network.join(", ") || "none"}${definition.network.length ? ` (approved now: ${approvedSites(definition).join(", ") || "none"})` : ""}\n  schedule: ${scheduleText(definition)}\n  definition hash: ${definition.hash.slice(0, 16)}\n${definition.root ? `  runs as: root, outside the sandbox (${approvedRoot ? "this version is approved" : `NOT approved: ${approveCommand(definition.name)}`})\n` : ""}`);
   return EXIT.ok;
 }
 
 async function remove(args: string[], io: TaskIo): Promise<number> {
   const [name] = positional(args);
   if (!name) return fail(TASK_USAGE);
+  const existing = await getDefinition(name);
   if (!(await removeDefinition(name))) return fail(`No task named ${name}.`);
   io.out(`Removed task ${name}. Its past runs stay for 14 days.\n`);
+  if (existing?.root) io.out(`Note: an approval of ${name} may remain on this computer (its pinned copy and sudo rule). Remove it with: ${revokeCommand(name)}.\n`);
   return EXIT.ok;
 }
 
@@ -262,6 +289,42 @@ async function approve(args: string[], io: TaskIo, deps: ApprovalDeps = {}): Pro
   }
   const latest = await requireDefinition(definition.name);
   io.out(`Approved now: ${approvedSites(latest).join(", ") || "none"}. A schedule uses only the sites approved when it fires.\n`);
+  return EXIT.ok;
+}
+
+async function askTerminal(question: string): Promise<string> {
+  const reader = createInterface({ input: process.stdin, output: process.stderr });
+  try { return await reader.question(question); } finally { reader.close(); }
+}
+
+/**
+ * `approve <name> --root [--revoke]`: the owner, at a terminal on this computer, pins exactly the command text that will run as root
+ * (the guard against running `frely task local` inside the AI sandbox stays in front of this). One privileged step does the whole job.
+ */
+async function approveRoot(args: string[], io: TaskIo, deps: RootApprovalDeps = {}): Promise<number> {
+  const name = positional(args)[0];
+  const revoke = has(args, "--revoke");
+  // A revocation needs no definition: the task may already be removed or replaced, and its approval must still be removable.
+  if (revoke && name !== undefined && TASK_NAME.test(name)) {
+    if (!io.interactive) return fail("Revoking a root task needs the owner at a terminal on this computer.");
+    const platform = deps.platform ?? rootPlatform();
+    await (deps.privileged ?? privilegedStep(platform))(revokeShell(name, platform, deps.dir));
+    io.out(`Revoked: the pinned copies and the sudo rule of ${name} are removed. It can no longer run as root until it is approved again.\n`);
+    return EXIT.ok;
+  }
+  const definition = await requireDefinition(name);
+  if (!definition.root) return fail(`${definition.name} is not a root task. Add it with frely task local add ${definition.name} --root --replace -- <command>.`);
+  if (!io.interactive) return fail("Approving a root task needs the owner at a terminal on this computer.");
+  const platform = deps.platform ?? rootPlatform();
+  const uid = deps.uid ?? process.getuid?.();
+  if (uid === undefined) return fail("Cannot tell the user id of this account.");
+  io.out(`${definition.name} will run AS ROOT, outside the sandbox, with exactly this text (definition ${definition.hash.slice(0, 12)}):\n----\n${rootScriptText(definition.command)}----\n`);
+  io.out(`Root copies this text into a root-owned file and lets your account (uid ${uid}) run only that file with sudo, without a password, from now on. The text is pinned; changing the task needs a new approval.\nWARNING: files this text calls from places you or a program of yours can write (your home folder, a task folder, /tmp) are NOT protected by the pin: whoever can change them can run code as root.\n`);
+  const answer = await (deps.ask ?? askTerminal)(`Type "yes" to approve running it as root: `);
+  if (answer.trim().toLowerCase() !== "yes") return fail("Not approved.");
+  await (deps.privileged ?? privilegedStep(platform))(approveShell({ name: definition.name, hash: definition.hash, command: definition.command, uid }, platform, deps.dir));
+  if (!(await isRootApproved(definition, platform, deps.dir))) return fail("The privileged step ended but the pinned file is not there. Nothing is approved.");
+  io.out(`Approved. ${definition.name} can now run as root (frely task local start ${definition.name}). Remove the approval with: ${revokeCommand(definition.name)}\n`);
   return EXIT.ok;
 }
 

@@ -8,10 +8,17 @@ import type { IncomingMessage } from "node:http";
 export const TRANSFER_MAX_BYTES = 100 * 1024 * 1024;
 /** Request `_meta` key the relay sets on the hidden transfer_* calls; the relay removes it from whatever a client sent. */
 export const TRANSFER_META_KEY = "frely/transfer";
-export const TRANSFER_TOOLS = new Set(["transfer_check", "transfer_prepare", "transfer_upload", "transfer_download", "transfer_p2p_info", "transfer_p2p_listen", "transfer_p2p_send", "transfer_p2p_status", "transfer_p2p_cancel"]);
+export const TRANSFER_TOOLS = new Set(["transfer_check", "transfer_prepare", "transfer_upload", "transfer_download"]);
 
 /** The object stores Frely signs links for (the same two the web app's CSP allows). Plan gap G4 is closed by this list: a link to any other host is refused. */
 export const TRANSFER_STORE_HOST_SUFFIXES = [".r2.cloudflarestorage.com", ".s3.bitiful.net"] as const;
+
+/**
+ * Proxy and VPN tools in "fake-IP" mode (Clash, Surge, sing-box TUN) answer every DNS lookup with an address from 198.18.0.0/15 and forward the
+ * connection by host name. The store host is already limited to Frely's object stores above, so that one range is accepted for transfers; the
+ * rest of the private ranges stay refused. web_fetch does not get this exception.
+ */
+export const TRANSFER_FAKE_IP_RANGE = "198.18.0.0/15";
 
 const TIMEOUT_MS = 10 * 60_000;
 const HEADER_NAMES = /^(?:content-type|x-amz-[a-z0-9-]+)$/u;
@@ -56,7 +63,7 @@ async function connect(target: TransferTarget, method: "PUT" | "GET", headers: R
   if (url.protocol !== "https:") throw new Error("Transfers use https only.");
   if (!isTransferStoreHost(url.hostname)) throw new Error("Transfer links must point to Frely's file storage.");
   if (!trusted && url.port && url.port !== "443") throw new Error("Transfers use port 443 only.");
-  const { address } = await checkedTarget(url, { signal, ...(target.resolve ? { resolve: target.resolve } : {}), ...(target.trustedTestHosts ? { trustedTestHosts: target.trustedTestHosts } : {}) });
+  const { address } = await checkedTarget(url, { signal, allow: [TRANSFER_FAKE_IP_RANGE], ...(target.resolve ? { resolve: target.resolve } : {}), ...(target.trustedTestHosts ? { trustedTestHosts: target.trustedTestHosts } : {}) });
   const family = isIP(address) === 6 ? 6 : 4;
   const sent = checkedTransferHeaders(target.headers);
   return new Promise((resolve, reject) => {

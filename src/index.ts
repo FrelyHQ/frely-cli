@@ -15,7 +15,7 @@ import { runWorkspaceCommand } from "./workspace-command.js";
 import { McpLease } from "./runtime/mcp-lease.js";
 import { join, resolve } from "node:path";
 import { stdin, stdout } from "node:process";
-import { currentInstance, inspectAuth, loginDevice, logout, normalizeRelayUrl, requireLogin, initEmailDeviceLogin, completeEmailDeviceLogin, savePendingEmailChallenge, readPendingEmailChallenge, deletePendingEmailChallenge, startOrResumeEmailLogin, waitEmailDeviceLogin, EmailLoginTimeout, localDeviceId, finishDeviceLogin, readConfig, resumeDeviceLogin, openVerificationUrl } from "./auth.js";
+import { claimGiftAnonymously, currentInstance, inspectAuth, loginDevice, logout, normalizeRelayUrl, requireLogin, initEmailDeviceLogin, completeEmailDeviceLogin, savePendingEmailChallenge, readPendingEmailChallenge, deletePendingEmailChallenge, startOrResumeEmailLogin, waitEmailDeviceLogin, EmailLoginTimeout, localDeviceId, finishDeviceLogin, readConfig, resumeDeviceLogin, openVerificationUrl } from "./auth.js";
 import { basicCredentialStore as credentialStore } from "./credential-basic.js";
 import { doctor, formatDoctor } from "./diagnostics.js";
 import { ensureDevice } from "./device/control.js";
@@ -31,7 +31,7 @@ import { createLocalModelsHub } from "./provider/local-models.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askSecretTerminal, askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
 import { DEFAULT_LOCAL_MODEL_URLS, probeLocalEndpoints } from "./provider/local.js";
-import { probeLoopback, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
+import { folderShareUsage, probeLoopback, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
 import { accountServiceControl } from "./share/service-control.js";
 import { ensureFrpc } from "./share/frpc.js";
@@ -88,6 +88,7 @@ import { callCloudTool, callCloudToolAwaiting } from "./cloud.js";
 import { runTodoCommand } from "./todo-command.js";
 import { runRemindersCommand } from "./reminders/command.js";
 import { superviseReminders } from "./reminders/sync.js";
+import { registerEmail } from "./skill/registration.js";
 import { claimInstall, ItemNotFoundError, resolveItem, type ResolvedItem } from "./skill/resolve.js";
 import { ApprovalRequiredError, type Approval } from "./skill/cloud-item.js";
 import { createInterface } from "node:readline/promises";
@@ -96,7 +97,7 @@ import { runUninstall } from "./uninstall.js";
 
 
 const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--json]";
-const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--no-wait] [--no-browser] [--replace] [--api-key-stdin] [--json]";
+const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--api-key-stdin] [--json]";
 
 /**
  * Where to ask for the current entry Skill text. A relay that cannot be read from the local config, or a configured address that is not
@@ -493,7 +494,7 @@ async function main(): Promise<void> {
     const itemRef = args[2];
     if (!itemRef || itemRef.startsWith("-")) throw new Error(ITEM_INSTALL_USAGE);
     // An option this command does not know is an error, not a silent no-op (a host that adds --wait would otherwise think it waited).
-    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait"]);
+    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait"]);
     for (let i = 3; i < args.length; i++) {
       const arg = args[i]!;
       if (valueFlags.has(arg)) { i++; continue; }
@@ -513,6 +514,8 @@ async function main(): Promise<void> {
     // (one verification, no second page). The mail also has a link that enters the same code; this command waits for either way,
     // then carries on with the install in the same process. `--no-wait` only sends the mail (the code is then entered with `frely login --code`).
     const installEmail = option(args, "--email");
+    const registerCode = option(args, "--code");
+    if (registerCode !== undefined && !/^\d{6}$/u.test(registerCode)) throw new Error("--code takes the six-digit code from the email.");
     if (!byId && installEmail !== undefined && !(await readConfig().then(() => true, () => false))) {
       const relayUrl = normalizeRelayUrl(undefined);
       const wait = !args.includes("--no-wait");
@@ -536,27 +539,60 @@ async function main(): Promise<void> {
         throw error;
       }
     }
+    // A gift code with no sign-in and no email: claim it without registering. The server makes an account that holds only this gift and signs this
+    // CLI in to it; a link whose giver turned that off says to give --email. Such an account takes one gift; the second needs an email (below).
+    const signedInNow = await readConfig().then(() => true, () => false);
+    let anonymousClaimed = false;
+    if (!byId && gift !== undefined && installEmail === undefined && registerCode === undefined && !signedInNow) {
+      const anonymous = await claimGiftAnonymously(undefined, gift);
+      const { user } = await finishDeviceLogin(anonymous.relayUrl, anonymous.device, localDeviceId(undefined));
+      anonymousClaimed = true;
+      if (!json) stdout.write(`Gift claimed without signing up (account ${user.id}). Add an email later to keep using Frely after the gift ends: frely item install <item> --gift <next code> --email <address>.\n`);
+    } else if (!byId && gift !== undefined && signedInNow && (installEmail !== undefined || registerCode !== undefined)) {
+      // This account holds a gift but no verified email, and the command names an email: register it first (a code by mail, then --code).
+      const me = await callCloudTool("account.me", {});
+      if (me.emailVerified !== true) {
+        const step = await registerEmail({ email: installEmail, code: registerCode }, callCloudTool);
+        if (step.state === "code_sent") {
+          const next = "Ask the user for the six-digit code, then run the same command with --code <digits> instead of --email.";
+          if (json) stdout.write(`${JSON.stringify({ state: "registration_code_sent", email: step.emailMasked, expiresIn: step.expiresIn, ...(step.reference ? { reference: step.reference } : {}), next })}\n`);
+          else stdout.write(`Verification code sent to ${step.emailMasked}.${step.reference ? ` Mail reference: ${step.reference}.` : ""}\n${next}\n`);
+          return;
+        }
+        if (!json) stdout.write(`Email registered: ${step.email}.\n`);
+      }
+    }
     // One command does the whole install. The server says what the name is for this account; when a gift is present or an MCP needs its key,
     // the owner confirms once on the web (account, item and gift shown) and this command waits for it, then claims and installs. No fallback on failure.
     let resolved: ResolvedItem | null = null;
     if (!byId) {
       // Without a login there is no account to ask: a public Agent still installs from its public manifest (the older lookup below).
       const signedIn = await readConfig().then(() => true, () => false);
-      resolved = gift === undefined && signedIn ? await resolveItem(itemRef, callCloudTool) : null;
-      if (gift !== undefined || resolved?.kind === "remote_mcp") {
+      // An anonymous claim already took the gift, so the item is looked up like any other (a remote MCP still needs the approval that makes its key).
+      resolved = (gift === undefined || anonymousClaimed) && signedIn ? await resolveItem(itemRef, callCloudTool) : null;
+      if ((gift !== undefined && !anonymousClaimed) || resolved?.kind === "remote_mcp") {
         // With --json the approval is printed as its own line at once, before the command waits (the final result is the last line).
         // The page opens by itself on a desktop (a claim needs one click and no sign-in); a host that wants the link only passes --no-browser.
         const announce = (approval: Approval) => {
           if (json) stdout.write(`${JSON.stringify({ state: "waiting", approval })}\n`);
           if (!noBrowser) openVerificationUrl(approval.url);
         };
-        const claimed = await claimInstall(itemRef, gift, (name, input) => callCloudToolAwaiting(name, input, undefined, undefined, announce));
-        if (claimed !== null) resolved = claimed;
-        else if (gift !== undefined) { await redeemGift(gift, callCloudTool, json ? process.stderr : stdout); resolved = null; }
+        try {
+          const claimed = await claimInstall(itemRef, gift, (name, input) => callCloudToolAwaiting(name, input, undefined, undefined, announce));
+          if (claimed !== null) resolved = claimed;
+          else if (gift !== undefined) { await redeemGift(gift, callCloudTool, json ? process.stderr : stdout); resolved = null; }
+        } catch (error) {
+          if (error instanceof CloudToolError && error.code === "registration_required") {
+            throw new Error("This account has no verified email, so it can claim only one gift. Register an email first: run the same command with --email <address>, then again with --code <six digits>. Nothing was claimed.");
+          }
+          throw error;
+        }
       }
     }
-    const extra: Record<string, unknown> = { ...(resolved?.claimedBy ? { claimedBy: resolved.claimedBy } : {}), ...(resolved?.gift ? { gift: resolved.gift } : {}) };
-    const accountLine = resolved?.claimedBy ? `Account: ${resolved.claimedBy.email ?? resolved.claimedBy.id}\n${resolved.gift?.claimed === true ? "Gift: claimed\n" : resolved.gift ? "Gift: already claimed by this account\n" : ""}` : "";
+    const extra: Record<string, unknown> = { ...(resolved?.claimedBy ? { claimedBy: resolved.claimedBy } : {}), ...(resolved?.gift ? { gift: resolved.gift } : {}),
+      ...(anonymousClaimed && !resolved?.gift ? { gift: { claimed: true, anonymous: true } } : {}) };
+    const accountLine = resolved?.claimedBy ? `Account: ${resolved.claimedBy.email ?? resolved.claimedBy.id}\n${resolved.gift?.claimed === true ? "Gift: claimed\n" : resolved.gift ? "Gift: already claimed by this account\n" : ""}`
+      : anonymousClaimed ? "Account: gift account with no email yet\nGift: claimed\n" : "";
     if (byId || resolved?.kind === "agent") { await installAgent(itemRef, args, { ...(resolved?.manifest === undefined ? {} : { manifest: resolved.manifest }), extra, accountLine }); return; }
     if (resolved === null && gift === undefined) {
       // A server without items.resolve: the older name-by-name lookup, unchanged.
@@ -783,6 +819,11 @@ async function main(): Promise<void> {
       process.exitCode = await runShareCommand([port, ...rest], { write: (text) => { stdout.write(text); }, interactive: Boolean(stdin.isTTY && stdout.isTTY) });
       return;
     }
+    if (action === "share" && option(args, "--type") === "folder") {
+      const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type"));
+      process.exitCode = await runShareCommand(rest, { write: (text) => { stdout.write(text); }, interactive: Boolean(stdin.isTTY && stdout.isTTY) }, "folder");
+      return;
+    }
     if (action === "share" && option(args, "--type") === "task") {
       const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type"));
       process.exitCode = await shareTaskCommand(rest, { out: (text) => { stdout.write(text); }, err: (text) => { process.stderr.write(text); }, interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY) });
@@ -795,7 +836,7 @@ async function main(): Promise<void> {
       if (share) await unshareTask(share.name);
     }
     if (action === undefined || action === "help" || action === "--help") {
-      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--rewrite-host] [--json]\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
+      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--rewrite-host] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
       return;
     }
     const controller = new AbortController();

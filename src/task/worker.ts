@@ -8,6 +8,7 @@ import { openTaskModel, type ModelStats, type OpenedModel } from "./model-route.
 import { createAgentRunner } from "../agents/runner.js";
 import { runnableAgents } from "../agents/registry.js";
 import { scriptRunner, type Runner, type RunnerContext } from "./runner.js";
+import { runRootTask, type RootRunOptions } from "./root.js";
 
 /** A resident service's log file is closed and rotated at this size. */
 export const KEEP_ALIVE_LOG_BYTES = 10 * 1024 * 1024;
@@ -22,6 +23,8 @@ const defaultWorkerDeps = { openModel: (record: TaskRunRecord, log: (text: strin
 export interface WorkerDeps {
   /** Model proxy for runs that have a model; set by the model route (step 2). Returns what the program should call and how to stop it. */
   readonly openModel?: (record: TaskRunRecord, log: (text: string) => void, options?: { tcp?: boolean }) => Promise<OpenedModel | undefined>;
+  /** Tests only: the pinned folder and the `sudo` a root run uses. Not an environment variable, so nothing a user sets can redirect a root path. */
+  readonly root?: Pick<RootRunOptions, "dir" | "sudo">;
 }
 
 /** The worker side of one run: runs the program in the sandbox, keeps its log, records the end. Saved after every step. */
@@ -54,6 +57,15 @@ export async function executeTaskRun(runId: string, signal: AbortSignal = new Ab
   let closeModel: (() => Promise<void>) | undefined;
   let modelStats: (() => ModelStats) | undefined;
   try {
+    if (record.snapshot.root === true) {
+      // A root task skips the sandbox: it runs its pinned, root-owned copy through sudo (root.ts). Not through a runner, so no task input, env or model can reach it.
+      const outcome = await runRootTask(record.snapshot, { write, note, signal, ...(deps.root ?? {}) });
+      if (outcome.error) note(outcome.error.message);
+      await new Promise<void>((done) => logStream.end(done));
+      const status = signal.aborted ? "cancelled" : outcome.timedOut ? "timeout" : outcome.error || outcome.code !== 0 ? "failed" : "completed";
+      await save({ status, ...(outcome.code === null ? {} : { exitCode: outcome.code }), endedAt: new Date().toISOString(), ...(status === "failed" ? { error: outcome.error ?? { code: "exit", message: `The program exited with code ${outcome.code ?? "unknown"}.` } } : {}) });
+      return;
+    }
     const runner = runners.get(record.snapshot.runner);
     if (!runner) { await save({ status: "failed", endedAt: new Date().toISOString(), error: { code: "runner_unavailable", message: `The ${record.snapshot.runner} runner is not available in this version.` } }); return; }
     let model: RunnerContext["model"];

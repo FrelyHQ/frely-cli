@@ -101,3 +101,42 @@ test("--json prints one line with the link and no token", async () => {
   assert.match(line.url, /^https:\/\//u);
   assert.ok(!JSON.stringify(line).includes("frs_"));
 });
+
+test("a folder link that lasts days swaps in a new session before the first one ends, and keeps the link", async () => {
+  const f = fixture();
+  const folder = { code: "Abcdefghij", url: "https://frely.test/f/Abcdefghij", visibility: "self", expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString() };
+  const first = { ...grant(new Date(Date.now() + 400).toISOString()), folder };
+  const second = { ...grant(new Date(Date.now() + 3600_000).toISOString()), id: "frps_" + "cd".repeat(12), folder };
+  let renewed = 0;
+  const control: ShareControl = {
+    async create(input) { assert.equal((input as { folderDays?: number }).folderDays, 7); return first; },
+    async renew(current) { renewed += 1; assert.equal(current.id, first.id); return second; },
+    async heartbeat() { return { active: true, remainingBytes: 1, expiresAt: "x" }; },
+    async revoke(id) { f.calls.revoke.push(id); },
+  };
+  const root = process.cwd();
+  const deps: ShareDeps = { ...f.deps, control: async () => control, renewLeadMs: 300,
+    spawnFrpc: (_binary, configPath) => {
+      f.calls.configs.push(configPath);
+      let finish: (value: { code: number | null; stderr: string }) => void = () => undefined;
+      const done = new Promise<{ code: number | null; stderr: string }>((resolve) => { finish = resolve; });
+      return { done, kill: () => { finish({ code: 0, stderr: "" }); } };
+    }, startFolderServer: async () => ({ port: 4567, root, close: async () => undefined }) };
+  const running = runShare({ port: 0, folder: root, folderDays: 7 }, deps);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(renewed, 1);
+  assert.equal(f.calls.configs.length, 2);
+  assert.deepEqual(f.calls.revoke, [first.id]);
+  f.controller.abort();
+  assert.equal(await running, 0);
+  assert.deepEqual(f.calls.revoke, [first.id, second.id]);
+});
+
+test("folder arguments: 2d to 7d keep a link for days, 24h and 1d stay one session", async () => {
+  const { parseFolderShareArguments } = await import("./run.js");
+  assert.equal(parseFolderShareArguments(["/x", "--ttl", "7d"]).folderDays, 7);
+  assert.equal(parseFolderShareArguments(["/x", "--ttl", "2d"]).folderDays, 2);
+  assert.equal(parseFolderShareArguments(["/x", "--ttl", "24h"]).folderDays, undefined);
+  assert.equal(parseFolderShareArguments(["/x", "--ttl", "1d"]).ttlHours, 24);
+  for (const bad of ["8d", "1.5d", "0h", "25h"]) assert.throws(() => parseFolderShareArguments(["/x", "--ttl", bad]));
+});

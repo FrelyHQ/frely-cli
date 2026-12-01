@@ -1,6 +1,6 @@
 {
   "name": "frely-cli",
-  "version": "0.40.0",
+  "version": "0.44.3",
   "description": "Frely CLI — FrelyMCP gives ChatGPT, Claude, Codex and other MCP clients access to your computer",
   "license": "Apache-2.0",
   "repository": {
@@ -46,7 +46,6 @@
     "test:install": "node scripts/install-smoke.mjs",
     "build:standalone": "node scripts/build-standalone.mjs",
     "test:standalone": "node scripts/standalone-smoke.mjs",
-    "test:standalone-iroh": "node scripts/standalone-iroh-smoke.mjs",
     "test:installer": "node scripts/installer-smoke.mjs",
     "postinstall": "node scripts/skill-install.mjs"
   },
@@ -67,9 +66,6 @@
     "@types/node": "^22.20.5",
     "@types/ws": "^8.18.2",
     "typescript": "^5.9.3"
-  },
-  "optionalDependencies": {
-    "@number0/iroh": "^1.2.0"
   },
   "overrides": {
     "zod": "^4.6.6"
