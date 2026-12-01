@@ -21,7 +21,8 @@ export const SECRET_DROP_PREPARE_TOOL = "secret_drop_prepare";
 export const SECRET_DROP_APPLY_TOOL = "secret_drop_apply";
 export const SECRET_DROP_GRANT = "secret_drop";
 const KDF_INFO = "frely.secret-drop.v1";
-const KEY_TTL_MS = 20 * 60_000;
+/** The owner may paste up to 2 hours after the request (relay SECRET_DROP_PENDING_MS), then the computer has 10 minutes to apply. */
+const KEY_TTL_MS = 2 * 3_600_000 + 10 * 60_000;
 const MAX_PENDING_KEYS = 32;
 export const SECRET_DROP_MAX_BYTES = 4096;
 const DROP_ID = /^[A-Za-z0-9_-]{8,64}$/u;
