@@ -8,7 +8,7 @@ import type { IncomingMessage } from "node:http";
 export const TRANSFER_MAX_BYTES = 100 * 1024 * 1024;
 /** Request `_meta` key the relay sets on the hidden transfer_* calls; the relay removes it from whatever a client sent. */
 export const TRANSFER_META_KEY = "frely/transfer";
-export const TRANSFER_TOOLS = new Set(["transfer_check", "transfer_prepare", "transfer_upload", "transfer_download", "transfer_p2p_info", "transfer_p2p_listen", "transfer_p2p_send", "transfer_p2p_status", "transfer_p2p_cancel"]);
+export const TRANSFER_TOOLS = new Set(["transfer_check", "transfer_prepare", "transfer_upload", "transfer_download"]);
 
 /** The object stores Frely signs links for (the same two the web app's CSP allows). Plan gap G4 is closed by this list: a link to any other host is refused. */
 export const TRANSFER_STORE_HOST_SUFFIXES = [".r2.cloudflarestorage.com", ".s3.bitiful.net"] as const;

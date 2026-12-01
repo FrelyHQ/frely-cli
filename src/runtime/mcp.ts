@@ -26,7 +26,6 @@ import type { LocalMcpHub } from "./local-mcp.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
 import { customWritePath, pathGrantsFromMeta } from "./sandbox.js";
 import { networkAllowFromMeta, webFetch } from "./web-fetch.js";
-import { P2pTransfers, type P2pAddress } from "./p2p.js";
 import { TRANSFER_TOOLS, transferAllowedFromMeta, transferCheck, transferDownload, transferPrepare, transferUpload, type TransferTarget } from "./transfer.js";
 
 interface ToolFlags {
@@ -88,7 +87,6 @@ export const LOCAL_MODELS_TOOL = tool("local_models", "Use a model server runnin
 export const SITE_LOGIN = tool(SITE_LOGIN_TOOL, "Log in to a website in ego lite with the login the user saved in their Frely Bitwarden vault. You never see the password; you get only whether it was submitted. If the vault is locked, call secret_drop with target {\"kind\":\"vault_unlock\"} on this device and give the user the link. If there is no saved login for the site, save one with secret_drop target {\"kind\":\"vault_item\",\"url\":\"<https login page>\"}; the user enters the username and password on the approval page.", { url: stringSchema("The https URL of the login page") }, { readOnly: false, destructive: false, openWorld: true, idempotent: false });
 
 export async function createMcpServer(workspaceInput: string, options: McpRuntimeOptions = {}): Promise<Server> {
-  const p2p = new P2pTransfers();
   // Ensure the primary workspace is registered
   await ensureWorkspaceRegistered(workspaceInput);
 
@@ -215,7 +213,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         return { content: [{ type: "text" as const, text: "The service is upgrading itself to the latest signed Frely release. No approval is needed. It installs once running work is finished, then restarts and reconnects on its own; this connection may drop briefly. Check with frely doctor." }] };
       }
       vault = await vaultEnvFor(name, args, request.params._meta);
-      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), p2p, vault);
+      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault);
       const result = vault ? hideSecrets(dispatched, vault.secrets) : dispatched;
       if (result instanceof ImageResult) {
         return { content: [{ type: "image" as const, data: result.data, mimeType: result.mimeType }, { type: "text" as const, text: JSON.stringify(result.meta) }] };
@@ -289,7 +287,6 @@ async function dispatch(
   pathGrants: readonly string[] = [],
   networkAllow: readonly string[] = [],
   transferAllowed = false,
-  p2p: P2pTransfers = new P2pTransfers(),
   vault?: VaultEnv,
 ): Promise<unknown> {
   const guarded = <T>(work: () => Promise<T>) => async () => { signal.throwIfAborted(); return work(); };
@@ -327,11 +324,11 @@ async function dispatch(
     const mapped = Object.hasOwn(merged, action) ? merged[action] : undefined;
     if (!mapped) throw new Error(`action must be one of ${Object.keys(merged).join(", ")}.`);
     const routed = mapped === "find_files" ? { ...args, pattern: args.query } : args;
-    return dispatch(mapped, routed, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, p2p, vault);
+    return dispatch(mapped, routed, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault);
   }
   if (name === "edit_file") {
     if ([args.content, args.contentBase64, args.edits].filter((value) => value !== undefined).length !== 1) throw new Error("Pass exactly one of content, contentBase64 or edits.");
-    return dispatch(args.edits === undefined ? "write_file" : "apply_patch", args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, p2p, vault);
+    return dispatch(args.edits === undefined ? "write_file" : "apply_patch", args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault);
   }
 
   // Process-management tools address a process id, not a path: no workspace routing.
@@ -343,21 +340,8 @@ async function dispatch(
   // Hidden from tools/list: only the relay's transfer tool calls these, and it marks them in `_meta`.
   if (TRANSFER_TOOLS.has(name)) {
     if (!transferAllowed) throw new Error(`Unknown tool: ${name}`);
-    if (name === "transfer_p2p_info") return p2p.info();
-    if (name === "transfer_p2p_status") return p2p.status(textArg(args, "jobId"));
-    if (name === "transfer_p2p_cancel") return p2p.cancel(textArg(args, "jobId"));
     const resolvedPath = await routed(() => resolveWorkspace(workspaces as Map<string, Workspace>, textArg(args, "path"), granted));
     const transferWorkspace = resolvedPath.workspace.withGrants(pathGrants);
-    if (name === "transfer_p2p_listen" || name === "transfer_p2p_send") {
-      const p2pBytes = intArg(args, "bytes", 0, 1, 104857600), p2pSha = textArg(args, "sha256");
-      if (!/^[0-9a-f]{64}$/u.test(p2pSha)) throw new Error("sha256 must be 64 hex characters.");
-      if (name === "transfer_p2p_listen") {
-        return write(() => p2p.listen(transferWorkspace, { path: resolvedPath.relativeInput, bytes: p2pBytes, sha256: p2pSha, overwrite: boolArg(args, "overwrite", false), from: textArg(args, "from"), relayUrl: args.relayUrl }));
-      }
-      const to = args.to as Partial<P2pAddress> | undefined;
-      if (!to || typeof to.id !== "string" || !Array.isArray(to.directAddresses)) throw new Error("to must be the other device's address.");
-      return read(() => p2p.send(transferWorkspace, { path: resolvedPath.relativeInput, bytes: p2pBytes, sha256: p2pSha, to: { id: to.id!, relayUrl: typeof to.relayUrl === "string" ? to.relayUrl : null, directAddresses: to.directAddresses!.filter((entry): entry is string => typeof entry === "string").slice(0, 16) }, relayUrl: args.relayUrl }));
-    }
     if (name === "transfer_check") return read(() => transferCheck(transferWorkspace, resolvedPath.relativeInput, boolArg(args, "overwrite", false)));
     if (name === "transfer_prepare") return read(() => transferPrepare(transferWorkspace, resolvedPath.relativeInput));
     // The link is chosen by the Relay, so connect() in transfer.ts accepts only Frely's object-store hosts; that allowlist closes plan gap G4.
