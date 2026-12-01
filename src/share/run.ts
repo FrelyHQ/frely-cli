@@ -17,6 +17,8 @@ export interface ShareOptions {
   readonly folder?: string;
   /** Lifetime of the link in hours; the relay caps it at 24. */
   readonly ttlHours?: number;
+  /** A folder link that lasts 2 to 7 days (`--ttl 2d`..`7d`); `ttlHours` is then unused. */
+  readonly folderDays?: number;
   readonly rewriteHost?: boolean;
   readonly json?: boolean;
 }
@@ -35,6 +37,9 @@ export interface ShareDeps {
   readonly heartbeatMs?: number;
   /** How long the config file (it holds the session token) stays on disk after frpc started. */
   readonly configLifetimeMs?: number;
+  /** A folder link that lasts days asks for its next session this long before the current one ends (default 15 minutes), and again after this long on failure (default 1 minute). */
+  readonly renewLeadMs?: number;
+  readonly renewRetryMs?: number;
 }
 
 const HEARTBEAT_MS = 30_000;
@@ -43,25 +48,27 @@ const MIB = 1024 * 1024;
 
 /** `frely service share --type folder <path> [--ttl 8h|24h]`: the arguments after the type words. */
 export function parseFolderShareArguments(args: readonly string[]): ShareOptions {
-  let folder: string | undefined, ttlHours = FOLDER_DEFAULT_TTL_HOURS, json = false;
+  let folder: string | undefined, ttlHours = FOLDER_DEFAULT_TTL_HOURS, folderDays: number | undefined, json = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--ttl" || arg.startsWith("--ttl=")) {
       const value = (arg === "--ttl" ? args[++i] : arg.slice("--ttl=".length)) ?? "";
       const match = /^(\d+(?:\.\d+)?)(h|d)?$/u.exec(value);
       ttlHours = match ? Number(match[1]) * (match[2] === "d" ? 24 : 1) : NaN;
-      if (!Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24) throw new Error("--ttl must be 8h or 24h (up to 24 hours).");
+      folderDays = undefined;
+      if (Number.isFinite(ttlHours) && match?.[2] === "d" && Number.isInteger(Number(match[1])) && Number(match[1]) >= 2 && Number(match[1]) <= 7) folderDays = Number(match[1]);
+      else if (!Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24) throw new Error("--ttl must be 8h, 24h, or 2d to 7d.");
     } else if (arg === "--json") json = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.\n${folderShareUsage()}`);
     else if (folder === undefined) folder = arg;
     else throw new Error(`Usage: ${folderShareUsage()}`);
   }
   if (folder === undefined) throw new Error(`Usage: ${folderShareUsage()}`);
-  return { port: 0, folder, ttlHours, json };
+  return { port: 0, folder, ttlHours, ...(folderDays !== undefined ? { folderDays } : {}), json };
 }
 
 export function folderShareUsage(): string {
-  return "frely service share --type folder <path> [--ttl 8h|24h] [--json]";
+  return "frely service share --type folder <path> [--ttl 8h|24h|2d..7d] [--json]";
 }
 
 export function parseShareArguments(args: readonly string[]): ShareOptions {
@@ -102,30 +109,74 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = await control.create({ ...(options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder" } : {}) });
+    grant = await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder" } : {}) });
   } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
-  let gateway: Awaited<ReturnType<typeof startGateway>> | undefined, frpc: FrpcProcess | undefined, directory: string | undefined;
-  let heartbeat: ReturnType<typeof setInterval> | undefined, expiry: ReturnType<typeof setTimeout> | undefined, configTimer: ReturnType<typeof setTimeout> | undefined;
+  interface Tunnel { grant: ShareGrant; gateway: Awaited<ReturnType<typeof startGateway>>; frpc: FrpcProcess; directory: string; configTimer: ReturnType<typeof setTimeout> }
+  let current: Tunnel | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined, expiry: ReturnType<typeof setTimeout> | undefined, renewal: ReturnType<typeof setTimeout> | undefined;
+  const openTunnel = async (g: ShareGrant): Promise<Tunnel> => {
+    const gateway = await deps.startGateway({ host: new URL(g.url).hostname, targetPort: port, ...(options.rewriteHost ? { rewriteHost: true } : {}) });
+    let directory: string | undefined;
+    try {
+      directory = await mkdtemp(join(tmpdir(), "frely-share-"));
+      await chmod(directory, 0o700).catch(() => undefined);
+      const configPath = join(directory, "frpc.toml");
+      await writeFile(configPath, frpcConfigToml(g, gateway.port), { mode: 0o600 });
+      const frpc = deps.spawnFrpc(binary, configPath);
+      const configTimer = setTimeout(() => { void rm(configPath, { force: true }).catch(() => undefined); }, deps.configLifetimeMs ?? 3000);
+      return { grant: g, gateway, frpc, directory, configTimer };
+    } catch (error) {
+      await gateway.close().catch(() => undefined);
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+  };
+  const closeTunnel = async (t: Tunnel | undefined): Promise<void> => {
+    if (!t) return;
+    clearTimeout(t.configTimer);
+    t.frpc.kill();
+    await t.gateway.close().catch(() => undefined);
+    await rm(t.directory, { recursive: true, force: true }).catch(() => undefined);
+    await control.revoke(t.grant.id).catch(() => undefined);
+  };
   try {
-    gateway = await deps.startGateway({ host: new URL(grant.url).hostname, targetPort: port, ...(options.rewriteHost ? { rewriteHost: true } : {}) });
-    directory = await mkdtemp(join(tmpdir(), "frely-share-"));
-    await chmod(directory, 0o700).catch(() => undefined);
-    const configPath = join(directory, "frpc.toml");
-    await writeFile(configPath, frpcConfigToml(grant, gateway.port), { mode: 0o600 });
-    frpc = deps.spawnFrpc(binary, configPath);
-    configTimer = setTimeout(() => { void rm(configPath, { force: true }).catch(() => undefined); }, deps.configLifetimeMs ?? 3000);
+    current = await openTunnel(grant);
     announce(grant, options, deps.write);
-
+    // A folder link that lasts days is a chain of 24 h sessions: shortly before one ends, a new one is issued for the same link and swapped in.
+    const linkEnd = grant.folder?.expiresAt ?? grant.expiresAt;
     const stopped = new Promise<string>((resolve) => {
       let failures = 0;
       const stop = (reason: string) => resolve(reason);
       deps.signal.addEventListener("abort", () => stop("Stopped."), { once: true });
-      void frpc!.done.then(({ code, stderr }) => stop(`frpc exited${code === null ? "" : ` with code ${code}`}${stderr.trim() ? `: ${stderr.trim().split("\n").slice(-3).join(" | ")}` : "."}`));
-      expiry = setTimeout(() => stop("The link expired."), Math.max(0, Date.parse(grant.expiresAt) - Date.now()));
+      const watch = (t: Tunnel) => { void t.frpc.done.then(({ code, stderr }) => { if (t === current) stop(`frpc exited${code === null ? "" : ` with code ${code}`}${stderr.trim() ? `: ${stderr.trim().split("\n").slice(-3).join(" | ")}` : "."}`); }); };
+      const arm = (t: Tunnel) => {
+        if (expiry) clearTimeout(expiry);
+        if (renewal) clearTimeout(renewal);
+        const sessionEnd = Date.parse(t.grant.expiresAt);
+        const renewable = grant.folder !== undefined && sessionEnd < Date.parse(linkEnd) && control.renew !== undefined;
+        expiry = setTimeout(() => stop("The link expired."), Math.max(0, sessionEnd - Date.now()));
+        if (renewable) {
+          const tryRenew = (): void => {
+            void (async () => {
+              const next = await control.renew!(t.grant);
+              const tunnel = await openTunnel(next);
+              const old = current;
+              current = tunnel;
+              watch(tunnel);
+              arm(tunnel);
+              await closeTunnel(old);
+            })().catch(() => { renewal = setTimeout(tryRenew, deps.renewRetryMs ?? 60_000); });
+          };
+          renewal = setTimeout(tryRenew, Math.max(0, sessionEnd - Date.now() - (deps.renewLeadMs ?? 15 * 60_000)));
+        }
+      };
+      watch(current!);
+      arm(current!);
       heartbeat = setInterval(() => {
-        void control.heartbeat(grant.id).then((status) => {
+        const id = current!.grant.id;
+        void control.heartbeat(id).then((status) => {
           failures = 0;
-          if (!status.active) stop(describe(status.reason));
+          if (!status.active && current!.grant.id === id) stop(describe(status.reason));
         }, () => { failures += 1; if (failures >= HEARTBEAT_FAILURES) stop("Frely could not be reached."); });
       }, deps.heartbeatMs ?? HEARTBEAT_MS);
     });
@@ -135,12 +186,10 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   } finally {
     if (heartbeat) clearInterval(heartbeat);
     if (expiry) clearTimeout(expiry);
-    if (configTimer) clearTimeout(configTimer);
-    frpc?.kill();
-    await gateway?.close().catch(() => undefined);
+    if (renewal) clearTimeout(renewal);
+    await closeTunnel(current);
     await folderServer?.close().catch(() => undefined);
-    if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
-    await control.revoke(grant.id).catch(() => undefined);
+    if (!current) await control.revoke(grant.id).catch(() => undefined);
   }
 }
 
@@ -151,9 +200,9 @@ function describe(reason: string | undefined): string {
 }
 
 function announce(grant: ShareGrant, options: ShareOptions, write: (text: string) => void): void {
-  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
+  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.folder?.expiresAt ?? grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
   write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.url}\n`);
-  write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.expiresAt}.\n`);
+  write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.folder?.expiresAt ?? grant.expiresAt}.\n`);
   write(grant.folder ? `Only you can open it until you change that on the link page (${grant.folder.visibility}). Press Ctrl+C to stop.\n` : "Anyone with the link can open it. Press Ctrl+C to stop.\n");
 }
 
