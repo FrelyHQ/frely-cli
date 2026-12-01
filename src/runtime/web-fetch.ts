@@ -34,19 +34,24 @@ for (const [network, prefix] of [
   ["::", 128], ["::1", 128], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23], ["2001:db8::", 32], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
 ] as const) blocked.addSubnet(network, prefix, "ipv6");
 
+/** The IPv4 address inside an IPv4-mapped or NAT64 IPv6 address, or null. Bun's resolver reports IPv4 hosts as `::ffff:a.b.c.d`. */
+function embeddedIPv4(address: string): string | null {
+  if (isIP(address) !== 6) return null;
+  const mapped = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/iu.exec(address);
+  if (mapped?.[1]) return mapped[1];
+  const hexMapped = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/iu.exec(address);
+  if (!hexMapped) return null;
+  const high = Number.parseInt(hexMapped[1]!, 16), low = Number.parseInt(hexMapped[2]!, 16);
+  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+}
+
 /** True when the address is not a plain public internet address. IPv4-mapped and NAT64 IPv6 forms are judged by the IPv4 address inside. */
 export function isBlockedAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 4) return blocked.check(address, "ipv4");
   if (family !== 6) return true;
-  const mapped = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/iu.exec(address);
-  if (mapped?.[1]) return blocked.check(mapped[1], "ipv4");
-  const hexMapped = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/iu.exec(address);
-  if (hexMapped) {
-    const high = Number.parseInt(hexMapped[1]!, 16), low = Number.parseInt(hexMapped[2]!, 16);
-    return blocked.check(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`, "ipv4");
-  }
-  return blocked.check(address, "ipv6");
+  const inner = embeddedIPv4(address);
+  return inner ? blocked.check(inner, "ipv4") : blocked.check(address, "ipv6");
 }
 
 /** Request `_meta` key the relay sets on a web_fetch call with the targets the owner opened; the relay overwrites anything a client sent. */
@@ -64,7 +69,8 @@ for (const [network, prefix] of [["fc00::", 7], ["fe80::", 10]] as const) lan.ad
 const METADATA_ADDRESSES = new Set(["169.254.169.254", "169.254.170.2", "fd00:ec2::254"]);
 
 /** True when one `allow` entry opens this host name or address. "lan" covers the private ranges, not loopback or metadata. */
-export function allowEntryMatches(entry: string, hostname: string, address: string): boolean {
+export function allowEntryMatches(entry: string, hostname: string, rawAddress: string): boolean {
+  const address = embeddedIPv4(rawAddress) ?? rawAddress;
   const value = entry.trim().toLowerCase();
   if (value === "lan") return !METADATA_ADDRESSES.has(address) && lan.check(address, isIP(address) === 6 ? "ipv6" : "ipv4");
   if (value === hostname.toLowerCase()) return true;
