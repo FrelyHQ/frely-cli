@@ -4,13 +4,15 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { pathProtection, type PathProtection } from "../runtime/protected-paths.js";
+import { folderPageHtml } from "./folder-page.js";
 
 /**
  * The read-only file server behind `frely service share --type folder`. It listens on 127.0.0.1 only; frpc reaches it through the share
- * gateway, and the edge checks who may open the link. It returns a JSON listing and raw bytes and decides nothing about previews: which
- * file shows inline is the web page's rule (the same one the `/f/<code>` page uses), sent here as `?type=` and honoured only for the
- * safe types below. Everything else is a download with `nosniff`, so a shared HTML or SVG file never runs as a page.
+ * gateway, and the edge checks who may open the link. It serves the browse page at `/`, a JSON listing and raw bytes. Which file shows
+ * inline is the page's choice, sent here as `?type=` and honoured only for the safe types below. Everything else is a download with
+ * `nosniff`, so a shared HTML or SVG file never runs as a page.
  *
+ * GET /                                                 (the browse page)
  * GET /_list?path=<relative dir>&offset=<n>&limit=<n>&sort=name|size|mtime&order=asc|desc
  * GET /_file?path=<relative file>[&type=<mime>]      (Range supported)
  */
@@ -45,11 +47,10 @@ export interface FolderServerOptions {
 
 function refuse(response: ServerResponse, status: number, message: string): void {
   if (response.headersSent) { response.destroy(); return; }
-  response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", ...CORS });
+  response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", });
   response.end(`${message}\n`);
 }
 
-const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, HEAD, OPTIONS", "access-control-allow-headers": "range", "access-control-expose-headers": "content-range, content-length, accept-ranges" } as const;
 const hidden = (name: string): boolean => name.startsWith(".");
 
 /** The path under the root, or null when it escapes it, names a dot file, or is protected. Symlinks are resolved and must stay inside. */
@@ -118,11 +119,10 @@ async function serveFile(root: string, query: URLSearchParams, request: Incoming
     "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${name}`,
     "x-content-type-options": "nosniff",
     "content-security-policy": "sandbox; default-src 'none'",
-    "cross-origin-resource-policy": "cross-origin",
+    "cross-origin-resource-policy": "same-origin",
     "accept-ranges": "bytes",
     "cache-control": "no-store",
     "last-modified": info.mtime.toUTCString(),
-    ...CORS,
   };
   if (range) {
     response.writeHead(206, { ...headers, "content-range": `bytes ${range.start}-${range.end}/${info.size}`, "content-length": range.end - range.start + 1 });
@@ -144,8 +144,6 @@ export async function startFolderServer(options: FolderServerOptions): Promise<F
   if (protection.readBlocked(root)) throw new Error("That folder holds credentials and cannot be shared.");
   const server: Server = createServer((request, response) => {
     void (async () => {
-      // The page on frely.cloud reads the listing and files across origins; the share edge has already checked the viewer's token.
-      if (request.method === "OPTIONS") { response.writeHead(204, { ...CORS, "access-control-max-age": "600" }); response.end(); return; }
       if (request.method !== "GET" && request.method !== "HEAD") return refuse(response, 405, "Read only");
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/_list") {
@@ -154,8 +152,14 @@ export async function startFolderServer(options: FolderServerOptions): Promise<F
           ...(url.searchParams.get("sort") ? { sort: url.searchParams.get("sort")! } : {}), ...(url.searchParams.get("order") ? { order: url.searchParams.get("order")! } : {}),
         }, protection);
         if (!listing) return refuse(response, 404, "Not found");
-        response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", ...CORS });
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
         response.end(request.method === "HEAD" ? undefined : JSON.stringify(listing));
+        return;
+      }
+      if (url.pathname === "/") {
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+          "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" });
+        response.end(request.method === "HEAD" ? undefined : folderPageHtml(basename(root) || "folder"));
         return;
       }
       if (url.pathname === "/_file") return serveFile(root, url.searchParams, request, response, protection);
