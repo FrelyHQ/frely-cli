@@ -31,7 +31,7 @@ import { createLocalModelsHub } from "./provider/local-models.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askSecretTerminal, askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
 import { DEFAULT_LOCAL_MODEL_URLS, probeLocalEndpoints } from "./provider/local.js";
-import { probeLoopback, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
+import { folderShareUsage, probeLoopback, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
 import { accountServiceControl } from "./share/service-control.js";
 import { ensureFrpc } from "./share/frpc.js";
@@ -783,6 +783,11 @@ async function main(): Promise<void> {
       process.exitCode = await runShareCommand([port, ...rest], { write: (text) => { stdout.write(text); }, interactive: Boolean(stdin.isTTY && stdout.isTTY) });
       return;
     }
+    if (action === "share" && option(args, "--type") === "folder") {
+      const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type"));
+      process.exitCode = await runShareCommand(rest, { write: (text) => { stdout.write(text); }, interactive: Boolean(stdin.isTTY && stdout.isTTY) }, "folder");
+      return;
+    }
     if (action === "share" && option(args, "--type") === "task") {
       const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type"));
       process.exitCode = await shareTaskCommand(rest, { out: (text) => { stdout.write(text); }, err: (text) => { process.stderr.write(text); }, interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY) });
@@ -795,7 +800,7 @@ async function main(): Promise<void> {
       if (share) await unshareTask(share.name);
     }
     if (action === undefined || action === "help" || action === "--help") {
-      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--rewrite-host] [--json]\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
+      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--rewrite-host] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
       return;
     }
     const controller = new AbortController();
