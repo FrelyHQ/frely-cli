@@ -48,6 +48,17 @@ test("pages downloads, honours Range and inline only for safe types", async () =
     assert.equal(await part.text(), "world");
     assert.equal((await fetch(`${url}/_file?path=a.txt`, { headers: { range: "bytes=99-" } })).status, 416);
 });
+test("serves the browse page at the root with a locked-down policy and the folder name escaped", async () => {
+    const url = await setup();
+    const page = await fetch(`${url}/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type")!, /text\/html/u);
+    assert.match(page.headers.get("content-security-policy")!, /default-src 'none'/u);
+    assert.equal(page.headers.get("access-control-allow-origin"), null);
+    const html = await page.text();
+    assert.ok(html.includes("/_list?") && html.includes("Shared folder"));
+    assert.equal((await fetch(`${url}/other`)).status, 404);
+});
 test("is read only", async () => {
     const url = await setup();
     assert.equal((await fetch(`${url}/_file?path=a.txt`, { method: "POST" })).status, 405);
