@@ -134,6 +134,9 @@ test("a proxy's fake-IP answer (198.18.0.0/15) is accepted for transfers, other 
   const check = (address: string) => checkedTarget(url, { allow: [TRANSFER_FAKE_IP_RANGE], resolve: async () => [address] });
   assert.deepEqual(await check("198.18.5.153"), { address: "198.18.5.153" });
   assert.deepEqual(await check("198.19.255.1"), { address: "198.19.255.1" });
+  // Bun's resolver reports an IPv4 host as an IPv4-mapped IPv6 address too; that is the form the shipped binary saw on mbp.
+  assert.deepEqual(await check("::ffff:198.18.5.153"), { address: "::ffff:198.18.5.153" });
+  await assert.rejects(check("::ffff:10.0.0.5"), /private or local network/u);
   for (const address of ["10.0.0.5", "127.0.0.1", "169.254.169.254", "192.168.1.1"]) await assert.rejects(check(address), /private or local network/u, address);
   // web_fetch passes no allow list, so it still refuses the fake-IP range.
   await assert.rejects(checkedTarget(url, { resolve: async () => ["198.18.5.153"] }), /private or local network/u);
