@@ -11,7 +11,9 @@ const SHARES_PATH = "/api/user/device-relay/shares";
 export interface ShareHeartbeat { readonly active: boolean; readonly reason?: string; readonly remainingBytes: number; readonly expiresAt: string }
 
 export interface ShareControl {
-  create(input: { ttlSeconds?: number; folderLabel?: string }): Promise<ShareGrant>;
+  create(input: { ttlSeconds?: number; folderLabel?: string; folderDays?: number }): Promise<ShareGrant>;
+  /** A folder link that lasts days: a new 24 h session for the same link, to swap in before the current one ends. */
+  renew?(current: ShareGrant): Promise<ShareGrant>;
   heartbeat(sessionId: string): Promise<ShareHeartbeat>;
   revoke(sessionId: string): Promise<void>;
 }
@@ -23,8 +25,8 @@ type CallResult = { isError?: boolean; content?: unknown; structuredContent?: un
  * approval, so the first call answers with an approval code and link, and this waits for the decision with the shared approval wait and then
  * repeats the call once. Heartbeat and revoke of the running session use Frely's share route as the signed-in user.
  */
-export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
-  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}) };
+export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string; folderDays?: number }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
+  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}) };
   const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: "shares.create", arguments: arguments_ }) as Promise<CallResult>;
   let result = await call(args);
   const hint = permissionHint(result);
@@ -54,13 +56,18 @@ export async function accountShareControl(): Promise<ShareControl> {
   return {
     async create(input) {
       const controller = await openController();
-      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}) }); }
+      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}) }); }
       finally { await controller.close().catch(() => undefined); }
     },
     async heartbeat(sessionId) {
       const value = await call({ action: "heartbeat", sessionId });
       if (!value || typeof value !== "object" || typeof (value as { active?: unknown }).active !== "boolean") throw new Error("Frely returned an invalid share status.");
       return value as ShareHeartbeat;
+    },
+    async renew(current) {
+      if (!current.folder) throw new Error("Only a folder share can be renewed.");
+      const value = await call({ action: "folder_renew", code: current.folder.code });
+      return parseShareGrant({ ...(value as Record<string, unknown>), folder: { ...current.folder } });
     },
     async revoke(sessionId) { await call({ action: "revoke", sessionId }); },
   };
