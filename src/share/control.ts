@@ -15,7 +15,7 @@ export type FolderVisibility = "self" | "team" | "link";
 export const FOLDER_VISIBILITIES: readonly FolderVisibility[] = ["self", "team", "link"];
 
 export interface ShareControl {
-  create(input: { ttlSeconds?: number; folderLabel?: string; folderDays?: number; folderVisibility?: FolderVisibility }): Promise<ShareGrant>;
+  create(input: { ttlSeconds?: number; folderLabel?: string; folderPath?: string; folderDays?: number; folderVisibility?: FolderVisibility }): Promise<ShareGrant>;
   heartbeat(sessionId: string): Promise<ShareHeartbeat>;
   revoke(sessionId: string): Promise<void>;
 }
@@ -27,8 +27,8 @@ type CallResult = { isError?: boolean; content?: unknown; structuredContent?: un
  * approval, so the first call answers with an approval code and link, and this waits for the decision with the shared approval wait and then
  * repeats the call once. Heartbeat and revoke of the running session use Frely's share route as the signed-in user.
  */
-export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string; folderDays?: number; folderVisibility?: FolderVisibility }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
-  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}) };
+export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string; folderPath?: string; folderDays?: number; folderVisibility?: FolderVisibility }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
+  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderPath !== undefined ? { folderPath: input.folderPath } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}) };
   const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: "shares.create", arguments: arguments_ }) as Promise<CallResult>;
   let result = await call(args);
   const hint = permissionHint(result);
@@ -58,7 +58,7 @@ export async function accountShareControl(): Promise<ShareControl> {
   return {
     async create(input) {
       const controller = await openController();
-      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}) }); }
+      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderPath !== undefined ? { folderPath: input.folderPath } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}) }); }
       finally { await controller.close().catch(() => undefined); }
     },
     async heartbeat(sessionId) {

@@ -113,7 +113,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder" } : {}), ...(options.folderVisibility !== undefined ? { folderVisibility: options.folderVisibility } : {}) });
+    grant = await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder", folderPath: folderServer!.root } : {}), ...(options.folderVisibility !== undefined ? { folderVisibility: options.folderVisibility } : {}) });
   } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
   interface Tunnel { grant: ShareGrant; gateway: Awaited<ReturnType<typeof startGateway>>; frpc: FrpcProcess; directory: string; configTimer: ReturnType<typeof setTimeout> }
   let current: Tunnel | undefined;
