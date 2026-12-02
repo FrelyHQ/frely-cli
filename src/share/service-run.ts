@@ -7,7 +7,7 @@ import { listLocalServices, removeLocalService, saveLocalService, type LocalServ
 import { ensureFrpc } from "./frpc.js";
 import { modelShareArguments, parseModelShareArguments, shareModel, MODEL_SHARE_USAGE, type ModelShareDeps } from "./model-share.js";
 import { ALLOWANCE_NOTE, remainingAllowanceLine } from "./allowance.js";
-import { probeLoopback, spawnFrpcProcess, type FrpcProcess } from "./run.js";
+import { describeFrpcExit, probeLoopback, spawnFrpcProcess, waitForTunnel, type FrpcProcess } from "./run.js";
 
 const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_FAILURES = 3;
@@ -82,6 +82,8 @@ export async function runServiceSession(service: Pick<LocalService, "serviceShar
     await writeFile(configPath, serviceFrpcConfigToml(grant, service.port), { mode: 0o600 });
     frpc = deps.spawnFrpc(binary, configPath);
     configTimer = setTimeout(() => { void rm(configPath, { force: true }).catch(() => undefined); }, deps.configLifetimeMs ?? 3000);
+    const up = await waitForTunnel(frpc);
+    if (!up.ok) return { reason: up.reason, stopped: false };
     deps.onGrant?.(grant);
     let stoppedByUser = false;
     const reason = await new Promise<string>((resolve) => {
@@ -89,7 +91,7 @@ export async function runServiceSession(service: Pick<LocalService, "serviceShar
       const stop = (text: string) => resolve(text);
       if (deps.signal.aborted) stop("Stopped.");
       deps.signal.addEventListener("abort", () => { stoppedByUser = true; stop("Stopped."); }, { once: true });
-      void frpc!.done.then(({ code, stderr }) => stop(`frpc exited${code === null ? "" : ` with code ${code}`}${stderr.trim() ? `: ${stderr.trim().split("\n").slice(-3).join(" | ")}` : "."}`));
+      void frpc!.done.then(({ code, stderr }) => stop(describeFrpcExit(code, stderr)));
       expiry = setTimeout(() => stop("The session expired."), Math.max(0, Date.parse(grant.expiresAt) - Date.now()));
       heartbeat = setInterval(() => {
         void deps.control.heartbeat(grant.id).then((status) => {

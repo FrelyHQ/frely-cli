@@ -51,7 +51,7 @@ export function parseShareGrant(value: unknown): ShareGrant {
  * The frpc config for a share: one http proxy that points at the local gateway on loopback. No client plugin, no admin port and no
  * other proxy type are ever written, and `localIP` is fixed here, never taken from the relay.
  */
-export function frpcConfigToml(grant: ShareGrant, gatewayPort: number): string {
+export function frpcConfigToml(grant: ShareGrant, gatewayPort: number, env: NodeJS.ProcessEnv = process.env): string {
   if (!Number.isInteger(gatewayPort) || gatewayPort < 1 || gatewayPort > 65535) throw new Error("Invalid gateway port.");
   const q = (text: string): string => JSON.stringify(text);
   return [
@@ -61,8 +61,9 @@ export function frpcConfigToml(grant: ShareGrant, gatewayPort: number): string {
     `loginFailExit = true`,
     `metadatas.token = ${q(grant.frpc.token)}`,
     `transport.tls.enable = true`,
+    ...frpcTransportLines(env),
     `log.to = "console"`,
-    `log.level = "warn"`,
+    `log.level = "info"`,
     ``,
     `[[proxies]]`,
     `name = ${q(grant.frpc.proxyName)}`,
@@ -72,4 +73,27 @@ export function frpcConfigToml(grant: ShareGrant, gatewayPort: number): string {
     `subdomain = ${q(grant.frpc.subdomain)}`,
     ``,
   ].join("\n");
+}
+
+/**
+ * frpc dials frps with a raw TCP connection, which the command sandbox (SANDBOX_RUNTIME=1) only allows through its own local proxy:
+ * outside that proxy the dial fails after about 10 seconds. Inside the sandbox frpc is therefore pointed at the proxy the sandbox
+ * advertises (it accepts HTTP CONNECT to any host and port). Outside the sandbox nothing changes: no proxy variable is read.
+ */
+export function sandboxProxyUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (env.SANDBOX_RUNTIME !== "1") return undefined;
+  for (const name of ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) {
+    const value = env[name]?.trim();
+    if (!value) continue;
+    try {
+      const url = new URL(value);
+      if (["http:", "https:", "socks5:", "socks5h:"].includes(url.protocol) && url.hostname) return value;
+    } catch { /* not a URL: try the next variable */ }
+  }
+  return undefined;
+}
+
+export function frpcTransportLines(env: NodeJS.ProcessEnv = process.env): string[] {
+  const proxy = sandboxProxyUrl(env);
+  return proxy ? [`transport.proxyURL = ${JSON.stringify(proxy.replace(/^socks5h:/u, "socks5:"))}`] : [];
 }

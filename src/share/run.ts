@@ -25,7 +25,46 @@ export interface ShareOptions {
   readonly json?: boolean;
 }
 
-export interface FrpcProcess { readonly done: Promise<{ code: number | null; stderr: string }>; kill(): void }
+/** `stderr` is frpc's own log tail (stdout and stderr together): frpc logs to stdout, so the reason for an exit is there. `onOutput` hands over each chunk of it. */
+export interface FrpcProcess { readonly done: Promise<{ code: number | null; stderr: string }>; kill(): void; readonly onOutput?: (listener: (text: string) => void) => void }
+
+const STRIP_ANSI = /\u001b\[[0-9;]*m/gu;
+export const TUNNEL_READY_MS = 20_000;
+
+/** The last lines of frpc's log, without colour codes, for a message to the person. */
+function lastLines(text: string, count = 3): string {
+  return text.replace(STRIP_ANSI, "").trim().split("\n").filter((line) => line.trim()).slice(-count).join(" | ");
+}
+
+function sandboxHint(tail: string, env: NodeJS.ProcessEnv): string {
+  return env.SANDBOX_RUNTIME === "1" && /dial|connect|timeout|proxy|refused|i\/o/iu.test(tail) ? " This command runs in the Frely sandbox, which only lets the relay connection through its own proxy; if the proxy refused it, the sandbox network policy blocks the relay address." : "";
+}
+
+/** Describes how frpc ended, with the real reason from its log; a sandboxed run that cannot reach the relay says so. */
+export function describeFrpcExit(code: number | null, log: string, env: NodeJS.ProcessEnv = process.env): string {
+  const tail = lastLines(log);
+  return `frpc exited${code === null ? "" : ` with code ${code}`}${tail ? `: ${tail}` : " without a message."}${sandboxHint(tail, env)}`;
+}
+
+/**
+ * Waits until frpc has logged in and registered its proxy, so a link is only announced once it can work. Resolves with the reason when frpc
+ * exits or reports an error first, or when it is still not up after `timeoutMs`. A process that cannot report its output counts as up.
+ */
+export async function waitForTunnel(frpc: FrpcProcess, timeoutMs: number = TUNNEL_READY_MS, env: NodeJS.ProcessEnv = process.env): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!frpc.onOutput) return { ok: true };
+  return new Promise((resolve) => {
+    let log = "", settled = false;
+    const finish = (result: { ok: true } | { ok: false; reason: string }) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
+    const timer = setTimeout(() => finish({ ok: false, reason: `frpc did not connect to the relay within ${Math.round(timeoutMs / 1000)} seconds${log.trim() ? `: ${lastLines(log)}` : "."}` }), timeoutMs);
+    frpc.onOutput!((text) => {
+      log += text;
+      const clean = log.replace(STRIP_ANSI, "");
+      if (/start proxy success/u.test(clean)) finish({ ok: true });
+      else if (/\bstart error\b|login to the server failed/u.test(clean)) finish({ ok: false, reason: `frpc could not set up the share: ${lastLines(log, 2)}${sandboxHint(lastLines(log), env)}` });
+    });
+    void frpc.done.then(({ code, stderr }) => finish({ ok: false, reason: describeFrpcExit(code, stderr || log, env) }));
+  });
+}
 
 export interface ShareDeps {
   readonly control: () => Promise<ShareControl>;
@@ -39,6 +78,8 @@ export interface ShareDeps {
   readonly heartbeatMs?: number;
   /** How long the config file (it holds the session token) stays on disk after frpc started. */
   readonly configLifetimeMs?: number;
+  /** How long to wait for frpc to reach the relay before the share fails instead of printing a link. */
+  readonly readyMs?: number;
 }
 
 const HEARTBEAT_MS = 30_000;
@@ -145,12 +186,15 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   };
   try {
     current = await openTunnel(grant);
+    const up = await Promise.race([waitForTunnel(current.frpc, deps.readyMs), new Promise<{ ok: true }>((resolve) => { if (deps.signal.aborted) resolve({ ok: true }); else deps.signal.addEventListener("abort", () => resolve({ ok: true }), { once: true }); })]);
+    if (!up.ok) throw new Error(up.reason);
+    if (deps.signal.aborted) return 0;
     announce(grant, options, deps.write);
     const stopped = new Promise<string>((resolve) => {
       let failures = 0;
       const stop = (reason: string) => resolve(reason);
       deps.signal.addEventListener("abort", () => stop("Stopped."), { once: true });
-      const watch = (t: Tunnel) => { void t.frpc.done.then(({ code, stderr }) => { if (t === current) stop(`frpc exited${code === null ? "" : ` with code ${code}`}${stderr.trim() ? `: ${stderr.trim().split("\n").slice(-3).join(" | ")}` : "."}`); }); };
+      const watch = (t: Tunnel) => { void t.frpc.done.then(({ code, stderr }) => { if (t === current) stop(describeFrpcExit(code, stderr)); }); };
       expiry = setTimeout(() => stop("The link expired."), Math.max(0, Date.parse(current!.grant.expiresAt) - Date.now()));
       watch(current!);
       heartbeat = setInterval(() => {
@@ -198,14 +242,17 @@ export function probeLoopback(port: number): Promise<boolean> {
 }
 
 export function spawnFrpcProcess(binary: string, configPath: string): FrpcProcess {
-  const child = spawn(binary, ["-c", configPath], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  const child = spawn(binary, ["-c", configPath], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let stderr = "";
-  child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4000); });
+  const listeners: Array<(text: string) => void> = [];
+  const take = (chunk: Buffer) => { const text = chunk.toString("utf8"); stderr = (stderr + text).slice(-4000); for (const listener of listeners) listener(text); };
+  child.stdout.on("data", take);
+  child.stderr.on("data", take);
   const done = new Promise<{ code: number | null; stderr: string }>((resolve) => {
     child.once("error", (error) => resolve({ code: null, stderr: error.message }));
     child.once("exit", (code) => resolve({ code, stderr }));
   });
-  return { done, kill: () => { child.kill(); } };
+  return { done, kill: () => { child.kill(); }, onOutput: (listener) => { listeners.push(listener); if (stderr) listener(stderr); } };
 }
 
 export async function runShareCommand(args: readonly string[], io: { write: (text: string) => void; interactive: boolean }, kind: "http" | "folder" = "http"): Promise<number> {
