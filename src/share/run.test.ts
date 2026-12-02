@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
 import test from "node:test";
-import { parseShareArguments, runShare, type FrpcProcess, type ShareDeps } from "./run.js";
-import type { ShareGrant } from "./frpc-config.js";
+import { describeFrpcExit, parseShareArguments, runShare, waitForTunnel, type FrpcProcess, type ShareDeps } from "./run.js";
+import { frpcConfigToml, sandboxProxyUrl, type ShareGrant } from "./frpc-config.js";
 import type { ShareControl, ShareHeartbeat } from "./control.js";
 
 const grant = (expiresAt = new Date(Date.now() + 3600_000).toISOString()): ShareGrant => ({
@@ -141,4 +141,56 @@ test("folder arguments: 2d to 7d keep a link for days, 24h and 1d stay one sessi
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "24h"]).folderDays, undefined);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "1d"]).ttlHours, 24);
   for (const bad of ["8d", "1.5d", "0h", "25h"]) assert.throws(() => parseFolderShareArguments(["/x", "--ttl", bad]));
+});
+
+/** A frpc stand-in that logs the given lines and then, optionally, exits. */
+function loggingFrpc(lines: string[], exit?: { code: number }): FrpcProcess {
+  let listener: (text: string) => void = () => undefined;
+  let finish: (value: { code: number | null; stderr: string }) => void = () => undefined;
+  const done = new Promise<{ code: number | null; stderr: string }>((resolve) => { finish = resolve; });
+  setTimeout(() => { for (const line of lines) listener(line + "\n"); if (exit) finish({ code: exit.code, stderr: lines.join("\n") }); }, 5);
+  return { done, kill: () => finish({ code: 0, stderr: "" }), onOutput: (l) => { listener = l; } };
+}
+
+test("a link is only printed once frpc has registered its proxy", async () => {
+  const g = fixture();
+  const deps: ShareDeps = { ...g.deps, spawnFrpc: () => loggingFrpc(["[I] login to server success", "[I] [share] start proxy success"]) };
+  const running = runShare({ port: 3000 }, deps);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.match(g.log.join(""), /Sharing http/u);
+  g.controller.abort();
+  assert.equal(await running, 0);
+});
+
+test("a sandboxed frpc that cannot dial the relay fails with the real reason and never prints the link", async () => {
+  const g = fixture();
+  const deps: ShareDeps = { ...g.deps, spawnFrpc: () => loggingFrpc(["\u001b[1;33m[W] connect to server error: dial tcp 203.0.113.7:7000: i/o timeout"], { code: 1 }) };
+  await assert.rejects(runShare({ port: 3000 }, deps), /frpc exited with code 1: .*dial tcp 203\.0\.113\.7:7000: i\/o timeout/u);
+  assert.doesNotMatch(g.log.join(""), /Sharing http/u);
+  assert.equal(g.calls.revoke.length, 1);
+});
+
+test("a frpc that never connects fails after the wait instead of printing a dead link", async () => {
+  const g = fixture();
+  const deps: ShareDeps = { ...g.deps, readyMs: 30, spawnFrpc: () => ({ done: new Promise(() => undefined), kill: () => undefined, onOutput: () => undefined }) };
+  await assert.rejects(runShare({ port: 3000 }, deps), /did not connect to the relay within/u);
+  assert.doesNotMatch(g.log.join(""), /Sharing http/u);
+});
+
+test("waitForTunnel: a refused proxy registration and an exit are reported with frpc's own words", async () => {
+  const refused = await waitForTunnel(loggingFrpc(["[W] [share] start error: subdomain is not supported"]), 1000);
+  assert.equal(refused.ok, false);
+  assert.match(refused.ok ? "" : refused.reason, /start error: subdomain is not supported/u);
+  assert.match(describeFrpcExit(1, ""), /without a message/u);
+  assert.match(describeFrpcExit(1, "dial tcp x: i/o timeout", { SANDBOX_RUNTIME: "1" }), /Frely sandbox/u);
+  assert.doesNotMatch(describeFrpcExit(1, "dial tcp x: i/o timeout", {}), /sandbox/u);
+});
+
+test("inside the sandbox frpc is sent through the sandbox proxy; outside nothing changes", () => {
+  const env = { SANDBOX_RUNTIME: "1", HTTPS_PROXY: "http://u:p@localhost:51234" };
+  assert.equal(sandboxProxyUrl(env), "http://u:p@localhost:51234");
+  assert.equal(sandboxProxyUrl({ HTTPS_PROXY: "http://localhost:1" }), undefined);
+  assert.equal(sandboxProxyUrl({ SANDBOX_RUNTIME: "1", HTTPS_PROXY: "not a url", ALL_PROXY: "socks5h://localhost:9" }), "socks5h://localhost:9");
+  assert.match(frpcConfigToml(grant(), 45678, env), /transport\.proxyURL = "http:\/\/u:p@localhost:51234"/u);
+  assert.doesNotMatch(frpcConfigToml(grant(), 45678, {}), /proxyURL/u);
 });

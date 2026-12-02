@@ -1,3 +1,4 @@
+import { frpcTransportLines } from "./frpc-config.js";
 /** What the relay returns for a service session (`POST /api/user/device-relay/services`, action session). */
 export interface ServiceGrant {
   readonly id: string;
@@ -69,7 +70,7 @@ export function parseServiceRecord(value: unknown): ServiceShareRecord {
  * from the author's own command line; the relay never supplies a target. No client plugin, no admin port and no other proxy type are written.
  * The stcp key and `allowUsers` (Frely's visitor) come from the grant.
  */
-export function serviceFrpcConfigToml(grant: ServiceGrant, localPort: number): string {
+export function serviceFrpcConfigToml(grant: ServiceGrant, localPort: number, env: NodeJS.ProcessEnv = process.env): string {
   if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) throw new Error("Invalid local port.");
   const q = (text: string): string => JSON.stringify(text);
   return [
@@ -79,8 +80,9 @@ export function serviceFrpcConfigToml(grant: ServiceGrant, localPort: number): s
     `loginFailExit = true`,
     `metadatas.token = ${q(grant.frpc.token)}`,
     `transport.tls.enable = true`,
+    ...frpcTransportLines(env),
     `log.to = "console"`,
-    `log.level = "warn"`,
+    `log.level = "info"`,
     ``,
     `[[proxies]]`,
     `name = "svc"`,
