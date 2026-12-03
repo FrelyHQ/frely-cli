@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tasksDir } from "../task/definition.js";
+import { ensureWorkRoot, worktreesDir } from "../runtime/work-root.js";
 import type { Runner, RunnerContext } from "../task/runner.js";
 import { taskEnv } from "../task/runner.js";
 import type { TaskRunRecord } from "../task/run-store.js";
@@ -66,7 +66,9 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
         await git(workdir, ["commit", "-q", "--allow-empty", "-m", "start"]);
         kind = "scratch";
       } else if (mode === "worktree" || mode === "read") {
-        const root = join(tasksDir(), "worktrees");
+        // New worktrees live in the Frely work area (FrelyMCP cannot read it); worktrees an older version made stay where they are.
+        await ensureWorkRoot();
+        const root = worktreesDir();
         await mkdir(root, { recursive: true, mode: 0o700 });
         workdir = join(root, record.runId);
         branch = `frely/${record.runId.slice(0, 8)}`;

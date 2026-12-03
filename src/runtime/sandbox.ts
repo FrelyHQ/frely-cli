@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, normalize, parse, sep } from "node:path";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { cliLaunchArguments } from "../cli-launch.js";
 import { gitConfigGuardAvailable } from "./git-config-guard.js";
+import { insideWorkRoot, workRoot } from "./work-root.js";
 import { resolveUpstreamProxy, type UpstreamProxy } from "./sandbox-proxy.js";
 
 /**
@@ -108,7 +109,7 @@ export const AUTOSTART_PATHS: readonly string[] = [
 /** Message for a command that tries to install something that starts on its own. */
 export const AUTOSTART_REFUSAL = "Autostart locations and scheduler commands (launchctl, crontab, systemctl --user, at) are not available inside the sandbox. For a recurring job, schedule it with Frely instead: through FrelyMCP, frely_call task.add with a script step (script: true, the device id), then frely_call task.schedule_add with a cron and timezone; in a terminal on this computer, frely task local add <name> --cron \"<m h dom mon dow>\" -- <command>. If it really has to be installed on this computer, ask the owner to allow this one command without the sandbox: request_permission with resource unsandboxed and the command; the owner confirms on the web with a passkey or authenticator code.";
 /** Frely's own device credentials and autostart locations: never writable by a grant, not even an exact one. */
-const neverWritablePaths = (): string[] => ["~/.config/frely", ...AUTOSTART_PATHS, ...(process.env.FRELY_DATA_DIR ? [process.env.FRELY_DATA_DIR] : [])];
+const neverWritablePaths = (): string[] => ["~/.config/frely", workRoot(), ...AUTOSTART_PATHS, ...(process.env.FRELY_DATA_DIR ? [process.env.FRELY_DATA_DIR] : [])];
 /** Longest path after `path:`. Keep equal to the relay's `PATH_GRANT_CUSTOM_PATH_MAX` (device-relay path-grants.ts) so both ends accept the same paths. */
 const CUSTOM_PATH_MAX = 150;
 
@@ -147,7 +148,7 @@ export function isKnownGrantName(name: string): boolean {
 }
 
 /** Never openable by a grant. Frely's own device credentials and local MCP list (which can hold headers and env values): a remote client running commands must not read them back. */
-const alwaysDeniedReadPaths = (): string[] => ["~/.docker/config.json", "~/.config/frely", ...(process.env.FRELY_DATA_DIR ? [process.env.FRELY_DATA_DIR] : [])];
+const alwaysDeniedReadPaths = (): string[] => ["~/.docker/config.json", "~/.config/frely", workRoot(), ...(process.env.FRELY_DATA_DIR ? [process.env.FRELY_DATA_DIR] : [])];
 
 /** Request `_meta` key the relay sets on a tools/call with the approved group names; the relay overwrites anything a client sent. */
 export const PATH_GRANTS_META_KEY = "frely/pathGrants";
@@ -272,10 +273,33 @@ export interface SandboxConfigOptions {
   allowGitConfig?: boolean;
   /** The user's own proxy that srt forwards to. Read once when the sandbox starts. */
   parentProxy?: UpstreamProxy | undefined;
+  /**
+   * Factory runs (a buyer's session): the whole home folder is unreadable except these paths (the session copy, the factory Agent's config
+   * folder, tool folders, shared `deps/`). Other runs may read everything outside the credential list.
+   */
+  confineHome?: readonly string[];
+}
+
+/** Home-folder confinement for a run: deny the home folder, then re-open exactly the listed paths (srt: `allowRead` beats `denyRead`). */
+export function homeConfinement(allow: readonly string[] | undefined): { denyRead: string[]; allowRead: string[] } {
+  return allow === undefined ? { denyRead: [], allowRead: [] } : { denyRead: [homedir()], allowRead: [...allow] };
+}
+
+/**
+ * The work root is unreadable and unwritable for FrelyMCP commands. A run whose own folder is inside it (a task worktree, a session copy)
+ * gets that one folder back: the deny stays on the rest of the work root, `allowRead` re-opens the folder and `allowWrite` already names it.
+ */
+function workAreaRules(workspaceRoot: string): { denyWriteSkip: string; allowRead: string[] } {
+  return insideWorkRoot(workspaceRoot) ? { denyWriteSkip: workRoot(), allowRead: [workspaceRoot] } : { denyWriteSkip: "", allowRead: [] };
 }
 
 export function buildSandboxConfig(workspaceRoot: string, allowedGroups: readonly string[] = [], options: SandboxConfigOptions = {}): SandboxRuntimeConfig {
   const allowGitConfig = options.allowGitConfig === true;
+  const area = workAreaRules(workspaceRoot);
+  const confined = homeConfinement(options.confineHome);
+  const allowRead = [...area.allowRead, ...confined.allowRead];
+  const denyRead = [...sensitiveReadPaths(allowedGroups), ...confined.denyRead];
+  const writeDenials = (): string[] => [...protectedWriteDenials(allowedGroups).filter((path) => path !== area.denyWriteSkip), ...gitWriteDenials(workspaceRoot, allowGitConfig)];
   if (options.network) {
     return {
       network: {
@@ -287,9 +311,10 @@ export function buildSandboxConfig(workspaceRoot: string, allowedGroups: readonl
         ...(options.parentProxy ? { parentProxy: options.parentProxy } : {}),
       },
       filesystem: {
-        denyRead: sensitiveReadPaths(allowedGroups),
+        denyRead,
+        ...(allowRead.length > 0 ? { allowRead } : {}),
         allowWrite: [workspaceRoot, tmpdir(), ...writablePaths(allowedGroups)],
-        denyWrite: [...protectedWriteDenials(allowedGroups), ...gitWriteDenials(workspaceRoot, allowGitConfig)],
+        denyWrite: writeDenials(),
         ...(allowGitConfig ? { allowGitConfig: true } : {}),
       },
     };
@@ -312,9 +337,10 @@ export function buildSandboxConfig(workspaceRoot: string, allowedGroups: readonl
     // open to every site through the proxy, so the extra channel adds little; the restricted policy above keeps it off.
     enableWeakerNetworkIsolation: true,
     filesystem: {
-      denyRead: sensitiveReadPaths(allowedGroups),
+      denyRead,
+      ...(allowRead.length > 0 ? { allowRead } : {}),
       allowWrite: [workspaceRoot, tmpdir(), ...writablePaths(allowedGroups)],
-      denyWrite: [...protectedWriteDenials(allowedGroups), ...gitWriteDenials(workspaceRoot, allowGitConfig)],
+      denyWrite: writeDenials(),
       ...(allowGitConfig ? { allowGitConfig: true } : {}),
     },
   };
@@ -462,6 +488,8 @@ export interface SandboxedCommand {
 export interface SandboxCommandOptions {
   /** run_command only: allow writing the workspace `.git/config` (the caller must run the guard). start_process never sets this. */
   allowGitConfig?: boolean;
+  /** Factory runs: confine reads to these paths inside the home folder, see `SandboxConfigOptions.confineHome`. */
+  confineHome?: readonly string[];
   /** The tool call's own cancellation (the relay cancelled it, the session closed). Preparing the sandbox stops at once when it aborts. */
   signal?: AbortSignal;
 }
@@ -513,7 +541,7 @@ export async function sandboxCommandDetailed(command: string, workspaceRoot: str
   stage = "wrap";
   const commandId = randomUUID();
   // initialize() fixed allowWrite to the first workspace that ran a command; give every call its own workspace.
-  const { allowGitConfig: _unused, ...filesystem } = buildSandboxConfig(workspaceRoot, allowedGroups, { allowGitConfig: gitConfig }).filesystem ?? {};
+  const { allowGitConfig: _unused, ...filesystem } = buildSandboxConfig(workspaceRoot, allowedGroups, { allowGitConfig: gitConfig, ...(options.confineHome === undefined ? {} : { confineHome: options.confineHome }) }).filesystem ?? {};
   try {
     const wrapped = await wrapSerialized(SandboxManager, baseConfig, () => SandboxManager.wrapWithSandbox(sshProxyPrefix() + command, undefined, { filesystem }, signal, { commandId, commandText: command }), gitConfig, signal);
     return { command: wrapped, commandId, gitConfig };
