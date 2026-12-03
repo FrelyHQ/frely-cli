@@ -42,11 +42,21 @@ Run `frely doctor --json` to see whether the CLI is signed in. If not, ask the u
 
 An agent task can take orders from other people through Frely. Each buyer gets their own copy of the task folder and a conversation with the agent; results come back as files. This part builds the folder; sharing it is a step the owner approves.
 
-1. Ask the owner before creating anything: what the agent makes, what a buyer must send, what comes back and in which format, how long one round takes, which agent does the work (`pi`, `codex` or `claude-code`), and the task name (lowercase, digits, hyphens).
+1. Ask the owner before creating anything: what the agent makes, what a buyer must send, what comes back and in which format, how long one round takes, which agent does the work (`pi`, `codex`, `claude-code`, or any other agent: see the headless table below), and the task name (lowercase, digits, hyphens).
 2. `frely task local add <name> --agent <id>` (no `--cwd`) creates `~/Frely/tasks/<name>`. Inside the command sandbox it only creates the folder and a draft: tell the owner to run `frely task local add --draft <name>` in their own terminal.
 3. With the owner, write `README.md` (what it does, what you provide, what you get, how long it takes: the shop page quotes it), `AGENTS.md` (the work method; results go in `out/`, optional `out/result.json`), the Skills in `.agents/skills`, shared dependencies in `deps/`, and a sample request in `examples/request.md`.
 4. `frely task local start <name> --workspace session` runs one trial round in a throwaway copy and prints time, disk use and suggested limits.
 5. `frely service share --type task <name> --workspace session` checks the folder, prints the suggested capacity and asks the owner to approve.
+   Any other agent: `--acp "<command that speaks ACP over stdio>"` or `--launch "<command that reads the prompt on stdin and prints the answer>" [--resume-args="<args with {session}>"]` instead of `--agent`. How to make an agent take tasks headless:
+
+   | Agent | How |
+   | --- | --- |
+   | Codex | `--acp "npx @zed-industries/codex-acp"` |
+   | Claude Code | `--acp "npx @zed-industries/claude-agent-acp"` |
+   | pi | `--acp "npx pi-acp"` |
+   | WorkBuddy | install `codebuddy`, then `--acp "codebuddy --acp"` |
+   | Any agent with a headless prompt mode | `--launch "<its command>"` |
+
 6. Stop and ask the owner before: choosing a price or who may order, which login or model the agent uses (the owner's choice: subscription, API key, local model or the Frely gateway; `--agent-config <dir>` points the agent at its own login folder if wanted), copying private files into the folder, or anything that shares it. Never put credentials in the task folder.
 
 ## Account APIs

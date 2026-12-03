@@ -14,7 +14,7 @@ export const ALWAYS_EXCLUDED = ["in", "out", "deps", ".cache"] as const;
 /** Where `frely task local add --agent` creates a task folder: `~/Frely/tasks` (move it with `FRELY_TASKS_DIR`). */
 export const defaultTasksRoot = (home = homedir()): string => process.env.FRELY_TASKS_DIR?.trim() || join(home, "Frely", "tasks");
 
-export interface ScaffoldInput { readonly name: string; readonly agent: AgentId; readonly dir?: string; readonly home?: string; readonly platform?: NodeJS.Platform }
+export interface ScaffoldInput { readonly name: string; readonly agent: AgentId | "agent"; readonly dir?: string; readonly home?: string; readonly platform?: NodeJS.Platform }
 export interface ScaffoldResult { readonly dir: string; readonly created: string[]; readonly links: string[]; readonly next: string[] }
 
 const readmeText = (name: string): string => `# ${name}
@@ -65,7 +65,7 @@ export function validateTaskName(name: string): void {
 /** Creates the folder. Files and folders only: nothing is registered or started. */
 export async function scaffoldTask(input: ScaffoldInput): Promise<ScaffoldResult> {
   validateTaskName(input.name);
-  if (!AGENT_IDS.includes(input.agent)) throw new Error(`The agent must be ${AGENT_IDS.join(", ")}.`);
+  if (input.agent !== "agent" && !AGENT_IDS.includes(input.agent)) throw new Error(`The agent must be ${AGENT_IDS.join(", ")}.`);
   const home = input.home ?? homedir();
   const dir = input.dir === undefined ? join(defaultTasksRoot(home), input.name) : resolve(input.dir);
   if (await exists(dir) && (await readdir(dir)).length > 0) throw new Error(`${dir} already exists and is not empty. Pick another name or folder.`);

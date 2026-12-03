@@ -6,6 +6,7 @@ import { restrictSandboxNetwork, sandboxCommandDetailed, sandboxViolationLines, 
 import { logTail, LOG_LIMIT_BYTES, readTaskRun, runsDir, taskLogPath, writeTaskRun, type TaskRunRecord } from "./run-store.js";
 import { openTaskModel, type ModelStats, type OpenedModel } from "./model-route.js";
 import { createAgentRunner } from "../agents/runner.js";
+import { launchAdapter } from "../agents/launch.js";
 import { runnableAgents } from "../agents/registry.js";
 import { scriptRunner, type Runner, type RunnerContext } from "./runner.js";
 import { runRootTask, type RootRunOptions } from "./root.js";
@@ -14,7 +15,7 @@ import { runRootTask, type RootRunOptions } from "./root.js";
 export const KEEP_ALIVE_LOG_BYTES = 10 * 1024 * 1024;
 
 /** Runners the worker can run. `registerRunner` replaces one (tests). */
-const runners = new Map<string, Runner>([["script", scriptRunner], ...runnableAgents().map((agent): [string, Runner] => [agent.id, createAgentRunner(agent)])]);
+const runners = new Map<string, Runner>([["script", scriptRunner], ["agent", createAgentRunner(launchAdapter({ kind: "command", command: "true" }))], ...runnableAgents().map((agent): [string, Runner] => [agent.id, createAgentRunner(agent)])]);
 export function registerRunner(runner: Runner): void { runners.set(runner.id, runner); }
 
 /** What a worker needs beyond the run record. Tests stand in for these. */

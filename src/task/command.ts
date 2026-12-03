@@ -14,6 +14,7 @@ import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
 import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { TaskLaunch } from "../agents/types.js";
 import { AGENT_CONFIG_ENV } from "./agent-login.js";
 import { defaultTasksRoot, scaffoldTask } from "./scaffold.js";
 import { endSessionsOf, trialRun } from "./session-trial.js";
@@ -25,7 +26,7 @@ export interface TaskIo {
 }
 
 export const TASK_USAGE = `Usage:
-  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root] [--agent pi|codex|claude-code [--agent-config <dir>]] [(-- <command or prompt...> | --command-file <path>)]
+  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root] [--agent pi|codex|claude-code [--agent-config <dir>] | --acp "<agent command>" | --launch "<command that reads the prompt on stdin>" [--resume-args="<args, {session} = id>"]] [(-- <command or prompt...> | --command-file <path>)]
     (--agent without --cwd creates the task folder ~/Frely/tasks/<name>: README.md, AGENTS.md, .agents/skills, examples/, deps/, in/, out/; inside the command sandbox it only creates the folder and a draft: run frely task local add --draft <name> in your own terminal)
   frely task local list [--json]
   frely task local show <name> [--json]
@@ -58,7 +59,7 @@ function values(args: readonly string[], name: string): string[] {
 }
 const value = (args: readonly string[], name: string): string | undefined => values(args, name).at(-1);
 
-const FLAGS_WITH_VALUE = new Set(["--agent-config", "--draft", "--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file"]);
+const FLAGS_WITH_VALUE = new Set(["--agent-config", "--draft", "--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file", "--acp", "--launch"]);
 function positional(args: readonly string[]): string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -187,7 +188,15 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   const [name] = positional(options);
   const commandFile = value(options, "--command-file");
   if (commandFile !== undefined && commandWords.length > 0) return fail("--command-file and a command after -- cannot be used together.");
-  const agentFlag = value(options, "--agent");
+  const acp = value(options, "--acp");
+  const launchCommand = value(options, "--launch");
+  if (acp !== undefined && launchCommand !== undefined) return fail("--acp and --launch cannot be used together.");
+  if (has(options, "--agent") && (acp !== undefined || launchCommand !== undefined)) return fail("--agent names a built-in agent; --acp / --launch start any other agent. Use one of them.");
+  // The resume arguments usually start with "--", so they are written --resume-args="--session {session}".
+  const resumeArgs = options.find((arg) => arg.startsWith("--resume-args="))?.slice("--resume-args=".length);
+  if (resumeArgs !== undefined && launchCommand === undefined) return fail("--resume-args goes with --launch.");
+  const launch: TaskLaunch | undefined = acp !== undefined ? { kind: "acp", command: acp } : launchCommand !== undefined ? { kind: "command", command: launchCommand, ...(resumeArgs === undefined ? {} : { resumeArgs }) } : undefined;
+  const agentFlag = launch !== undefined ? "agent" : value(options, "--agent");
   // An agent task without --cwd gets its own folder (README, AGENTS.md, Skills, examples, in/ out/) under ~/Frely/tasks.
   const scaffolded = agentFlag !== undefined && value(options, "--cwd") === undefined;
   if (!name || (commandWords.length === 0 && commandFile === undefined && !scaffolded)) return fail(TASK_USAGE);
@@ -198,7 +207,7 @@ async function add(args: string[], io: TaskIo): Promise<number> {
     const taken = await readdir(target).then((entries) => entries.length > 0, () => false);
     if (taken && !has(options, "--replace")) return fail(`${target} already exists. Use --replace to register a task for it, or pick another name.`);
     if (!taken) {
-      const made = await scaffoldTask({ name, agent: getAgent(agentFlag).id });
+      const made = await scaffoldTask({ name, agent: launch !== undefined ? "agent" : getAgent(agentFlag).id });
       io.out(`Created ${made.dir}\n${made.created.map((item) => `  ${item}`).join("\n")}\nNext:\n${made.next.map((item, index) => `  ${index + 1}. ${item}`).join("\n")}\n`);
     }
     cwd = target;
@@ -215,19 +224,20 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   
   const model = value(options, "--model");
   const fallbacks = values(options, "--fallback-model");
-  const agentName = value(options, "--agent");
+  const agentName = launch !== undefined ? undefined : value(options, "--agent");
   const agent = agentName === undefined ? undefined : getAgent(agentName);
+  const isAgent = agent !== undefined || launch !== undefined;
   // An agent's prompt is plain words; a script's command is quoted word by word.
   const fileText = commandFile === undefined ? undefined : await readCommandFile(commandFile);
-  const command = fileText !== undefined ? fileText : agent !== undefined ? (commandWords.length === 0 ? DEFAULT_AGENT_PROMPT : commandWords.join(" ")) : commandWords.length === 1 ? commandWords[0]! : commandWords.map(shellQuote).join(" ");
+  const command = fileText !== undefined ? fileText : isAgent ? (commandWords.length === 0 ? DEFAULT_AGENT_PROMPT : commandWords.join(" ")) : commandWords.length === 1 ? commandWords[0]! : commandWords.map(shellQuote).join(" ");
   if (fallbacks.length > 0 && model === undefined) return fail("--fallback-model needs --model.");
   const keepAlive = has(options, "--keep-alive");
   const healthUrl = value(options, "--health-url");
   if (keepAlive && (has(options, "--cron") || has(options, "--tz"))) return fail("--keep-alive and --cron cannot be used together: a service runs all the time, a scheduled task runs at set times.");
-  if (keepAlive && (agent !== undefined || timeout !== undefined || model !== undefined)) return fail("--keep-alive is for a plain command; it has no --timeout, --model or --agent.");
+  if (keepAlive && (isAgent || timeout !== undefined || model !== undefined)) return fail("--keep-alive is for a plain command; it has no --timeout, --model or --agent.");
   if (healthUrl !== undefined && !keepAlive) return fail("--health-url needs --keep-alive.");
   let definition = buildDefinition({
-    name, command, cwd, network: [...new Set([...values(options, "--net"), ...(agent?.hosts ?? [])])], ...(agent === undefined ? {} : { runner: agent.id, worktree: !scaffolded }), env: { ...parseEnv(values(options, "--env")), ...agentConfigEnv(agent?.id, value(options, "--agent-config")) },
+    name, command, cwd, network: [...new Set([...values(options, "--net"), ...(agent?.hosts ?? [])])], ...(launch !== undefined ? { runner: "agent" as const, launch, worktree: !scaffolded } : agent === undefined ? {} : { runner: agent.id, worktree: !scaffolded }), env: { ...parseEnv(values(options, "--env")), ...agentConfigEnv(agent?.id, value(options, "--agent-config")) },
     ...(timeout === undefined ? {} : { timeoutSec: Number(timeout) }),
     ...(model === undefined ? {} : { model }), ...(fallbacks.length > 0 ? { fallbackModels: fallbacks } : {}),
     ...(keepAlive ? { keepAlive: { ...(healthUrl === undefined ? {} : { healthUrl }) } } : {}),

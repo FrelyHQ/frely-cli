@@ -88,6 +88,22 @@ test("task local add --agent without --cwd creates ~/Frely/tasks/<name> and regi
   assert.equal(await runTaskCommand(["add", "x", "--agent", "codex", "--agent-config", "rel/dir"], relative.io), 1);
 }));
 
+test("task local add --acp / --launch registers an agent task with its launch data", () => isolated(async () => {
+  const { io: ioa, out } = io();
+  assert.equal(await runTaskCommand(["add", "wb", "--acp", "codebuddy --acp"], ioa), 0, out.join(""));
+  const definition = (await getDefinition("wb"))!;
+  assert.equal(definition.runner, "agent");
+  assert.deepEqual(definition.launch, { kind: "acp", command: "codebuddy --acp" });
+  assert.ok((await readdir(definition.cwd)).includes("AGENTS.md"));
+  const second = io();
+  assert.equal(await runTaskCommand(["add", "bot", "--launch", "mybot -p", "--resume-args=--session {session}"], second.io), 0, second.out.join(""));
+  assert.deepEqual((await getDefinition("bot"))!.launch, { kind: "command", command: "mybot -p", resumeArgs: "--session {session}" });
+  const bad = io();
+  assert.equal(await runTaskCommand(["add", "z", "--acp", "a", "--launch", "b"], bad.io), 1);
+  assert.equal(await runTaskCommand(["add", "z", "--acp", "a", "--agent", "pi"], io().io), 1);
+  assert.equal(await runTaskCommand(["add", "z", "--agent", "pi", "--resume-args=x"], io().io), 1);
+}));
+
 test("inside the command sandbox, add --agent creates the folder and a draft but registers nothing", () => isolated(async () => {
   const saved = process.env.SANDBOX_RUNTIME;
   process.env.SANDBOX_RUNTIME = "1";
