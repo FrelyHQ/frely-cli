@@ -94,6 +94,7 @@ test("task local add --acp / --launch registers an agent task with its launch da
   const definition = (await getDefinition("wb"))!;
   assert.equal(definition.runner, "agent");
   assert.deepEqual(definition.launch, { kind: "acp", command: "codebuddy --acp" });
+  assert.match(out.join(""), /program: codebuddy was not found/u);
   assert.ok((await readdir(definition.cwd)).includes("AGENTS.md"));
   const second = io();
   assert.equal(await runTaskCommand(["add", "bot", "--launch", "mybot -p", "--resume-args=--session {session}"], second.io), 0, second.out.join(""));

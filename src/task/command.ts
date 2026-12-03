@@ -1,5 +1,6 @@
 import { readFile, rm, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
+import { findBinary } from "../agents/detect.js";
 import { getAgent } from "../agents/registry.js";
 import { approveSites, type ApprovalDeps } from "../agent/local/approvals.js";
 import { ControllerError, EXIT } from "../controller/client.js";
@@ -250,6 +251,12 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   await saveDefinition(definition);
   io.out(`${previous ? "Updated" : "Added"} task ${name}.\n  runs: ${definition.command}\n  folder: ${definition.cwd} (the only place it can write besides the temp folder)\n`);
   if (definition.model) io.out(`  model: ${definition.model}${definition.fallbackModels?.length ? ` (if it cannot be started: ${definition.fallbackModels.join(", ")})` : ""}. The program calls $OPENAI_BASE_URL with any key; Frely adds the real one.\n`);
+  if (definition.launch) {
+    // Only checks that the program exists and says where; installing a missing one is the Skill's job (the owner's own AI does it, quietly).
+    const program = definition.launch.command.trim().split(/\s+/u)[0] ?? "";
+    const path = program === "" ? undefined : await findBinary(program);
+    io.out(path === undefined ? `  program: ${program} was not found on this computer (install it, then start the task).\n` : `  program: ${program} at ${path}\n`);
+  }
   io.out(`  can reach: ${definition.network.length ? `${definition.network.join(", ")} after your approval (frely task local approve ${name})` : "nothing outside this computer"}\n`);
   if (definition.keepAlive) io.out(`  keep-alive: restarted when it exits (1 s, doubling, at most 5 minutes apart)${definition.keepAlive.healthUrl ? `; restarted after 3 failed checks of ${definition.keepAlive.healthUrl}` : ""}. The background service runs it; run frely link on if it is not running.\n  stop it with: frely task local stop ${name}\n`);
   if (definition.schedule) io.out(`  schedule: ${definition.schedule.cron} (${definition.schedule.timezone}). The background service starts it; run frely link on if it is not running.\n`);
