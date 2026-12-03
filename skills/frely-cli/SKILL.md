@@ -21,6 +21,7 @@ Use the installed `frely` CLI. Do not rely on remembered syntax: run `frely help
 | `frely item call` returned `payment_required` | credit recovery flow | Error handling |
 | Print `mcpServers` JSON for a direct MCP connection | `frely item config <username/mcp-name>` | Marketplace installs |
 | Run a command or an agent on a schedule (cron) | `frely task local add --cron` | Scheduled jobs |
+| Package a capability so other people can order it (a factory) | `frely task local factory init` | Selling a capability |
 | Control another computer, use Cloud MCPs, drive a connected browser, or work from a no-shell client | FrelyMCP setup | FrelyMCP |
 
 ## Preflight
@@ -36,6 +37,16 @@ Run `frely doctor --json` to see whether the CLI is signed in. If not, ask the u
 - Do not write crontab, launchd (`~/Library/LaunchAgents`), systemd timers or other autostart entries for recurring work: use a Frely scheduled task (below). The sandbox refuses them; only when one really must exist on this computer, ask for `request_permission` with resource `unsandboxed` and that exact command, which the owner confirms on the web with a passkey or authenticator code.
 - On this computer, in the owner's own terminal (it refuses to run inside the AI command sandbox, which hides the task files; never retry it there, and do not ask for the `unsandboxed` grant unless the owner wants that): `frely task local add <name> --cwd <dir> --cron "30 9 * * *" [--tz <zone>] -- <command...>` (or `--agent pi|codex|claude-code -- <prompt>`). Check it with `frely task local list`, run it once with `frely task local start <name> --wait`, change it with `frely task local schedule <name>`. It runs in the Frely sandbox: give the sites it needs with `--net` and run `frely task local approve <name>`. Full usage: `frely help --agent --json task.local`.
 - From an AI client's command sandbox, or from another computer, through FrelyMCP: `frely_call task.add`, `task.step_add` with `script: true` and the device id, then `task.schedule_add` with a cron and timezone (at most hourly); the owner approves the device access on the web. For a task that already exists: `frely task schedule <taskId> --cron "<m h dom mon dow>" --tz <zone>`.
+
+## Selling a capability
+
+A factory is a workspace this computer's agent works in to take orders from other people through Frely. Each buyer gets their own copy; results come back as files. This part only builds the workspace; listing it for sale is a later step the owner approves on the web.
+
+1. Ask the owner before creating anything: what the factory makes, what a buyer must send, what comes back and in which format, how long one round takes, which agent does the work (`pi`, `codex` or `claude-code`), and the factory name (lowercase, digits, hyphens).
+2. `frely task local factory init <name> --agent <id> --json` creates `~/Frely/factories/<name>`. It only writes files, so it works inside the command sandbox.
+3. With the owner, write `README.md` (what it does, what you provide, what you get, how long it takes: the shop page quotes it), `AGENTS.md` (the work method; results go in `out/`, optional `out/result.json`), the Skills in `.agents/skills`, shared dependencies in `deps/`, and a sample request in `examples/`.
+4. `frely task local factory check <name> --json` until it reports no errors; `frely task local factory probe` shows how many orders this computer can take at once.
+5. Stop and ask the owner before: choosing a price or who may order, letting the factory use the owner's own subscription login (a factory shared with everyone must use its own API key or the Frely gateway), copying private files into the factory, or anything that publishes it. Never put credentials in the factory folder.
 
 ## Account APIs
 
