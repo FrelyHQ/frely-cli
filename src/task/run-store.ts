@@ -32,12 +32,16 @@ export interface TaskRunSnapshot {
   readonly workspace?: TaskWorkspace;
   /** Credential groups (SENSITIVE_PATH_GROUPS names) this run may read, signed by the owner for a todo script step. */
   readonly credentials?: readonly string[];
+  /** Factory session: the buyer's copy of the factory folder, and the agent session id to continue. Reads outside the copy are confined (D26). */
+  readonly sessionDir?: string;
+  readonly resume?: string;
   /** A resident service: no timeout, and the log rotates by size. */
   readonly keepAlive?: true;
   /** Runs as root through its pinned copy (root.ts), not in the sandbox; `hash` names the copy. */
   readonly root?: true;
 }
-export type TaskWorkspace = "none" | "read" | "worktree";
+/** `session`: a factory buyer's own copy (`sessionDir`), kept between turns; the agent continues its earlier conversation (`resume`). */
+export type TaskWorkspace = "none" | "read" | "worktree" | "session";
 
 export interface TaskRunRecord {
   readonly version: 1;
@@ -64,6 +68,8 @@ export interface TaskRunRecord {
   readonly worktreePath?: string;
   readonly branch?: string;
   readonly diffSummary?: string;
+  /** Session runs: the agent's own session id, to resume next turn. */
+  readonly agentSessionId?: string;
   /** The owner dealt with the worktree changes of a remote call (`frely task local handled`); until then they count toward the unhandled limit. */
   readonly handledAt?: string;
   readonly error?: Readonly<{ code: string; message: string }>;
@@ -78,8 +84,9 @@ export const runsDir = (): string => join(tasksDir(), "runs");
 const recordPath = (runId: string): string => { if (!isTaskRunId(runId)) throw new Error("Invalid run id."); return join(runsDir(), `${runId}.json`); };
 export const taskLogPath = (runId: string): string => { if (!isTaskRunId(runId)) throw new Error("Invalid run id."); return join(runsDir(), `${runId}.log`); };
 
-export function snapshotOf(definition: TaskDefinition, sites: readonly string[], extra: { input?: string; workspace?: TaskWorkspace; credentials?: readonly string[] } = {}): TaskRunSnapshot {
+export function snapshotOf(definition: TaskDefinition, sites: readonly string[], extra: { input?: string; workspace?: TaskWorkspace; credentials?: readonly string[]; sessionDir?: string; resume?: string } = {}): TaskRunSnapshot {
   return {
+    ...(extra.sessionDir === undefined ? {} : { sessionDir: extra.sessionDir }), ...(extra.resume === undefined ? {} : { resume: extra.resume }),
     ...(extra.input === undefined ? {} : { input: extra.input }), ...(extra.workspace === undefined ? {} : { workspace: extra.workspace }), ...(extra.credentials === undefined ? {} : { credentials: [...extra.credentials] }),
     name: definition.name, runner: definition.runner, command: definition.command, cwd: definition.cwd, env: definition.env,
     timeoutSec: definition.timeoutSec, hash: definition.hash, sites: [...sites],

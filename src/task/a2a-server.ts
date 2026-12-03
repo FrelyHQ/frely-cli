@@ -4,6 +4,9 @@ import type { AddressInfo } from "node:net";
 import { cancelTaskRun, startTask, TaskError, waitForTaskRun } from "./manager.js";
 import { effectiveTaskStatus, isActive, listTaskRuns, type TaskRunRecord } from "./run-store.js";
 import type { TaskShare } from "./share-store.js";
+import { createFactoryService, isFactoryShare, type FactoryDeps, type Turn } from "../factory/serve.js";
+import { tasksDir } from "./definition.js";
+import { join } from "node:path";
 
 /** One call runs at a time per shared task; a few more wait their turn; further calls are answered busy and nothing is charged. */
 export const SHARE_CONCURRENT = 1;
@@ -21,6 +24,18 @@ export interface A2aServerDeps {
   readonly waitMs?: number;
   /** Tries to start the next queued call this often. */
   readonly retryMs?: number;
+  /** A factory share: where sessions are kept, how a result file is sent to a buyer, and how a buyer's file is fetched. */
+  readonly factory?: Partial<Pick<FactoryDeps, "sessionsDir" | "instancesRoot" | "upload" | "download">>;
+}
+
+/** Marks added by Frely's gateway when it forwards a buyer's call; the endpoint is reachable only through Frely. */
+const BUYER_HEADER = "x-frely-buyer";
+
+function factoryView(turn: Turn, position: number | undefined): object {
+  const text = turn.state === "submitted" ? `Waiting for a free place (number ${position ?? "?"} in line).` : turn.text;
+  const parts = turn.files.map((file) => ({ kind: "file", file: { name: file.name, uri: file.url } }));
+  const state = turn.state === "input-required" ? "input-required" : turn.state;
+  return { kind: "task", id: turn.id, contextId: turn.contextId, status: { state, ...(text ? { message: { kind: "message", role: "agent", messageId: randomUUID(), parts: [{ kind: "text", text }] } } : {}) }, ...(state === "completed" ? { artifacts: [{ artifactId: "result", parts: [...(text ? [{ kind: "text", text }] : []), ...parts] }] } : {}) };
 }
 
 type Entry = { runId?: string; input: string; started: Promise<void>; startedOk: boolean; cancelled: boolean; failure?: string };
@@ -71,10 +86,12 @@ function stateOf(record: TaskRunRecord): "working" | "completed" | "failed" | "c
  */
 export function createA2aServer(share: TaskShare, deps: A2aServerDeps = {}): { listen(port: number): Promise<number>; close(): Promise<void> } {
   const start = deps.start ?? startTask, wait = deps.wait ?? waitForTaskRun, cancel = deps.cancel ?? cancelTaskRun;
+  const factory = isFactoryShare(share) ? createFactoryService(share, { start, wait, sessionsDir: deps.factory?.sessionsDir ?? join(tasksDir(), "factory"), ...(deps.factory?.instancesRoot === undefined ? {} : { instancesRoot: deps.factory.instancesRoot }), ...(deps.factory?.upload === undefined ? {} : { upload: deps.factory.upload }), ...(deps.factory?.download === undefined ? {} : { download: deps.factory.download }) }) : undefined;
   const entries = new Map<string, Entry>();
   const queue: string[] = [];
   let server: Server | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let sweepTimer: NodeJS.Timeout | undefined;
 
   async function activeRuns(): Promise<TaskRunRecord[]> {
     return (await listTaskRuns()).filter((run) => run.snapshot.name === share.name && run.trigger === "remote" && isActive(run));
@@ -126,6 +143,26 @@ export function createA2aServer(share: TaskShare, deps: A2aServerDeps = {}): { l
     let message: { id?: unknown; method?: string; params?: Record<string, unknown> };
     try { message = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return reply(response, 400, rpcError(null, -32700, "Parse error")); }
     const id = message.id ?? null;
+    if (factory !== undefined && (message.method === "message/send" || message.method === "tasks/get" || message.method === "tasks/cancel")) {
+      const buyer = String(request.headers[BUYER_HEADER] ?? "anonymous").slice(0, 64);
+      if (message.method === "message/send") {
+        const sent = (message.params?.message ?? {}) as { contextId?: unknown; parts?: Array<{ kind?: string; text?: string; file?: { uri?: string; name?: string } }> };
+        const parts = sent.parts ?? [];
+        const text = parts.filter((part) => part.kind === "text" && typeof part.text === "string").map((part) => part.text).join("\n").trim();
+        const files = parts.filter((part) => part.kind === "file" && typeof part.file?.uri === "string").map((part) => ({ uri: part.file!.uri!, ...(part.file!.name === undefined ? {} : { name: part.file!.name }) }));
+        if (!text || Buffer.byteLength(text) > MAX_REQUEST_BYTES) return reply(response, 200, rpcError(id, -32602, "Send a text message of at most 16 KiB."));
+        const contextId = typeof sent.contextId === "string" && /^[A-Za-z0-9_-]{1,80}$/u.test(sent.contextId) ? sent.contextId : undefined;
+        let outcome;
+        try { outcome = await factory.send({ ...(contextId === undefined ? {} : { contextId }), buyer, text, files }); } catch (error) { return reply(response, 200, rpcError(id, -32602, error instanceof Error ? error.message : String(error))); }
+        if (outcome.kind === "busy") return reply(response, 200, rpcError(id, BUSY, outcome.message));
+        await Promise.race([outcome.turn.done, new Promise((resolve) => setTimeout(resolve, deps.waitMs ?? SHARE_WAIT_MS))]);
+        return reply(response, 200, { jsonrpc: "2.0", id, result: factoryView(outcome.turn, factory.position(outcome.turn.id)) });
+      }
+      const turn = factory.turns.get(String(message.params?.id ?? ""));
+      if (!turn || turn.buyer !== buyer) return reply(response, 200, rpcError(id, -32001, "Unknown task."));
+      if (message.method === "tasks/cancel") await factory.cancel(turn.id);
+      return reply(response, 200, { jsonrpc: "2.0", id, result: factoryView(turn, factory.position(turn.id)) });
+    }
     if (message.method === "message/send") {
       const parts = ((message.params?.message as { parts?: Array<{ kind?: string; text?: string }> } | undefined)?.parts ?? []);
       const text = parts.filter((part) => part.kind === "text" && typeof part.text === "string").map((part) => part.text).join("\n").trim();
@@ -161,6 +198,7 @@ export function createA2aServer(share: TaskShare, deps: A2aServerDeps = {}): { l
         created.once("error", reject);
         created.listen(port, "127.0.0.1", () => {
           timer = setInterval(() => { void pump().catch(() => undefined); }, deps.retryMs ?? 2_000);
+        if (factory !== undefined) { void factory.sweep().catch(() => undefined); sweepTimer = setInterval(() => { void factory.sweep().catch(() => undefined); }, 10 * 60_000); sweepTimer.unref(); }
           timer.unref();
           resolve((created.address() as AddressInfo).port);
         });
@@ -168,6 +206,7 @@ export function createA2aServer(share: TaskShare, deps: A2aServerDeps = {}): { l
     },
     close() {
       if (timer) clearInterval(timer);
+      if (sweepTimer) clearInterval(sweepTimer);
       const closing = server; server = undefined;
       return new Promise((resolve) => { if (!closing) { resolve(); return; } closing.close(() => resolve()); closing.closeAllConnections(); });
     },

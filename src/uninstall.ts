@@ -12,6 +12,7 @@ import { readDeviceBinding } from "./device/state.js";
 import { removeEntrySkill, untouchedEntrySkills } from "./skill/entry.js";
 import { inspectMcpMetadata, revokeMcpAuthorization } from "./mcp-authorization.js";
 import { runNetwork } from "./network.js";
+import { workRoot } from "./runtime/work-root.js";
 import { listLocalProviders } from "./provider/state.js";
 import { listLocalServices } from "./share/service-state.js";
 import { accountServiceControl } from "./share/service-control.js";
@@ -183,6 +184,8 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
   const dataPaths: string[] = [];
   const legacySkills = join(home, ".config", "frely", "skills");
   for (const path of [configDir, stateDir, cacheDir, ...(legacySkills.startsWith(configDir + "/") || legacySkills.startsWith(configDir + "\\") ? [] : [legacySkills])]) if (await exists(path)) dataPaths.push(path);
+  // The run work area (buyer session copies, task worktrees) holds nothing worth keeping once Frely is gone.
+  if (await exists(workRoot())) dataPaths.push(workRoot());
   if (dataPaths.length > 0) {
     const vaultRoot = resolve(join(configDir, "system-credentials-v1"));
     const hasVault = await exists(vaultRoot);

@@ -92,3 +92,20 @@ test("the factory command: init, check (exit 1 with problems), probe, usage", as
     assert.equal(await runFactoryCommand(["init", "x", "--agent", "nope"], io, { home: dir }), 1);
   }
 });
+
+test("try refuses a factory that fails check or still has the placeholder request; remove deletes config, keeps files unless asked", async () => {
+  const { tryFactory, removeFactory } = await import("./lifecycle.js");
+  const dir = await home();
+  const { dir: factory } = await initFactory({ name: "tr", agent: "codex", home: dir, dataDir: join(dir, "data") });
+  await assert.rejects(() => tryFactory(factory), /Fix these first/u);
+  await writeFile(join(factory, "README.md"), "# t\n\n## What it does\nA.\n\n## What you provide\nB.\n\n## What you get\nC.\n\n## How long it takes\nD.\n");
+  await writeFile(join(factory, "AGENTS.md"), "Put results in out/ and result.json.\nWork method: x\n");
+  await assert.rejects(() => tryFactory(factory), /placeholder/u);
+  const config = JSON.parse(await readFile(join(factory, "factory.json"), "utf8")).agentConfigDir as string;
+  await mkdir(config, { recursive: true }); await writeFile(join(config, "auth.json"), "{}");
+  const kept = await removeFactory(factory);
+  assert.deepEqual([kept.configRemoved, kept.filesRemoved], [true, false]);
+  assert.ok((await readdir(factory)).includes("README.md"));
+  assert.equal((await removeFactory(factory, { deleteFiles: true })).filesRemoved, true);
+  await assert.rejects(() => readdir(factory));
+});

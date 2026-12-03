@@ -28,7 +28,7 @@ export const TASK_USAGE = `Usage:
   frely task local approve <name> --root [--revoke]    (a --root task: the owner approves the exact command to run as root, at a terminal)
   frely task local stop <name>    (a keep-alive service: stop it and keep it stopped)
   frely task local start <name> [--wait [--wait-sec <n>]] [--json]
-  frely task local factory init|check|probe ...    (a workspace you sell to others; frely task local factory help)
+  frely task local factory init|check|probe|try|remove ...    (a workspace you sell to others; frely task local factory help)
 Runs (task runs and item calls share these):
   frely result list [<name>] [--json]
   frely result [<runId>|--last] [--wait [--wait-sec <n>]] [--json]
