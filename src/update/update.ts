@@ -219,7 +219,7 @@ export async function update(write: (message: string) => void, dependencies: Upd
   const service = await d.serviceStatus();
   if (installation.platform === "win32") {
     const command = manualUpdateCommand(installation, release.version, service.active, (await currentInstance()).setupUrl);
-    if (d.interactive() && installation.method !== "unknown") {
+    if (d.interactive()) {
       d.runWindowsUpdate(command);
       return { state: "started", message: `Updating Frely ${VERSION} → ${release.version}. The installer continues in this terminal once this command exits; afterwards run frely doctor.` };
     }
