@@ -3,8 +3,9 @@ import { ensureDefaultWorkspace } from "./default-workspace.js";
 import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { attachDeviceCodeMcp, finishDeviceLogin, localDeviceId, loginDevice, readConfig, redeemInstallToken, requireLogin } from "./auth.js";
-import { discardForeignMcpAuthorization, generateMcpKey, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, MCP_DEFAULT_DAYS, parseMcpDays, requireMcpAuthorization, setupMcpAuthorization, takeDeviceCodeMcpPreapproval, type McpAuthorization, type McpMetadata, type McpPreset } from "./mcp-authorization.js";
+import { clearMcpAuthorization, discardForeignMcpAuthorization, generateMcpKey, isStaleAuthorizationError, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, MCP_DEFAULT_DAYS, parseMcpDays, requireMcpAuthorization, setupMcpAuthorization, takeDeviceCodeMcpPreapproval, type McpAuthorization, type McpMetadata, type McpPreset } from "./mcp-authorization.js";
 import { installMcpService, serviceStatus, startMcpService } from "./service.js";
+import { resetDeviceRegistration } from "./device/control.js";
 import { connectionStatusPath } from "./device/connection-status.js";
 
 /**
@@ -127,6 +128,22 @@ export async function setupMcp(
 }
 
 /**
+ * Checks the saved authorization with Frely. When Frely no longer knows it (the device was removed or the grant revoked on the web, or the
+ * server was reset), the saved copy is useless: clear it and the device registration and return null so the caller sets up again, instead of
+ * failing with "MCP authorization not found" on every run.
+ */
+async function requireOrDiscardStale(metadata: McpMetadata, input: McpSetupInput): Promise<McpAuthorization | null> {
+  try { return await requireMcpAuthorization(); }
+  catch (error) {
+    if (!isStaleAuthorizationError(error)) throw error;
+    await clearMcpAuthorization(metadata);
+    await resetDeviceRegistration();
+    input.notify("Frely no longer has this computer's saved MCP authorization. Cleared it; setting up again.\n");
+    return null;
+  }
+}
+
+/**
  * Set up an unconfigured device, renew an expired grant (or when `--days` is given),
  * and otherwise return the existing authorization unchanged.
  */
@@ -136,7 +153,11 @@ export async function ensureMcpAuthorization(
 ): Promise<McpAuthorization> {
   const metadata = await discardForeignMcpAuthorization(await inspectMcpMetadataOrQuarantine(input.notify), input.notify);
   await checkWorkspace(metadata, input.workspace);
-  if (metadata && !grantInactive(metadata) && input.days === undefined) return requireMcpAuthorization();
+  if (metadata && !grantInactive(metadata) && input.days === undefined) {
+    const current = await requireOrDiscardStale(metadata, input);
+    if (current) return current;
+    return setupMcp(null, { ...input, workspace: input.workspace ?? metadata.grant.workspace }, installService);
+  }
   return setupMcp(metadata, input, installService);
 }
 
@@ -167,7 +188,8 @@ export async function startMcp(
   const metadata = await discardForeignMcpAuthorization(await inspectMcpMetadataOrQuarantine(input.notify), input.notify);
   await checkWorkspace(metadata, input.workspace);
   if (!metadata || grantInactive(metadata) || input.days !== undefined) return setupMcp(metadata, input, deps.installService);
-  const authorization = await requireMcpAuthorization();
+  const authorization = await requireOrDiscardStale(metadata, input);
+  if (!authorization) return setupMcp(null, { ...input, workspace: input.workspace ?? metadata.grant.workspace }, deps.installService);
   const status = await deps.serviceStatus();
   if (status.active && await deps.serviceStalled?.()) {
     // The authorization was just verified, yet the service refuses remote commands: only a restart gives it a new session.

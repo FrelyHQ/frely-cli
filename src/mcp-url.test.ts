@@ -363,3 +363,30 @@ test("frely mcp prints the short approval link the relay offers and falls back t
   }
   assert.equal(mcpVerificationUri("https://test.invalid", "https://test.invalid/device?g=ABCDEFGH"), "https://test.invalid/device?g=ABCDEFGH");
 });
+
+test("frely link on sets up again when Frely no longer knows the saved authorization", async (t) => {
+  const f = await fixture(t);
+  const project = join(f.directory, "project");
+  await mkdir(project);
+  const workspace = await realpath(project);
+  const first = await ensureMcpAuthorization({ workspace: project, notify: f.notify }, f.install);
+  const fixtureFetch = globalThis.fetch;
+  let forgotten = true;
+  globalThis.fetch = async (url, options) => {
+    const target = new URL(String(url));
+    // The relay answers 404 "MCP authorization not found." for the old grant only; every other call reaches the fixture.
+    if (forgotten && target.pathname === "/api/user/device-relay/mcp" && options?.method === "GET" && target.searchParams.get("requestId") === first.grant.id) {
+      forgotten = false;
+      return Response.json({ error: { code: "mcp_authorization_invalid", message: "MCP authorization not found." } }, { status: 404 });
+    }
+    return fixtureFetch(url, options);
+  };
+  const status = { installed: true, active: true, platform: process.platform };
+  const deps = { installService: f.install, serviceStatus: async () => status, startService: async () => status };
+  f.state.messages.length = 0;
+  const again = await startMcp({ notify: f.notify }, deps);
+  assert.notEqual(again.grant.id, first.grant.id);
+  assert.equal(again.grant.workspace, workspace);
+  assert.equal(f.state.requests, 2);
+  assert.match(f.state.messages.join(""), /no longer has this computer's saved MCP authorization/);
+});
