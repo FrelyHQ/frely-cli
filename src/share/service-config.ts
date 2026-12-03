@@ -91,6 +91,8 @@ export function serviceFrpcConfigToml(grant: ServiceGrant, localPort: number, en
     `allowUsers = [${grant.frpc.allowUsers.map(q).join(", ")}]`,
     `localIP = "127.0.0.1"`,
     `localPort = ${localPort}`,
+    // The admission plugin forces encrypted work connections on the server; frpc must use the same setting.
+    `transport.useEncryption = true`,
     ``,
   ].join("\n");
 }

@@ -71,6 +71,8 @@ export function frpcConfigToml(grant: ShareGrant, gatewayPort: number, env: Node
     `localIP = "127.0.0.1"`,
     `localPort = ${gatewayPort}`,
     `subdomain = ${q(grant.frpc.subdomain)}`,
+    // Frely's admission plugin switches the proxy to encrypted work connections on the server; frpc decides from its own config, so it must match or every page is garbage.
+    `transport.useEncryption = true`,
     ``,
   ].join("\n");
 }

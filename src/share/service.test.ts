@@ -36,6 +36,7 @@ test("the config has one stcp proxy named svc on loopback and nothing else", () 
   assert.equal((toml.match(/\[\[proxies\]\]/gu) ?? []).length, 1);
   assert.match(toml, /name = "svc"\ntype = "stcp"\nsecretKey = "K{43}"\nallowUsers = \["frpv_dmit-la"\]\nlocalIP = "127.0.0.1"\nlocalPort = 8123\n/u);
   assert.doesNotMatch(toml, /webServer|plugin|subdomain|customDomains|type = "http|type = "tcp"/u);
+  assert.match(toml, /^transport\.useEncryption = true$/mu);
   assert.throws(() => serviceFrpcConfigToml(parseServiceGrant(grantValue()), 0), /Invalid local port/u);
   assert.throws(() => serviceFrpcConfigToml(parseServiceGrant(grantValue()), 70000), /Invalid local port/u);
 });
