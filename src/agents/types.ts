@@ -17,6 +17,8 @@ export interface RunInput {
   readonly model?: string;
   /** Session id of an earlier run, to continue it. */
   readonly resume?: string;
+  /** Keep this run's conversation on disk so a later run can continue it (factory sessions). Agents that always keep one ignore it. */
+  readonly persist?: boolean;
   /** A file the agent may write its last message to (only used by agents that have such an option). */
   readonly outputFile: string;
 }

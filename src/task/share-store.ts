@@ -16,6 +16,19 @@ export interface TaskShare {
   /** The loopback port the daemon serves this share's A2A endpoint on. */
   port: number;
   readonly sharedAt: string;
+  /** A factory: buyers get a session with their own copy of `dir` (see src/factory/serve.ts). The limits may only be lowered by the owner. */
+  readonly factory?: {
+    readonly dir: string;
+    readonly slots: number;
+    readonly queueLimit: number;
+    readonly maxFileBytes: number;
+    readonly turnSeconds: number;
+    readonly downloadBytes: number;
+    readonly instanceDiskBytes: number;
+    readonly freeFloorBytes: number;
+    /** Set when the factory paused itself (three login failures) or the owner paused it. */
+    readonly pausedReason?: string;
+  };
 }
 
 const path = (): string => join(tasksDir(), "shares.json");

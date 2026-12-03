@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { realpath } from "node:fs/promises";
 import { ensureWorkRoot, worktreesDir } from "../runtime/work-root.js";
 import type { Runner, RunnerContext } from "../task/runner.js";
 import { taskEnv } from "../task/runner.js";
@@ -34,7 +35,7 @@ export function summarizeDiff(diff: string): string {
 }
 
 /** What `prepare` decided and `finish` needs again. */
-interface RunState { readonly workdir: string; readonly kind: "direct" | "scratch" | "worktree" | "read"; readonly outputFile: string; readonly adapter: AgentAdapter; readonly source: string; readonly branch?: string }
+interface RunState { readonly workdir: string; readonly kind: "direct" | "scratch" | "worktree" | "read" | "session"; readonly outputFile: string; readonly adapter: AgentAdapter; readonly source: string; readonly branch?: string }
 
 /** The prompt: the task's instructions, then the caller's request when a shared task got one. */
 export const promptOf = (snapshot: { command: string; input?: string }): string => (snapshot.input === undefined ? snapshot.command : `${snapshot.command}\n\nRequest from the caller:\n${snapshot.input}`);
@@ -60,7 +61,16 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
       let workdir = context.cwd;
       let kind: RunState["kind"] = "direct";
       let branch: string | undefined;
-      if (mode === "none") {
+      let confineHome: string[] | undefined;
+      if (mode === "session") {
+        if (snapshot.sessionDir === undefined) throw new Error("A session run needs its session folder.");
+        workdir = snapshot.sessionDir;
+        kind = "session";
+        // Reads inside the home folder are limited to: the buyer's copy, the shared dependencies, the agent program's own folder and the factory agent config folder.
+        const real = await realpath(binary).catch(() => binary);
+        const configVar = Object.values(snapshot.env).filter((value) => value.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(value));
+        confineHome = [workdir, join(snapshot.cwd, "deps"), dirname(binary), dirname(real), dirname(dirname(real)), ...configVar];
+      } else if (mode === "none") {
         workdir = await mkdtemp(join(tmpdir(), "frely-agent-empty-"));
         await git(workdir, ["init", "-q"]);
         await git(workdir, ["commit", "-q", "--allow-empty", "-m", "start"]);
@@ -79,12 +89,13 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
       }
       const outputFile = join(tmpdir(), `frely-agent-${record.runId}.txt`);
       states.set(record.runId, { workdir, kind, outputFile, adapter, source: context.cwd, ...(branch === undefined ? {} : { branch }) });
-      const args = adapter.runArguments({ ...(snapshot.model === undefined ? {} : { model: snapshot.model }), outputFile });
+      const args = adapter.runArguments({ ...(snapshot.model === undefined ? {} : { model: snapshot.model }), ...(snapshot.resume === undefined ? {} : { resume: snapshot.resume }), ...(kind === "session" ? { persist: true } : {}), outputFile });
       return {
         command: [binary, ...args].map(shellQuote).join(" "),
         cwd: workdir,
         env: taskEnv(workdir, snapshot.env, undefined),
         stdin: promptOf(snapshot),
+        ...(confineHome === undefined ? {} : { confineHome }),
         patch: kind === "worktree" || kind === "read" ? { worktreePath: workdir, ...(branch === undefined ? {} : { branch }) } : {},
       };
     },
@@ -96,7 +107,7 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
       const fileText = state.adapter.usesOutputFile ? await readFile(state.outputFile, "utf8").catch(() => "") : undefined;
       await rm(state.outputFile, { force: true }).catch(() => undefined);
       const parsed = state.adapter.parseOutput(exit.output, fileText);
-      const result: Partial<TaskRunRecord> = { ...patch, answer: parsed.answer };
+      const result: Partial<TaskRunRecord> = { ...patch, answer: parsed.answer, ...(parsed.sessionId === undefined ? {} : { agentSessionId: parsed.sessionId }) };
       if (state.kind === "worktree" || state.kind === "read") {
         try {
           await git(state.workdir, ["add", "-A", "--", ".", ":(exclude).cache"]);

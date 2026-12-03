@@ -12,6 +12,8 @@ export const FACTORY_USAGE = `Usage:
   frely task local factory init <name> [--dir <folder>] [--agent pi|codex|claude-code] [--json]
   frely task local factory check <name|folder> [--json]
   frely task local factory probe [<name|folder>] [--json]
+  frely task local factory try <name|folder> [--json]
+  frely task local factory remove <name|folder> [--delete-files] [--json]
 `;
 
 const valueOf = (args: readonly string[], name: string): string | undefined => { const i = args.lastIndexOf(name); return i < 0 ? undefined : args[i + 1]; };
@@ -59,6 +61,24 @@ export async function runFactoryCommand(args: readonly string[], io: FactoryIo, 
       io.out(json ? `${JSON.stringify({ hardware, recommendation, basis: "defaults: no trial run yet" }, null, 2)}\n`
         : `This computer: ${hardware.cpuCores} cores, ${gb(hardware.memoryTotalBytes)} memory, ${gb(hardware.diskFreeBytes)} free disk, copies ${hardware.cloneCopy ? "are cheap clones" : "are full copies"}.\n`
         + `Suggested start (a trial run will refine it): ${recommendation.slots} at a time, ${recommendation.instances} copies, ${gb(recommendation.diskBudgetBytes)} disk, ${mb(recommendation.outputLimitBytes)} per result, ${Math.round(recommendation.turnSeconds / 60)} min per turn.\n`);
+      return 0;
+    }
+    if (action === "try") {
+      const [target] = positional(rest);
+      if (target === undefined) { io.err(FACTORY_USAGE); return 2; }
+      const { tryFactory } = await import("./lifecycle.js");
+      const report = await tryFactory(factoryDir(target, options.home));
+      io.out(json ? `${JSON.stringify(report, null, 2)}\n` : `${report.ok ? "The trial round worked." : `The trial round did not work: ${report.error ?? report.state}`}\n`
+        + `Time ${report.seconds} s, disk growth ${mb(report.instanceGrowthBytes)}, result ${mb(report.outputBytes)} in ${report.files.length} file(s).\n`
+        + `Not measured yet: ${report.notMeasured.join(", ")} (defaults used).\nSuggested: ${report.recommendation.slots} at a time, ${report.recommendation.instances} copies, ${Math.round(report.recommendation.turnSeconds / 60)} min per turn.\n`);
+      return report.ok ? 0 : 1;
+    }
+    if (action === "remove") {
+      const [target] = positional(rest);
+      if (target === undefined) { io.err(FACTORY_USAGE); return 2; }
+      const { removeFactory } = await import("./lifecycle.js");
+      const result = await removeFactory(factoryDir(target, options.home), { deleteFiles: rest.includes("--delete-files") });
+      io.out(json ? `${JSON.stringify(result, null, 2)}\n` : `Stopped selling: ${result.unshared ? "yes" : "it was not listed"}. Sessions ended: ${result.sessionsRemoved}. Agent config folder removed: ${result.configRemoved ? "yes" : "no"}. Factory folder ${result.filesRemoved ? "deleted" : "kept"}.\n`);
       return 0;
     }
     io.err(FACTORY_USAGE);
