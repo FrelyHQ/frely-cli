@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { cliLaunchArguments } from "./cli-launch.js";
-import { windowsArgument, windowsService } from "./service-windows.js";
+import { windowsArgument, windowsService, hiddenTaskLaunch } from "./service-windows.js";
 import { startDetachedRelay, wakeInstalledService, detachedRelayPid, stopDetachedRelay, systemdUnit, launchAgentPlist, serviceLaunchArguments, systemdUnitPath, parseServiceCommand, trimServiceLog } from "./service.js";
 import { join } from "node:path";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -38,15 +38,22 @@ test("Windows task requests carry paths as stdin data, not PowerShell code", asy
     assert.equal(args.join(" ").includes(path), false);
     assert.equal(args.includes("-ExecutionPolicy"), false);
     const request = JSON.parse(stdin ?? "");
-    assert.equal(request.executable, path);
-    assert.equal(request.arguments, ['mcp', 'serve', '--workspace', workspace].map(windowsArgument).join(" "));
+    assert.deepEqual(request, { action: "install", ...hiddenTaskLaunch([path, "mcp", "serve", "--workspace", workspace], "C:\\state\\mcp.log") });
     return { code: 0, stdout: '{"installed":true,"active":true}', stderr: "" };
-  });
+  }, "C:\\state\\mcp.log");
   assert.deepEqual(result, { installed: true, active: true });
   assert.equal(windowsArgument('a"b'), '"a\\"b"');
   assert.throws(() => windowsArgument("bad\nargument"));
 });
 
+
+test("the Windows logon task runs headless (no console window) and still logs to a file", () => {
+  const launch = hiddenTaskLaunch(["C:\\odd 'dir\\frely.exe", "mcp", "serve"], "C:\\state\\mcp.log", "C:\\Windows");
+  assert.equal(launch.executable, "C:\\Windows\\System32\\conhost.exe");
+  assert.ok(launch.arguments.startsWith("--headless C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo"));
+  const script = Buffer.from(launch.arguments.split(" -EncodedCommand ")[1]!, "base64").toString("utf16le");
+  assert.equal(script, "& 'C:\\odd ''dir\\frely.exe' 'mcp' 'serve' *>> 'C:\\state\\mcp.log'");
+});
 
 test("update reads the existing service command without changing escaped paths", () => {
   const command = ["/bin/node", '/odd path/quote"slash\\%$&<name>/index.js', "mcp", "serve", "--workspace", "/workspace"];
