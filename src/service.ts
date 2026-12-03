@@ -45,7 +45,7 @@ export async function installDeviceRelayService(workspaceInput?: string, options
     const warning = await ensureLinger();
     if (warning) process.stderr.write(`${warning}\n`);
   } else if (process.platform === "win32") {
-    await windowsService("install", command);
+    await windowsService("install", command, undefined, serviceLogPath());
   } else throw new Error("Device Relay background services support macOS, Windows and Linux.");
   return serviceStatus();
 }
