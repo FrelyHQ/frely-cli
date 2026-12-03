@@ -6,7 +6,6 @@ import { listLocalProviders } from "../provider/state.js";
 import { installDeviceRelayService } from "../service.js";
 import { createA2aServer } from "./a2a-server.js";
 import { getDefinition, type TaskDefinition } from "./definition.js";
-import { publicShareRefusal, type ShareVisibility } from "./agent-login.js";
 import { readTaskRun, writeTaskRun, type TaskWorkspace } from "./run-store.js";
 import { listTaskShares, writeTaskShares, type TaskShare } from "./share-store.js";
 import { ensureWorkRoot } from "../runtime/work-root.js";
@@ -22,8 +21,6 @@ export interface ShareOptions {
   /** The owner accepts that gateway-model calls deduct model fees from their Credit. */
   readonly chargeMyCredit: boolean;
   readonly interactive: boolean;
-  /** Who will be able to call the share, when already known (decided on the approval page). */
-  readonly visibility?: ShareVisibility;
 }
 
 export interface ShareDeps {
@@ -47,11 +44,9 @@ export function freeLoopbackPort(): Promise<number> {
   });
 }
 
-/** Why a definition may not be shared as it is (T3; D2: an agent's own login is not shared with everyone); undefined when it may. */
-export async function shareRefusal(definition: TaskDefinition, options: Pick<ShareOptions, "chargeMyCredit" | "workspace"> & { visibility?: ShareVisibility }, providers = listLocalProviders): Promise<string | undefined> {
+/** Why a definition may not be shared as it is (T3); undefined when it may. */
+export async function shareRefusal(definition: TaskDefinition, options: Pick<ShareOptions, "chargeMyCredit" | "workspace">, providers = listLocalProviders): Promise<string | undefined> {
   if (definition.root === true) return `${definition.name} runs as root and cannot be shared: callers supply its input, and nothing a caller sends may reach a root run.`;
-  const loginRefusal = publicShareRefusal(definition, options.visibility);
-  if (loginRefusal !== undefined) return loginRefusal;
   if (definition.model !== undefined && !options.chargeMyCredit) {
     const local = (await providers()).some((provider) => !provider.pending && provider.models.includes(definition.model!));
     if (!local) return `${definition.model} is not a model registered on this computer (frely provider add). Calls to it would use the Frely gateway and deduct model fees from your Credit. Share with --charge-my-credit if you accept that.`;

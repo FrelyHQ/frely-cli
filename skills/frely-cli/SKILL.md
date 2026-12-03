@@ -47,7 +47,7 @@ An agent task can take orders from other people through Frely. Each buyer gets t
 3. With the owner, write `README.md` (what it does, what you provide, what you get, how long it takes: the shop page quotes it), `AGENTS.md` (the work method; results go in `out/`, optional `out/result.json`), the Skills in `.agents/skills`, shared dependencies in `deps/`, and a sample request in `examples/request.md`.
 4. `frely task local start <name> --workspace session` runs one trial round in a throwaway copy and prints time, disk use and suggested limits.
 5. `frely service share --type task <name> --workspace session` checks the folder, prints the suggested capacity and asks the owner to approve.
-6. Stop and ask the owner before: choosing a price or who may order, letting the agent use the owner's own subscription login (a task shared with everyone needs `--agent-config <dir>` with its own API key or the Frely gateway), copying private files into the folder, or anything that shares it. Never put credentials in the task folder.
+6. Stop and ask the owner before: choosing a price or who may order, which login or model the agent uses (the owner's choice: subscription, API key, local model or the Frely gateway; `--agent-config <dir>` points the agent at its own login folder if wanted), copying private files into the folder, or anything that shares it. Never put credentials in the task folder.
 
 ## Account APIs
 
