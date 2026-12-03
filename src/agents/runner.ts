@@ -66,7 +66,7 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
         if (snapshot.sessionDir === undefined) throw new Error("A session run needs its session folder.");
         workdir = snapshot.sessionDir;
         kind = "session";
-        // Reads inside the home folder are limited to: the buyer's copy, the shared dependencies, the agent program's own folder and the factory agent config folder.
+        // Reads inside the home folder are limited to: the buyer's copy, the shared dependencies, the agent program's own folder and the agent config folder.
         const real = await realpath(binary).catch(() => binary);
         const configVar = Object.values(snapshot.env).filter((value) => value.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(value));
         confineHome = [workdir, join(snapshot.cwd, "deps"), dirname(binary), dirname(real), dirname(dirname(real)), ...configVar];

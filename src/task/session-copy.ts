@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { instancesDir } from "../runtime/work-root.js";
 import { ALWAYS_EXCLUDED } from "./scaffold.js";
 
-/** One buyer session = one private copy of the factory folder under the work area (D3, D12). Deleted when the session ends or goes idle. */
+/** One buyer session = one private copy of the task folder under the work area (D3, D12). Deleted when the session ends or goes idle. */
 const safeId = (id: string): string => id.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 80);
 export const sessionDir = (contextId: string, root = instancesDir()): string => join(root, safeId(contextId));
 

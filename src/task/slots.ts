@@ -1,5 +1,5 @@
 /**
- * Slots for one factory (D9) inside a machine-wide cap (D32): N running turns, the rest wait in a queue and are told their place; one turn
+ * Slots for one shared task (D9) inside a machine-wide cap (D32): N running turns, the rest wait in a queue and are told their place; one turn
  * per buyer at a time. Full means "busy" and nothing is charged.
  */
 export type Admission = { kind: "run" } | { kind: "queued"; position: number } | { kind: "busy"; reason: "machine" | "queue" | "buyer" };

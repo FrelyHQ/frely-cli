@@ -18,7 +18,7 @@ export interface HardwareProbe {
   readonly uploadBytesPerSec?: number;
 }
 
-/** What one turn of the factory used, from `factory try` and refreshed by real turns. */
+/** What one turn used, from a trial run (`task local start --workspace session`) and refreshed by real turns. */
 export interface TurnUsage {
   readonly memoryPeakBytes: number;
   readonly cpuCores: number;

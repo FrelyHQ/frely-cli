@@ -1,38 +1,28 @@
 import { lstat, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { AGENT_IDS } from "../agents/registry.js";
 import type { AgentId } from "../agents/types.js";
 import { placeNewLink } from "../skill/agent-links.js";
-import { TASK_NAME } from "../task/definition.js";
+import { TASK_NAME } from "./definition.js";
 
-/** The workspace skeleton `frely task local factory init` creates (方案 §12.3). Names here are what `check`, `try` and the copy step rely on. */
-export const FACTORY_FILES = { readme: "README.md", agents: "AGENTS.md", claude: "CLAUDE.md", definition: "factory.json", ignore: ".frelyignore" } as const;
+/** The folder `frely task local add <name> --agent <id>` creates when no --cwd is given. Names here are what the pre-share check and the copy step rely on. */
+export const TASK_FILES = { readme: "README.md", agents: "AGENTS.md", claude: "CLAUDE.md", ignore: ".frelyignore" } as const;
 /** Never copied into a session copy: buyers' inputs and results, shared dependencies, caches. */
 export const ALWAYS_EXCLUDED = ["in", "out", "deps", ".cache"] as const;
 
-export const defaultFactoriesRoot = (home = homedir()): string => join(home, "Frely", "factories");
+/** Where `frely task local add --agent` creates a task folder: `~/Frely/tasks` (move it with `FRELY_TASKS_DIR`). */
+export const defaultTasksRoot = (home = homedir()): string => process.env.FRELY_TASKS_DIR?.trim() || join(home, "Frely", "tasks");
 
-export interface FactoryDefinition {
-  readonly version: 1;
-  readonly name: string;
-  readonly agent: AgentId;
-  readonly description: string;
-  /** Where the factory's own agent config folder goes (created when the factory is first run, outside the AI sandbox). */
-  readonly agentConfigDir: string;
-  /** Recommended limits, written by `factory probe`/`try`; the provider may only lower them. */
-  readonly limits?: Readonly<Record<string, number>>;
-}
-
-export interface InitInput { readonly name: string; readonly agent: AgentId; readonly dir?: string; readonly home?: string; readonly dataDir?: string; readonly platform?: NodeJS.Platform }
-export interface InitResult { readonly dir: string; readonly created: string[]; readonly links: string[]; readonly next: string[] }
+export interface ScaffoldInput { readonly name: string; readonly agent: AgentId; readonly dir?: string; readonly home?: string; readonly platform?: NodeJS.Platform }
+export interface ScaffoldResult { readonly dir: string; readonly created: string[]; readonly links: string[]; readonly next: string[] }
 
 const readmeText = (name: string): string => `# ${name}
 
 <!-- Written for people: the shop page and the approval page quote this file. Replace each line below. -->
 
 ## What it does
-Describe in one or two sentences what this factory makes.
+Describe in one or two sentences what this agent makes.
 
 ## What you provide
 List what a buyer must send (a request in words, files). Say what is optional.
@@ -49,7 +39,7 @@ Point to a file in \`examples/\`.
 
 const agentsText = (name: string): string => `# ${name}: instructions for the agent
 
-You take orders from buyers through Frely. Each buyer has their own copy of this folder; nothing you do here reaches anyone else.
+People order work from you through Frely. Each of them has their own copy of this folder; nothing you do here reaches anyone else.
 
 ## How a round works
 - The buyer's request arrives as your prompt. Files they sent are in \`in/\`.
@@ -68,30 +58,27 @@ const ignoreText = `# Extra files left out of each buyer's copy (one pattern per
 
 async function exists(path: string): Promise<boolean> { return lstat(path).then(() => true, () => false); }
 
-export function validateFactoryName(name: string): void {
-  if (!TASK_NAME.test(name)) throw new Error("A factory name uses lowercase letters, digits and hyphens, and starts with a letter or digit (at most 63 characters).");
+export function validateTaskName(name: string): void {
+  if (!TASK_NAME.test(name)) throw new Error("A task name uses lowercase letters, digits and hyphens, and starts with a letter or digit (at most 63 characters).");
 }
 
-/** Creates the skeleton. Files and folders only: nothing is registered or started, so it can run inside the AI sandbox. */
-export async function initFactory(input: InitInput): Promise<InitResult> {
-  validateFactoryName(input.name);
+/** Creates the folder. Files and folders only: nothing is registered or started. */
+export async function scaffoldTask(input: ScaffoldInput): Promise<ScaffoldResult> {
+  validateTaskName(input.name);
   if (!AGENT_IDS.includes(input.agent)) throw new Error(`The agent must be ${AGENT_IDS.join(", ")}.`);
   const home = input.home ?? homedir();
-  const dir = input.dir === undefined ? join(defaultFactoriesRoot(home), input.name) : resolve(input.dir);
+  const dir = input.dir === undefined ? join(defaultTasksRoot(home), input.name) : resolve(input.dir);
   if (await exists(dir) && (await readdir(dir)).length > 0) throw new Error(`${dir} already exists and is not empty. Pick another name or folder.`);
   const created: string[] = [];
   const put = async (relative: string, text: string): Promise<void> => { await mkdir(join(dir, relative, ".."), { recursive: true }); await writeFile(join(dir, relative), text); created.push(relative); };
   const folder = async (relative: string): Promise<void> => { await mkdir(join(dir, relative), { recursive: true }); created.push(`${relative}/`); };
   await mkdir(dir, { recursive: true });
-  await put(FACTORY_FILES.readme, readmeText(input.name));
-  await put(FACTORY_FILES.agents, agentsText(input.name));
-  await put(FACTORY_FILES.claude, "@AGENTS.md\n");
-  await put(FACTORY_FILES.ignore, ignoreText);
-  const dataDir = input.dataDir ?? join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "frely");
-  const definition: FactoryDefinition = { version: 1, name: input.name, agent: input.agent, description: "", agentConfigDir: join(dataDir, "factories", input.name, "agent-config") };
-  await put(FACTORY_FILES.definition, `${JSON.stringify(definition, null, 2)}\n`);
+  await put(TASK_FILES.readme, readmeText(input.name));
+  await put(TASK_FILES.agents, agentsText(input.name));
+  await put(TASK_FILES.claude, "@AGENTS.md\n");
+  await put(TASK_FILES.ignore, ignoreText);
   for (const sub of [".agents/skills", "examples", "deps", "in", "out"]) await folder(sub);
-  await put("examples/request.md", "A sample request a buyer might send. `factory try` uses it.\n");
+  await put("examples/request.md", "A sample request a buyer might send. `frely task local start <name> --workspace session` uses it.\n");
   const links: string[] = [];
   // Agents that do not read .agents/skills get a link to the one copy (claude-code: .claude/skills, pi: .pi/skills).
   const linkAgents: Array<["claude-code" | "pi", string]> = [["claude-code", join(".claude", "skills")], ["pi", join(".pi", "skills")]];
@@ -102,10 +89,10 @@ export async function initFactory(input: InitInput): Promise<InitResult> {
     if (outcome.mode !== "skipped") links.push(relative);
   }
   return { dir, created, links, next: [
-    `Write ${FACTORY_FILES.readme}: what the factory does, what a buyer provides, what they get, how long it takes.`,
-    `Write ${FACTORY_FILES.agents}: the work method, step by step.`,
+    `Write ${TASK_FILES.readme}: what this agent does, what a buyer provides, what they get, how long it takes.`,
+    `Write ${TASK_FILES.agents}: the work method, step by step.`,
     "Put the Skills the agent needs in .agents/skills and shared dependencies in deps/.",
-    `Add a sample request in examples/, then run frely task local factory check ${input.name}.`,
+    `Add a sample request in examples/, then share it: frely service share --type task ${input.name} --workspace session.`,
   ] };
 }
 
@@ -131,28 +118,25 @@ async function dirSize(path: string, limit: number): Promise<number> {
 
 const sectionPresent = (text: string, heading: RegExp): boolean => text.split("\n").some((line) => /^#{1,3}\s/u.test(line) && heading.test(line));
 
-/** Everything `factory check` looks at. Pure file inspection, no network: the resale check (D23) needs the account and is done by `submit`. */
-export async function checkFactory(dir: string, options: { platform?: NodeJS.Platform } = {}): Promise<CheckIssue[]> {
+/** Everything the check before sharing looks at. Pure file inspection, no network: the resale check (D23) needs the account and is done by `submit`. */
+export async function checkTaskFolder(dir: string, options: { platform?: NodeJS.Platform } = {}): Promise<CheckIssue[]> {
   const issues: CheckIssue[] = [];
   const add = (level: CheckIssue["level"], code: string, message: string): void => { issues.push({ level, code, message }); };
   const read = (file: string): Promise<string | undefined> => readFile(join(dir, file), "utf8").catch(() => undefined);
-  const readme = await read(FACTORY_FILES.readme);
-  const agents = await read(FACTORY_FILES.agents);
-  const definition = await read(FACTORY_FILES.definition);
-  if (definition === undefined) add("error", "no_definition", `${FACTORY_FILES.definition} is missing: this folder was not created with frely task local factory init.`);
-  else try { const parsed = JSON.parse(definition) as Partial<FactoryDefinition>; if (parsed.version !== 1 || typeof parsed.name !== "string" || !AGENT_IDS.includes(parsed.agent as AgentId)) add("error", "bad_definition", `${FACTORY_FILES.definition} is not a valid factory definition.`); } catch { add("error", "bad_definition", `${FACTORY_FILES.definition} is not valid JSON.`); }
-  if (readme === undefined) add("error", "no_readme", `${FACTORY_FILES.readme} is missing.`);
+  const readme = await read(TASK_FILES.readme);
+  const agents = await read(TASK_FILES.agents);
+  if (readme === undefined) add("error", "no_readme", `${TASK_FILES.readme} is missing.`);
   else {
-    for (const [heading, label] of [[/what it does/iu, "What it does"], [/what you provide/iu, "What you provide"], [/what you get/iu, "What you get"], [/how long/iu, "How long it takes"]] as const) if (!sectionPresent(readme, heading)) add("error", "readme_section", `${FACTORY_FILES.readme} needs a "${label}" section.`);
-    if (/describe in one or two sentences|a typical time for one round/iu.test(readme)) add("error", "readme_placeholder", `${FACTORY_FILES.readme} still holds the placeholder text from init.`);
+    for (const [heading, label] of [[/what it does/iu, "What it does"], [/what you provide/iu, "What you provide"], [/what you get/iu, "What you get"], [/how long/iu, "How long it takes"]] as const) if (!sectionPresent(readme, heading)) add("error", "readme_section", `${TASK_FILES.readme} needs a "${label}" section.`);
+    if (/describe in one or two sentences|a typical time for one round/iu.test(readme)) add("error", "readme_placeholder", `${TASK_FILES.readme} still holds the placeholder text from init.`);
   }
-  if (agents === undefined) add("error", "no_agents", `${FACTORY_FILES.agents} is missing.`);
+  if (agents === undefined) add("error", "no_agents", `${TASK_FILES.agents} is missing.`);
   else {
-    if (!/\bout\//u.test(agents)) add("error", "agents_out", `${FACTORY_FILES.agents} must say that results go in out/.`);
-    if (!/result\.json/u.test(agents)) add("warn", "agents_result", `${FACTORY_FILES.agents} does not mention out/result.json (the optional done / needs_input answer).`);
-    if (/Work method: describe here/u.test(agents)) add("error", "agents_placeholder", `${FACTORY_FILES.agents} still holds the placeholder work method.`);
+    if (!/\bout\//u.test(agents)) add("error", "agents_out", `${TASK_FILES.agents} must say that results go in out/.`);
+    if (!/result\.json/u.test(agents)) add("warn", "agents_result", `${TASK_FILES.agents} does not mention out/result.json (the optional done / needs_input answer).`);
+    if (/Work method: describe here/u.test(agents)) add("error", "agents_placeholder", `${TASK_FILES.agents} still holds the placeholder work method.`);
   }
-  if (!(await exists(join(dir, FACTORY_FILES.ignore)))) add("warn", "no_ignore", `${FACTORY_FILES.ignore} is missing (it lists extra files to leave out of each buyer's copy).`);
+  if (!(await exists(join(dir, TASK_FILES.ignore)))) add("warn", "no_ignore", `${TASK_FILES.ignore} is missing (it lists extra files to leave out of each buyer's copy).`);
   for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
     if (!entry.isDirectory() || !LARGE_DIRS.includes(entry.name)) continue;
     const size = await dirSize(join(dir, entry.name), SIZE_LIMIT_BYTES);
@@ -163,9 +147,8 @@ export async function checkFactory(dir: string, options: { platform?: NodeJS.Pla
     }
   }
   const portPattern = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d{2,5}|--port[= ]\d{2,5}|\bPORT=\d{2,5}/u;
-  for (const file of [FACTORY_FILES.agents, FACTORY_FILES.readme]) { const text = file === FACTORY_FILES.agents ? agents : readme; if (text !== undefined && portPattern.test(text)) add("warn", "fixed_port", `${file} names a fixed port. Several buyers run at once: use a free port.`); }
-  if ((options.platform ?? process.platform) === "win32") add("warn", "windows_login", "On Windows the factory agent cannot use your own login: it runs with its own config folder and an API key or the Frely gateway.");
+  for (const file of [TASK_FILES.agents, TASK_FILES.readme]) { const text = file === TASK_FILES.agents ? agents : readme; if (text !== undefined && portPattern.test(text)) add("warn", "fixed_port", `${file} names a fixed port. Several buyers run at once: use a free port.`); }
+  if ((options.platform ?? process.platform) === "win32") add("warn", "windows_login", "On Windows an agent shared with others cannot use your own login: it runs with its own config folder and an API key or the Frely gateway.");
   return issues;
 }
 
-export const factoryNameOf = (dir: string): string => basename(resolve(dir));

@@ -48,7 +48,7 @@ test("a finished session copy is deleted, and stale copies are cleaned at start-
 test("sessions persist, resume with the agent session id, and expire when idle", async () => {
   const dir = await tmp();
   const now = Date.parse("2026-12-03T00:00:00Z");
-  const s = newSession({ contextId: "c1", factory: "f", buyer: buyerMark("acct", "agent", "salt"), copyDir: "/x" }, now);
+  const s = newSession({ contextId: "c1", task: "f", buyer: buyerMark("acct", "agent", "salt"), copyDir: "/x" }, now);
   await saveSession(dir, s);
   const next = touchSession(s, { agentSessionId: "a-1", delivered: true }, now + 1000);
   await saveSession(dir, next);

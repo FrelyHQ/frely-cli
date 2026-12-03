@@ -3,7 +3,7 @@ import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { publicShareRefusal } from "../task/factory-config.js";
+import { publicShareRefusal } from "../task/agent-login.js";
 import { buildSandboxConfig, protectedWriteDenials, sensitiveReadPaths } from "./sandbox.js";
 import { pathProtection } from "./protected-paths.js";
 import { defaultWorkRoot, ensureWorkRoot, insideWorkRoot, instancesDir, worktreesDir, workRoot } from "./work-root.js";
@@ -56,11 +56,11 @@ test("a run inside the work root gets only its own folder back", async () => {
   });
 });
 
-test("factory runs confine reads to listed paths inside the home folder (D26)", () => {
+test("session runs confine reads to listed paths inside the home folder (D26)", () => {
   const session = join(homedir(), "Frely", ".work", "instances", "s1");
-  const config = buildSandboxConfig(session, [], { confineHome: [session, join(homedir(), ".frely-factory-agent")] });
+  const config = buildSandboxConfig(session, [], { confineHome: [session, join(homedir(), ".frely-agent-config")] });
   assert.ok(config.filesystem?.denyRead?.includes(homedir()));
-  assert.ok(config.filesystem?.allowRead?.includes(join(homedir(), ".frely-factory-agent")));
+  assert.ok(config.filesystem?.allowRead?.includes(join(homedir(), ".frely-agent-config")));
   assert.equal(buildSandboxConfig(session).filesystem?.denyRead?.includes(homedir()), false, "ordinary runs are not confined");
 });
 
@@ -69,7 +69,7 @@ test("an agent on the owner's login is not shared with everyone (D2)", () => {
   assert.match(publicShareRefusal(codex, "public") ?? "", /your own login/u);
   assert.equal(publicShareRefusal(codex, "team"), undefined);
   assert.equal(publicShareRefusal(codex, undefined), undefined);
-  assert.equal(publicShareRefusal({ ...codex, env: { CODEX_HOME: "/x/factory-codex" } }, "public"), undefined);
+  assert.equal(publicShareRefusal({ ...codex, env: { CODEX_HOME: "/x/agent-codex" } }, "public"), undefined);
   assert.equal(publicShareRefusal({ name: "s", runner: "script" as const, env: {} }, "public"), undefined);
 });
 

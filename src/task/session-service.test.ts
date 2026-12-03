@@ -3,16 +3,16 @@ import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { TaskRunRecord } from "../task/run-store.js";
-import type { TaskShare } from "../task/share-store.js";
-import { createFactoryService, type FactoryShare } from "./serve.js";
+import type { TaskRunRecord } from "./run-store.js";
+import type { TaskShare } from "./share-store.js";
+import { createSessionService, type SessionShare } from "./session-service.js";
 import { looksLikeLoginFailure, evaluate } from "./guard.js";
 
 const GB = 1024 ** 3;
-async function setup(overrides: Partial<NonNullable<TaskShare["factory"]>> = {}) {
+async function setup(overrides: Partial<NonNullable<TaskShare["session"]>> = {}) {
   const base = await mkdtemp(join(tmpdir(), "frely-serve-"));
-  const dir = join(base, "factory"); await mkdir(dir); await writeFile(join(dir, "AGENTS.md"), "rules");
-  const share: FactoryShare = { name: "shop", approvedHash: "h", workspace: "session", allowCredit: false, description: "", serviceShareId: "s", port: 1, sharedAt: "", factory: { dir, slots: 1, queueLimit: 1, maxFileBytes: 1000, turnSeconds: 600, downloadBytes: 1000, instanceDiskBytes: 10 * GB, freeFloorBytes: 0, ...overrides } };
+  const dir = join(base, "task-folder"); await mkdir(dir); await writeFile(join(dir, "AGENTS.md"), "rules");
+  const share: SessionShare = { name: "shop", approvedHash: "h", workspace: "session", allowCredit: false, description: "", serviceShareId: "s", port: 1, sharedAt: "", session: { dir, slots: 1, queueLimit: 1, maxFileBytes: 1000, turnSeconds: 600, downloadBytes: 1000, instanceDiskBytes: 10 * GB, freeFloorBytes: 0, ...overrides } };
   const calls: Array<{ resume?: string; sessionDir?: string; input?: string }> = [];
   let behaviour: (sessionDir: string) => Promise<Partial<TaskRunRecord>> = async () => ({});
   const records = new Map<string, TaskRunRecord>();
@@ -35,7 +35,7 @@ async function setup(overrides: Partial<NonNullable<TaskShare["factory"]>> = {})
 
 test("a session keeps its copy, resumes the agent, delivers out/ files by link and clears out/", async () => {
   const t = await setup();
-  const service = createFactoryService(t.share, t.deps);
+  const service = createSessionService(t.share, t.deps);
   t.setBehaviour(async (dir) => { await writeFile(join(dir, "out", "movie.mp4"), "12345"); return { answer: "Done", agentSessionId: "agent-1" }; });
   const first = await service.send({ buyer: "A", text: "make it", files: [] });
   assert.equal(first.kind, "turn");
@@ -61,12 +61,12 @@ test("a session keeps its copy, resumes the agent, delivers out/ files by link a
 
 test("needs_input becomes input-required, and a delivery that cannot be uploaded is a failure, not a completion", async () => {
   const t = await setup();
-  const service = createFactoryService(t.share, t.deps);
+  const service = createSessionService(t.share, t.deps);
   t.setBehaviour(async (dir) => { await writeFile(join(dir, "out", "result.json"), JSON.stringify({ status: "needs_input", question: "Colour?" })); return { answer: "?" }; });
   const ask = await service.send({ buyer: "A", text: "x", files: [] });
   if (ask.kind === "turn") { await ask.turn.done; assert.deepEqual([ask.turn.state, ask.turn.text], ["input-required", "Colour?"]); }
   const noUpload = await setup();
-  const svc = createFactoryService(noUpload.share, { ...noUpload.deps, upload: undefined as never });
+  const svc = createSessionService(noUpload.share, { ...noUpload.deps, upload: undefined as never });
   noUpload.setBehaviour(async (dir) => { await writeFile(join(dir, "out", "a.txt"), "hello"); return { answer: "ok" }; });
   const out = await svc.send({ buyer: "A", text: "x", files: [] });
   if (out.kind === "turn") { await out.turn.done; assert.equal(out.turn.state, "failed"); assert.equal(out.turn.deliveryFailed, true); assert.deepEqual(out.turn.files, []); }
@@ -75,7 +75,7 @@ test("needs_input becomes input-required, and a delivery that cannot be uploaded
 test("one turn per buyer, N at a time, the rest wait with a place, then busy", async () => {
   const t = await setup();
   let open!: () => void; t.gate.hold = new Promise<void>((resolve) => { open = resolve; });
-  const service = createFactoryService(t.share, t.deps);
+  const service = createSessionService(t.share, t.deps);
   t.setBehaviour(async () => ({ answer: "ok" }));
   const a = await service.send({ buyer: "A", text: "1", files: [] });
   const again = await service.send({ buyer: "A", text: "2", files: [] });
@@ -90,9 +90,9 @@ test("one turn per buyer, N at a time, the rest wait with a place, then busy", a
   assert.equal(t.calls.length, 2);
 });
 
-test("three login failures in a row pause the factory and answer busy without charging", async () => {
+test("three login failures in a row pause the shared task and answer busy without charging", async () => {
   const t = await setup();
-  const service = createFactoryService(t.share, t.deps);
+  const service = createSessionService(t.share, t.deps);
   t.setBehaviour(async () => ({ status: "failed", answer: "Error: not logged in", error: { code: "exit", message: "Please run /login" } } as never));
   for (let i = 0; i < 3; i += 1) { const r = await service.send({ buyer: `u${i}`, text: "x", files: [] }); if (r.kind === "turn") await r.turn.done; }
   assert.match(service.paused ?? "", /three times/u);
@@ -104,7 +104,7 @@ test("three login failures in a row pause the factory and answer busy without ch
 
 test("a buyer file that cannot be downloaded fails the turn before the agent runs", async () => {
   const t = await setup();
-  const service = createFactoryService(t.share, { ...t.deps, download: async () => { throw new Error("That link points at a private or local address."); } });
+  const service = createSessionService(t.share, { ...t.deps, download: async () => { throw new Error("That link points at a private or local address."); } });
   const r = await service.send({ buyer: "A", text: "x", files: [{ uri: "https://10.0.0.1/a" }] });
   if (r.kind === "turn") { await r.turn.done; assert.equal(r.turn.state, "failed"); assert.match(r.turn.text ?? "", /private/u); }
   assert.equal(t.calls.length, 0);
@@ -134,7 +134,7 @@ test("inbound files: https only, no private addresses, no redirects, size capped
   assert.deepEqual(await readdir(dir), ["evil name.txt"]);
 });
 
-test("pi keeps its conversation only for factory sessions and continues it on later turns", async () => {
+test("pi keeps its conversation only for session runs and continues it on later turns", async () => {
   const { piAdapter } = await import("../agents/pi.js");
   assert.deepEqual(piAdapter.runArguments({ outputFile: "x" }), ["-p", "--no-session"]);
   assert.deepEqual(piAdapter.runArguments({ outputFile: "x", persist: true }), ["-p"]);
