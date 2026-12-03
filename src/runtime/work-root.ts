@@ -34,9 +34,12 @@ export function insideWorkRoot(path: string, root = workRoot()): boolean {
   return p === r || p.startsWith(r.endsWith(sep) ? r : r + sep);
 }
 
+/** Best effort and never waited on for long: a missing or slow helper must not hold up a run. */
 function run(file: string, args: string[]): Promise<void> {
-  return new Promise((done) => execFile(file, args, { windowsHide: true }, () => done()));
+  return new Promise((done) => execFile(file, args, { windowsHide: true, timeout: 3000 }, () => done()));
 }
+
+const excluded = new Set<string>();
 
 /**
  * Creates the work root (owner-only) and keeps it out of search and backups: Spotlight skips a folder holding `.metadata_never_index`,
@@ -48,7 +51,7 @@ export async function ensureWorkRoot(): Promise<string> {
   await chmod(root, 0o700).catch(() => undefined);
   if (process.platform === "darwin") {
     await writeFile(join(root, ".metadata_never_index"), "", { flag: "a" }).catch(() => undefined);
-    await run("tmutil", ["addexclusion", root]);
+    if (!excluded.has(root)) { excluded.add(root); void run("tmutil", ["addexclusion", root]); }
   }
   return root;
 }

@@ -17,10 +17,13 @@ beforeEach(() => {
   previous = process.env.XDG_CONFIG_HOME;
   directory = mkdtempSync(join(tmpdir(), "frely-test-config-"));
   process.env.XDG_CONFIG_HOME = directory;
+  // The run work area (~/Frely/.work) must never be created in the real home folder by a test.
+  process.env.FRELY_WORK_DIR = join(directory, "work");
 });
 
 afterEach(() => {
   if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = previous;
+  delete process.env.FRELY_WORK_DIR;
   if (directory) rmSync(directory, { recursive: true, force: true });
 });
