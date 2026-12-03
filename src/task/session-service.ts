@@ -1,23 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { maxConcurrent } from "../task/manager.js";
-import type { startTask, waitForTaskRun } from "../task/manager.js";
-import { isActive, listTaskRuns, type TaskRunRecord } from "../task/run-store.js";
-import type { TaskShare } from "../task/share-store.js";
+import { maxConcurrent } from "./manager.js";
+import type { startTask, waitForTaskRun } from "./manager.js";
+import { isActive, listTaskRuns, type TaskRunRecord } from "./run-store.js";
+import type { TaskShare } from "./share-store.js";
 import { readDelivery, type Delivery } from "./delivery.js";
 import { diskFree, evaluate, looksLikeLoginFailure, LoginWatch, preventSleep } from "./guard.js";
 import { downloadInbound } from "./inbound.js";
 import { folderSize } from "./measure.js";
 import { createSessionCopy, removeSessionCopy } from "./session-copy.js";
-import { isExpired, listSessions, newSession, removeSession, saveSession, touchSession, type FactorySession } from "./sessions.js";
+import { isExpired, listSessions, newSession, removeSession, saveSession, touchSession, type BuyerSession } from "./sessions.js";
 import { SlotScheduler } from "./slots.js";
 
-export type FactoryShare = TaskShare & { factory: NonNullable<TaskShare["factory"]> };
-export const isFactoryShare = (share: TaskShare): share is FactoryShare => share.factory !== undefined;
+export type SessionShare = TaskShare & { session: NonNullable<TaskShare["session"]> };
+export const isSessionShare = (share: TaskShare): share is SessionShare => share.session !== undefined;
 
 export interface UploadedFile { readonly name: string; readonly url: string; readonly bytes: number; readonly version: number }
-export interface FactoryDeps {
+export interface SessionDeps {
   readonly start: typeof startTask;
   readonly wait: typeof waitForTaskRun;
   /** Where session folders and the session store live. */
@@ -47,12 +47,12 @@ export interface SendInput { readonly contextId?: string; readonly buyer: string
 export type SendOutcome = { kind: "turn"; turn: Turn } | { kind: "busy"; message: string };
 
 /**
- * One factory behind an A2A endpoint. A buyer\'s contextId is a session: its own copy of the factory folder, the agent\'s conversation
- * continued turn after turn, one turn at a time, N turns at once for the whole factory, the rest wait. A finished, idle or cancelled session
+ * One shared task behind an A2A endpoint. A buyer\'s contextId is a session: its own copy of the task folder, the agent\'s conversation
+ * continued turn after turn, one turn at a time, N turns at once for the whole task, the rest wait. A finished, idle or cancelled session
  * has its copy deleted. Delivery is `out/` (D25); a turn that produced files is `completed` only once every file has a link.
  */
-export function createFactoryService(share: FactoryShare, deps: FactoryDeps) {
-  const f = share.factory;
+export function createSessionService(share: SessionShare, deps: SessionDeps) {
+  const f = share.session;
   const log = deps.log ?? (() => undefined);
   const turns = new Map<string, Turn>();
   const watch = new LoginWatch();
@@ -65,15 +65,15 @@ export function createFactoryService(share: FactoryShare, deps: FactoryDeps) {
 
   async function machineHasRoom(): Promise<boolean> { return (await listTaskRuns()).filter(isActive).length < maxConcurrent(); }
 
-  async function load(contextId: string, buyer: string): Promise<FactorySession | undefined> {
-    const existing = (await listSessions(deps.sessionsDir)).find((s) => s.contextId === contextId && s.factory === share.name);
+  async function load(contextId: string, buyer: string): Promise<BuyerSession | undefined> {
+    const existing = (await listSessions(deps.sessionsDir)).find((s) => s.contextId === contextId && s.task === share.name);
     if (existing === undefined) return undefined;
     if (existing.buyer !== buyer) throw new Error("That conversation belongs to someone else.");
     if (isExpired(existing)) { await endSession(existing); return undefined; }
     return existing;
   }
 
-  async function endSession(session: FactorySession): Promise<void> {
+  async function endSession(session: BuyerSession): Promise<void> {
     await removeSessionCopy(session.contextId, deps.instancesRoot);
     await removeSession(deps.sessionsDir, session.contextId);
   }
@@ -81,13 +81,13 @@ export function createFactoryService(share: FactoryShare, deps: FactoryDeps) {
   /** Called at start-up and on a timer: removes copies of expired sessions and copies no session owns. */
   async function sweep(): Promise<void> {
     const all = await listSessions(deps.sessionsDir);
-    for (const session of all) if (session.factory === share.name && isExpired(session)) await endSession(session).catch(() => undefined);
+    for (const session of all) if (session.task === share.name && isExpired(session)) await endSession(session).catch(() => undefined);
     const { cleanupStaleCopies } = await import("./session-copy.js");
     const alive = new Set((await listSessions(deps.sessionsDir)).map((s) => s.contextId));
     await cleanupStaleCopies(alive, deps.instancesRoot).catch(() => []);
   }
 
-  async function runTurn(turn: Turn, input: SendInput, session: FactorySession, resumeId: string | undefined): Promise<void> {
+  async function runTurn(turn: Turn, input: SendInput, session: BuyerSession, resumeId: string | undefined): Promise<void> {
     const release = preventSleep();
     const startedAt = Date.now();
     try {
@@ -107,12 +107,12 @@ export function createFactoryService(share: FactoryShare, deps: FactoryDeps) {
         final = await deps.wait(record.runId, 5_000);
         if (final.status !== "running" && final.status !== "queued") break;
         const verdict = evaluate({ elapsedSeconds: (Date.now() - startedAt) / 1000, instanceBytes: await folderSize(session.copyDir), diskFreeBytes: await diskFree(session.copyDir).catch(() => Number.MAX_SAFE_INTEGER) }, limits);
-        if (!verdict.ok) { const { cancelTaskRun } = await import("../task/manager.js"); await cancelTaskRun(record.runId).catch(() => undefined); turn.state = "failed"; turn.text = verdict.message; return; }
+        if (!verdict.ok) { const { cancelTaskRun } = await import("./manager.js"); await cancelTaskRun(record.runId).catch(() => undefined); turn.state = "failed"; turn.text = verdict.message; return; }
       }
       const failed = final.status !== "completed";
       const reply = final.answer ?? final.error?.message ?? "";
       if (failed && looksLikeLoginFailure(`${reply} ${final.error?.message ?? ""}`)) {
-        if (watch.record(true)) { paused = "The agent could not sign in three times in a row."; log(`Factory ${share.name} paused: ${paused}`); }
+        if (watch.record(true)) { paused = "The agent could not sign in three times in a row."; log(`Shared task ${share.name} paused: ${paused}`); }
       } else watch.record(false);
       const delivery: Delivery = await readDelivery(session.copyDir, reply, { maxFileBytes: f.maxFileBytes, agentFailed: failed });
       const version = session.turns + 1;
@@ -142,12 +142,12 @@ export function createFactoryService(share: FactoryShare, deps: FactoryDeps) {
   }
 
   /** The first running turn of a session makes its copy; later turns reuse it and continue the agent's conversation. */
-  async function begin(turn: Turn, input: SendInput, existing: FactorySession | undefined): Promise<void> {
+  async function begin(turn: Turn, input: SendInput, existing: BuyerSession | undefined): Promise<void> {
     try {
       let session = existing;
       if (session === undefined) {
         const copy = await createSessionCopy(f.dir, turn.contextId, deps.instancesRoot === undefined ? {} : { root: deps.instancesRoot });
-        session = newSession({ contextId: turn.contextId, factory: share.name, buyer: input.buyer, copyDir: copy.dir });
+        session = newSession({ contextId: turn.contextId, task: share.name, buyer: input.buyer, copyDir: copy.dir });
         await saveSession(deps.sessionsDir, session);
       }
       await runTurn(turn, input, session, session.agentSessionId);
@@ -184,7 +184,7 @@ export function createFactoryService(share: FactoryShare, deps: FactoryDeps) {
     if (turn === undefined || ["completed", "failed", "canceled", "input-required"].includes(turn.state)) return;
     if (scheduler.position(turnId) !== undefined) { scheduler.release(turnId); waiting.delete(turnId); turn.state = "canceled"; return; }
     turn.state = "canceled";
-    if (turn.runId !== undefined) { const { cancelTaskRun } = await import("../task/manager.js"); await cancelTaskRun(turn.runId).catch(() => undefined); }
+    if (turn.runId !== undefined) { const { cancelTaskRun } = await import("./manager.js"); await cancelTaskRun(turn.runId).catch(() => undefined); }
   }
 
   /** The owner or the buyer ends the whole conversation: the copy is deleted. */

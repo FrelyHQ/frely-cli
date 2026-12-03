@@ -16,8 +16,8 @@ export interface TaskShare {
   /** The loopback port the daemon serves this share's A2A endpoint on. */
   port: number;
   readonly sharedAt: string;
-  /** A factory: buyers get a session with their own copy of `dir` (see src/factory/serve.ts). The limits may only be lowered by the owner. */
-  readonly factory?: {
+  /** Session mode: buyers get a session with their own copy of `dir` (see src/task/session-service.ts). The limits may only be lowered by the owner. */
+  readonly session?: {
     readonly dir: string;
     readonly slots: number;
     readonly queueLimit: number;
@@ -26,7 +26,7 @@ export interface TaskShare {
     readonly downloadBytes: number;
     readonly instanceDiskBytes: number;
     readonly freeFloorBytes: number;
-    /** Set when the factory paused itself (three login failures) or the owner paused it. */
+    /** Set when the share paused itself (three login failures) or the owner paused it. */
     readonly pausedReason?: string;
   };
 }

@@ -32,7 +32,7 @@ export interface TaskRunSnapshot {
   readonly workspace?: TaskWorkspace;
   /** Credential groups (SENSITIVE_PATH_GROUPS names) this run may read, signed by the owner for a todo script step. */
   readonly credentials?: readonly string[];
-  /** Factory session: the buyer's copy of the factory folder, and the agent session id to continue. Reads outside the copy are confined (D26). */
+  /** Session run: the buyer's copy of the task folder, and the agent session id to continue. Reads outside the copy are confined (D26). */
   readonly sessionDir?: string;
   readonly resume?: string;
   /** A resident service: no timeout, and the log rotates by size. */
@@ -40,7 +40,7 @@ export interface TaskRunSnapshot {
   /** Runs as root through its pinned copy (root.ts), not in the sandbox; `hash` names the copy. */
   readonly root?: true;
 }
-/** `session`: a factory buyer's own copy (`sessionDir`), kept between turns; the agent continues its earlier conversation (`resume`). */
+/** `session`: a buyer's own copy (`sessionDir`), kept between turns; the agent continues its earlier conversation (`resume`). */
 export type TaskWorkspace = "none" | "read" | "worktree" | "session";
 
 export interface TaskRunRecord {

@@ -274,7 +274,7 @@ export interface SandboxConfigOptions {
   /** The user's own proxy that srt forwards to. Read once when the sandbox starts. */
   parentProxy?: UpstreamProxy | undefined;
   /**
-   * Factory runs (a buyer's session): the whole home folder is unreadable except these paths (the session copy, the factory Agent's config
+   * Session runs (a buyer's session): the whole home folder is unreadable except these paths (the session copy, the agent's config
    * folder, tool folders, shared `deps/`). Other runs may read everything outside the credential list.
    */
   confineHome?: readonly string[];
@@ -488,7 +488,7 @@ export interface SandboxedCommand {
 export interface SandboxCommandOptions {
   /** run_command only: allow writing the workspace `.git/config` (the caller must run the guard). start_process never sets this. */
   allowGitConfig?: boolean;
-  /** Factory runs: confine reads to these paths inside the home folder, see `SandboxConfigOptions.confineHome`. */
+  /** Session runs: confine reads to these paths inside the home folder, see `SandboxConfigOptions.confineHome`. */
   confineHome?: readonly string[];
   /** The tool call's own cancellation (the relay cancelled it, the session closed). Preparing the sandbox stops at once when it aborts. */
   signal?: AbortSignal;

@@ -1,5 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, rm, stat } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import { getAgent } from "../agents/registry.js";
 import { approveSites, type ApprovalDeps } from "../agent/local/approvals.js";
 import { ControllerError, EXIT } from "../controller/client.js";
@@ -11,6 +11,12 @@ import { nextCronTime, parseCron } from "./cron.js";
 import { startKeepAlive, stopKeepAlive } from "./keep-alive.js";
 import { approveCommand, approveShell, isRootApproved, privilegedStep, revokeCommand, revokeShell, rootPlatform, rootScriptText, type RootApprovalDeps } from "./root.js";
 import { createInterface } from "node:readline/promises";
+import { homedir } from "node:os";
+import { readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { AGENT_CONFIG_ENV } from "./agent-login.js";
+import { defaultTasksRoot, scaffoldTask } from "./scaffold.js";
+import { endSessionsOf, trialRun } from "./session-trial.js";
 
 export interface TaskIo {
   out(text: string): void;
@@ -19,7 +25,8 @@ export interface TaskIo {
 }
 
 export const TASK_USAGE = `Usage:
-  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root] [--agent pi|codex|claude-code] (-- <command or prompt...> | --command-file <path>)
+  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root] [--agent pi|codex|claude-code [--agent-config <dir>]] [(-- <command or prompt...> | --command-file <path>)]
+    (--agent without --cwd creates the task folder ~/Frely/tasks/<name>: README.md, AGENTS.md, .agents/skills, examples/, deps/, in/, out/; inside the command sandbox it only creates the folder and a draft: run frely task local add --draft <name> in your own terminal)
   frely task local list [--json]
   frely task local show <name> [--json]
   frely task local remove <name>
@@ -28,7 +35,7 @@ export const TASK_USAGE = `Usage:
   frely task local approve <name> --root [--revoke]    (a --root task: the owner approves the exact command to run as root, at a terminal)
   frely task local stop <name>    (a keep-alive service: stop it and keep it stopped)
   frely task local start <name> [--wait [--wait-sec <n>]] [--json]
-  frely task local factory init|check|probe|try|remove ...    (a workspace you sell to others; frely task local factory help)
+  frely task local start <name> --workspace session    (one trial round of examples/request.md in a throwaway copy; prints time, disk use and suggested limits)
 Runs (task runs and item calls share these):
   frely result list [<name>] [--json]
   frely result [<runId>|--last] [--wait [--wait-sec <n>]] [--json]
@@ -51,7 +58,7 @@ function values(args: readonly string[], name: string): string[] {
 }
 const value = (args: readonly string[], name: string): string | undefined => values(args, name).at(-1);
 
-const FLAGS_WITH_VALUE = new Set(["--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file"]);
+const FLAGS_WITH_VALUE = new Set(["--agent-config", "--draft", "--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file"]);
 function positional(args: readonly string[]): string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -95,10 +102,10 @@ export async function taskRunRecordCommand(action: "result" | "cancel" | "runs",
  * sandbox, `frely task local ...` would read an empty folder and "save" into a copy that is thrown away when the command ends, yet exit 0.
  * Refuse instead, and say where the task can be created.
  */
-export function sandboxedTaskCommand(action: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function sandboxedTaskCommand(action: string | undefined, env: NodeJS.ProcessEnv = process.env, args: readonly string[] = []): string | undefined {
   if (env.SANDBOX_RUNTIME !== "1" || action === undefined || action === "help" || action === "--help") return undefined;
-  // `factory` only creates and inspects files in a factory folder, so the AI that builds one can run it here.
-  if (action === "factory") return undefined;
+  // Adding an agent task without --cwd only creates its folder and a draft in here (the owner registers it); `add()` does that.
+  if (action === "add" && args.includes("--agent") && !args.includes("--cwd")) return undefined;
   return "frely task local cannot run inside the Frely command sandbox: the task files in ~/.config/frely are hidden from it, so nothing would be saved. "
     + "Do not retry it here. Either ask the owner to run the same command in their own terminal, or schedule the work through FrelyMCP: frely_call task.add, task.step_add with script: true and the device id, then task.schedule_add with a cron and timezone. "
     + "Only if the owner explicitly wants this command run here, request_permission with resource \"unsandboxed\" and this exact command.";
@@ -108,7 +115,7 @@ export function sandboxedTaskCommand(action: string | undefined, env: NodeJS.Pro
 export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps; root?: RootApprovalDeps } = {}): Promise<number> {
   try {
     const [action, ...rest] = args;
-    const inSandbox = sandboxedTaskCommand(action);
+    const inSandbox = sandboxedTaskCommand(action, process.env, rest);
     if (inSandbox) { io.err(`${inSandbox}\n`); return EXIT.cli; }
     switch (action) {
       case "add": return await add(rest, io);
@@ -120,7 +127,6 @@ export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: 
       case "start": return await start(rest, io, deps);
       case "stop": return await stop(rest, io);
       case "handled": return await handledCommand(rest, io);
-      case "factory": return await (await import("../factory/command.js")).runFactoryCommand(rest, io);
       default: io.out(TASK_USAGE); return action === undefined || action === "help" || action === "--help" ? EXIT.ok : EXIT.cli;
     }
   } catch (error) {
@@ -134,7 +140,7 @@ export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: 
 export async function shareTaskCommand(args: readonly string[], io: TaskIo): Promise<number> {
   const options = args;
   const [name] = positional(options);
-  if (!name) return fail("Usage: frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]");
+  if (!name) return fail("Usage: frely service share --type task <name> [--workspace none|read|worktree|session] [--description <text>] [--charge-my-credit]");
   const { shareTask } = await import("./share.js");
   const workspace = (value(options, "--workspace") ?? "none") as "none" | "read" | "worktree";
   await shareTask(name, { workspace, description: value(options, "--description") ?? "", chargeMyCredit: has(options, "--charge-my-credit"), interactive: io.interactive }, (text) => io.out(text));
@@ -154,16 +160,54 @@ async function requireDefinition(name: string | undefined): Promise<TaskDefiniti
   return (await getDefinition(name)) ?? fail(`No task named ${name}. See frely task local list.`);
 }
 
+const DRAFT_FILE = ".frely-draft.json";
+const DEFAULT_AGENT_PROMPT = "Follow the instructions in AGENTS.md.";
+
+/** `add --draft <name>`: registers a task an AI drafted inside the command sandbox, after the owner confirms at a terminal. */
+async function addFromDraft(name: string, io: TaskIo): Promise<number> {
+  if (!io.interactive) return fail("Registering a drafted task needs the owner at a terminal on this computer.");
+  const folder = join(defaultTasksRoot(homedir()), name);
+  const draft = JSON.parse(await readFile(join(folder, DRAFT_FILE), "utf8").catch(() => fail(`No draft for ${name} in ${folder}.`))) as { args?: string[] };
+  const draftArgs = draft.args ?? [];
+  io.err(`Draft for task ${name}: frely task local add ${draftArgs.join(" ")}\n`);
+  const reader = createInterface({ input: process.stdin, output: process.stderr });
+  const answer = await reader.question('Type "yes" to register it: ').finally(() => reader.close());
+  if (answer.trim().toLowerCase() !== "yes") return fail("Not registered.");
+  const code = await add([...draftArgs.filter((arg) => arg !== "--draft" && arg !== "--replace"), "--replace"], io);
+  if (code === EXIT.ok) await rm(join(folder, DRAFT_FILE), { force: true });
+  return code;
+}
+
 async function add(args: string[], io: TaskIo): Promise<number> {
+  const draftName = value(args, "--draft");
+  if (draftName !== undefined) return addFromDraft(draftName, io);
   const split = args.indexOf("--");
   const options = split < 0 ? args : args.slice(0, split);
   const commandWords = split < 0 ? [] : args.slice(split + 1);
   const [name] = positional(options);
   const commandFile = value(options, "--command-file");
   if (commandFile !== undefined && commandWords.length > 0) return fail("--command-file and a command after -- cannot be used together.");
-  if (!name || (commandWords.length === 0 && commandFile === undefined)) return fail(TASK_USAGE);
+  const agentFlag = value(options, "--agent");
+  // An agent task without --cwd gets its own folder (README, AGENTS.md, Skills, examples, in/ out/) under ~/Frely/tasks.
+  const scaffolded = agentFlag !== undefined && value(options, "--cwd") === undefined;
+  if (!name || (commandWords.length === 0 && commandFile === undefined && !scaffolded)) return fail(TASK_USAGE);
   if (has(options, "--revoke")) return fail("--revoke belongs to frely task local approve <name> --root --revoke.");
-  const cwd = resolve(value(options, "--cwd") ?? process.cwd());
+  let cwd = resolve(value(options, "--cwd") ?? process.cwd());
+  if (scaffolded) {
+    const target = join(defaultTasksRoot(homedir()), name);
+    const taken = await readdir(target).then((entries) => entries.length > 0, () => false);
+    if (taken && !has(options, "--replace")) return fail(`${target} already exists. Use --replace to register a task for it, or pick another name.`);
+    if (!taken) {
+      const made = await scaffoldTask({ name, agent: getAgent(agentFlag).id });
+      io.out(`Created ${made.dir}\n${made.created.map((item) => `  ${item}`).join("\n")}\nNext:\n${made.next.map((item, index) => `  ${index + 1}. ${item}`).join("\n")}\n`);
+    }
+    cwd = target;
+    if (process.env.SANDBOX_RUNTIME === "1") {
+      await writeFile(join(target, DRAFT_FILE), `${JSON.stringify({ args: [...args.filter((arg) => arg !== "--replace")] }, null, 2)}\n`);
+      io.out(`This is the command sandbox, which cannot register tasks. The folder and a draft are ready: ask the owner to run in their own terminal:\n  frely task local add --draft ${name}\n`);
+      return EXIT.ok;
+    }
+  }
   if (!(await stat(cwd).then((info) => info.isDirectory(), () => false))) return fail(`The task folder ${cwd} does not exist.`);
   const previous = await getDefinition(name);
   if (previous && !has(options, "--replace")) return fail(`A task named ${name} exists. Use --replace to change it (a changed task needs its sites approved again).`);
@@ -175,7 +219,7 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   const agent = agentName === undefined ? undefined : getAgent(agentName);
   // An agent's prompt is plain words; a script's command is quoted word by word.
   const fileText = commandFile === undefined ? undefined : await readCommandFile(commandFile);
-  const command = fileText !== undefined ? fileText : agent !== undefined ? commandWords.join(" ") : commandWords.length === 1 ? commandWords[0]! : commandWords.map(shellQuote).join(" ");
+  const command = fileText !== undefined ? fileText : agent !== undefined ? (commandWords.length === 0 ? DEFAULT_AGENT_PROMPT : commandWords.join(" ")) : commandWords.length === 1 ? commandWords[0]! : commandWords.map(shellQuote).join(" ");
   if (fallbacks.length > 0 && model === undefined) return fail("--fallback-model needs --model.");
   const keepAlive = has(options, "--keep-alive");
   const healthUrl = value(options, "--health-url");
@@ -183,7 +227,7 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   if (keepAlive && (agent !== undefined || timeout !== undefined || model !== undefined)) return fail("--keep-alive is for a plain command; it has no --timeout, --model or --agent.");
   if (healthUrl !== undefined && !keepAlive) return fail("--health-url needs --keep-alive.");
   let definition = buildDefinition({
-    name, command, cwd, network: [...new Set([...values(options, "--net"), ...(agent?.hosts ?? [])])], ...(agent === undefined ? {} : { runner: agent.id, worktree: true }), env: parseEnv(values(options, "--env")),
+    name, command, cwd, network: [...new Set([...values(options, "--net"), ...(agent?.hosts ?? [])])], ...(agent === undefined ? {} : { runner: agent.id, worktree: !scaffolded }), env: { ...parseEnv(values(options, "--env")), ...agentConfigEnv(agent?.id, value(options, "--agent-config")) },
     ...(timeout === undefined ? {} : { timeoutSec: Number(timeout) }),
     ...(model === undefined ? {} : { model }), ...(fallbacks.length > 0 ? { fallbackModels: fallbacks } : {}),
     ...(keepAlive ? { keepAlive: { ...(healthUrl === undefined ? {} : { healthUrl }) } } : {}),
@@ -206,6 +250,15 @@ async function add(args: string[], io: TaskIo): Promise<number> {
 }
 
 /** The command text of `--command-file`: read as it is, same 16 KiB limit as a command typed after `--`. */
+/** `--agent-config <dir>`: the agent reads its login and settings from this folder instead of the owner's own (needed to share with everyone). */
+function agentConfigEnv(agent: string | undefined, dir: string | undefined): Record<string, string> {
+  if (dir === undefined) return {};
+  const name = agent === undefined ? undefined : AGENT_CONFIG_ENV[agent];
+  if (name === undefined) return fail("--agent-config needs --agent.");
+  if (!isAbsolute(dir)) return fail("--agent-config must be an absolute folder path.");
+  return { [name]: dir };
+}
+
 async function readCommandFile(path: string): Promise<string> {
   const file = resolve(path);
   const info = await stat(file).catch(() => undefined);
@@ -251,6 +304,7 @@ async function remove(args: string[], io: TaskIo): Promise<number> {
   if (!name) return fail(TASK_USAGE);
   const existing = await getDefinition(name);
   if (!(await removeDefinition(name))) return fail(`No task named ${name}.`);
+  await endSessionsOf(name).catch(() => 0);
   io.out(`Removed task ${name}. Its past runs stay for 14 days.\n`);
   if (existing?.root) io.out(`Note: an approval of ${name} may remain on this computer (its pinned copy and sudo rule). Remove it with: ${revokeCommand(name)}.\n`);
   return EXIT.ok;
@@ -333,7 +387,19 @@ async function approveRoot(args: string[], io: TaskIo, deps: RootApprovalDeps = 
 }
 
 async function start(args: string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps }): Promise<number> {
+  if (value(args, "--workspace") === "session") return trial(positional(args)[0], args, io, deps);
   return startSavedTask(positional(args)[0], args, io, deps);
+}
+
+/** `start <name> --workspace session`: one trial round in a throwaway copy, the numbers the share will suggest limits from. */
+async function trial(name: string | undefined, args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps }): Promise<number> {
+  if (!name) return fail(TASK_USAGE);
+  const mb = (bytes: number): string => `${Math.round(bytes / 1024 / 1024)} MB`;
+  const report = await trialRun(name, deps.manager === undefined ? {} : { manager: deps.manager });
+  io.out(has(args, "--json") ? `${JSON.stringify(report, null, 2)}\n` : `${report.ok ? "The trial round worked." : `The trial round did not work: ${report.error ?? report.state}`}\n`
+    + `Time ${report.seconds} s, disk growth ${mb(report.instanceGrowthBytes)}, result ${mb(report.outputBytes)} in ${report.files.length} file(s).\n`
+    + `Not measured yet: ${report.notMeasured.join(", ")} (defaults used).\nSuggested when shared: ${report.recommendation.slots} at a time, ${report.recommendation.instances} copies, ${Math.round(report.recommendation.turnSeconds / 60)} min per turn.\n`);
+  return report.ok ? EXIT.ok : EXIT.tool;
 }
 
 /** Starts a saved task (asking for its sites first when a person is at the terminal) and prints the run, waiting with `--wait`. `frely agent run` shares this. */

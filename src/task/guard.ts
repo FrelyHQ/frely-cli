@@ -31,21 +31,21 @@ export async function diskFree(path: string): Promise<number> { const fs = await
 export function preventSleep(pid: number = process.pid, platform: NodeJS.Platform = process.platform): () => void {
   try {
     const child = platform === "darwin" ? spawn("caffeinate", ["-i", "-w", String(pid)], { stdio: "ignore" })
-      : platform === "linux" ? spawn("systemd-inhibit", ["--what=idle:sleep", "--why=Frely factory turn", "sleep", "infinity"], { stdio: "ignore" }) : undefined;
+      : platform === "linux" ? spawn("systemd-inhibit", ["--what=idle:sleep", "--why=Frely agent turn", "sleep", "infinity"], { stdio: "ignore" }) : undefined;
     child?.on("error", () => undefined);
     child?.unref();
     return () => { try { child?.kill(); } catch { /* already gone */ } };
   } catch { return () => undefined; }
 }
 
-/** Login failures: the agent could not sign in or was refused. Three in a row pause the factory (the owner must look). */
+/** Login failures: the agent could not sign in or was refused. Three in a row pause the shared task (the owner must look). */
 export const LOGIN_FAILURE_LIMIT = 3;
 const LOGIN_TEXT = /not logged in|please (log ?in|run .*login)|login required|invalid (api )?key|incorrect api key|unauthori[sz]ed|\b401\b|authentication (failed|error)|credit balance is too low|usage limit reached/iu;
 export const looksLikeLoginFailure = (text: string): boolean => LOGIN_TEXT.test(text);
 
 export class LoginWatch {
   private failures = 0;
-  /** Returns true when the factory should pause. */
+  /** Returns true when the shared task should pause. */
   record(failedForLogin: boolean): boolean { this.failures = failedForLogin ? this.failures + 1 : 0; return this.failures >= LOGIN_FAILURE_LIMIT; }
   get count(): number { return this.failures; }
 }

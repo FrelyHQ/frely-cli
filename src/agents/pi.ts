@@ -10,7 +10,7 @@ export const piAdapter: AgentAdapter = {
   capabilities: { run: true, skillHost: true, gateway: false },
   skillHost: "pi",
   hosts: [],
-  // A factory session keeps pi's conversation (`resume` is then any value: pi continues the latest one for this folder with `--continue`).
+  // A session run keeps pi's conversation (`resume` is then any value: pi continues the latest one for this folder with `--continue`).
   runArguments: ({ model, resume, persist }) => ["-p", ...(persist === true || resume !== undefined ? (resume === undefined ? [] : ["--continue"]) : ["--no-session"]), ...(model === undefined ? [] : ["--model", model])],
   parseOutput: (output) => ({ answer: output.split("\n").filter((line) => !line.startsWith("[frely] ")).join("\n").trim() }),
 };

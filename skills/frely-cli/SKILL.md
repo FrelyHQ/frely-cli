@@ -21,7 +21,7 @@ Use the installed `frely` CLI. Do not rely on remembered syntax: run `frely help
 | `frely item call` returned `payment_required` | credit recovery flow | Error handling |
 | Print `mcpServers` JSON for a direct MCP connection | `frely item config <username/mcp-name>` | Marketplace installs |
 | Run a command or an agent on a schedule (cron) | `frely task local add --cron` | Scheduled jobs |
-| Package a capability so other people can order it (a factory) | `frely task local factory init` | Selling a capability |
+| Let this computer's agent take orders from other people | `frely task local add <name> --agent <id>` | Selling a capability |
 | Control another computer, use Cloud MCPs, drive a connected browser, or work from a no-shell client | FrelyMCP setup | FrelyMCP |
 
 ## Preflight
@@ -40,13 +40,14 @@ Run `frely doctor --json` to see whether the CLI is signed in. If not, ask the u
 
 ## Selling a capability
 
-A factory is a workspace this computer's agent works in to take orders from other people through Frely. Each buyer gets their own copy; results come back as files. This part only builds the workspace; listing it for sale is a later step the owner approves on the web.
+An agent task can take orders from other people through Frely. Each buyer gets their own copy of the task folder and a conversation with the agent; results come back as files. This part builds the folder; sharing it is a step the owner approves.
 
-1. Ask the owner before creating anything: what the factory makes, what a buyer must send, what comes back and in which format, how long one round takes, which agent does the work (`pi`, `codex` or `claude-code`), and the factory name (lowercase, digits, hyphens).
-2. `frely task local factory init <name> --agent <id> --json` creates `~/Frely/factories/<name>`. It only writes files, so it works inside the command sandbox.
-3. With the owner, write `README.md` (what it does, what you provide, what you get, how long it takes: the shop page quotes it), `AGENTS.md` (the work method; results go in `out/`, optional `out/result.json`), the Skills in `.agents/skills`, shared dependencies in `deps/`, and a sample request in `examples/`.
-4. `frely task local factory check <name> --json` until it reports no errors; `frely task local factory probe` shows how many orders this computer can take at once.
-5. Stop and ask the owner before: choosing a price or who may order, letting the factory use the owner's own subscription login (a factory shared with everyone must use its own API key or the Frely gateway), copying private files into the factory, or anything that publishes it. Never put credentials in the factory folder.
+1. Ask the owner before creating anything: what the agent makes, what a buyer must send, what comes back and in which format, how long one round takes, which agent does the work (`pi`, `codex` or `claude-code`), and the task name (lowercase, digits, hyphens).
+2. `frely task local add <name> --agent <id>` (no `--cwd`) creates `~/Frely/tasks/<name>`. Inside the command sandbox it only creates the folder and a draft: tell the owner to run `frely task local add --draft <name>` in their own terminal.
+3. With the owner, write `README.md` (what it does, what you provide, what you get, how long it takes: the shop page quotes it), `AGENTS.md` (the work method; results go in `out/`, optional `out/result.json`), the Skills in `.agents/skills`, shared dependencies in `deps/`, and a sample request in `examples/request.md`.
+4. `frely task local start <name> --workspace session` runs one trial round in a throwaway copy and prints time, disk use and suggested limits.
+5. `frely service share --type task <name> --workspace session` checks the folder, prints the suggested capacity and asks the owner to approve.
+6. Stop and ask the owner before: choosing a price or who may order, letting the agent use the owner's own subscription login (a task shared with everyone needs `--agent-config <dir>` with its own API key or the Frely gateway), copying private files into the folder, or anything that shares it. Never put credentials in the task folder.
 
 ## Account APIs
 

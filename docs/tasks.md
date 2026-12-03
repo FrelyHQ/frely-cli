@@ -69,6 +69,6 @@ Five cron fields in an IANA time zone (default: this computer's). When both day-
 - A script task gets the request as `$FRELY_TASK_INPUT`.
 - `frely service stop <id|label>` stops sharing (`frely service list` shows the id).
 
-## Factories (selling a workspace)
+## Letting the agent on this computer take orders
 
-`frely task local factory init <name>` creates a workspace for taking orders from other people (`~/Frely/factories/<name>`: README.md, AGENTS.md, factory.json, `.agents/skills`, `examples/`, `deps/`, `in/`, `out/`). `factory check` lists what is missing and `factory probe` suggests how many orders this computer can run at once. Listing it for sale comes later. Per-order work happens in `~/Frely/.work` (move it with `FRELY_WORK_DIR`), which FrelyMCP cannot read or write.
+`frely task local add <name> --agent pi|codex|claude-code` without `--cwd` creates `~/Frely/tasks/<name>` (README.md, AGENTS.md, `.agents/skills`, `examples/`, `deps/`, `in/`, `out/`). `frely task local start <name> --workspace session` runs one trial round in a throwaway copy and prints the time, disk use and suggested limits. `frely service share --type task <name> --workspace session` checks the folder, suggests how many orders this computer can run at once and shares it: every buyer gets a conversation with their own copy, deleted when it ends. Per-order work happens in `~/Frely/.work` (move it with `FRELY_WORK_DIR`), which FrelyMCP cannot read or write.

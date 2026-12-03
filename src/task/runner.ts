@@ -20,7 +20,7 @@ export interface RunnerPlan {
   readonly env: Readonly<Record<string, string>>;
   /** Text written to the program's stdin (the task text of an agent). */
   readonly stdin?: string;
-  /** Factory sessions: the program may read only these paths inside the home folder. */
+  /** Session runs: the program may read only these paths inside the home folder. */
   readonly confineHome?: readonly string[];
 }
 
