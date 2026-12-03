@@ -16,6 +16,11 @@ const SERVICE = "frely-cli-mcp-authorization-v1";
 const ENDPOINT = "/api/user/device-relay/mcp";
 const RECOVERABLE_CODES = new Set(["mcp_authorization_not_found", "mcp_authorization_invalid", "device_not_found", "device_revoked"]);
 
+/** The relay answered that this computer's saved authorization (or its device) no longer exists there; setting up again is the only way forward. */
+export function isStaleAuthorizationError(error: unknown): boolean {
+  return error instanceof McpAuthorizationError && RECOVERABLE_CODES.has(error.code);
+}
+
 export class McpAuthorizationError extends Error {
   constructor(public readonly code: string, public readonly status: number, message: string) {
     super(message);
@@ -195,7 +200,7 @@ export async function setupMcpAuthorization(workspaceInput: string, daysInput?: 
     try {
       return await requireMcpAuthorization(workspace);
     } catch (error) {
-      if (!(error instanceof McpAuthorizationError) || !RECOVERABLE_CODES.has(error.code)) throw error;
+      if (!isStaleAuthorizationError(error)) throw error;
       await clearMcpAuthorization(old);
       await resetDeviceRegistration();
     }
