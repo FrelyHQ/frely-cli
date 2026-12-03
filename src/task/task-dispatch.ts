@@ -7,23 +7,23 @@ import { observeIdentity } from "../trust/observe.js";
 import { trustDirectory, type SignedApproval } from "../trust/record.js";
 import { readTrustOrRefresh, type TrustRefresh } from "../trust/sync.js";
 import { refreshAccountTrust } from "../device/control.js";
-import { insideWorkspace } from "../trust/todo-scope.js";
-import { authorizeTodoCheck, authorizeTodoStep, hashStepFiles, MAX_SCRIPT_FILES, SCRIPT_EXECUTOR } from "../trust/todo-scope.js";
+import { insideWorkspace } from "../trust/task-scope.js";
+import { authorizeTaskCheck, authorizeTaskStep, hashStepFiles, MAX_SCRIPT_FILES, SCRIPT_EXECUTOR } from "../trust/task-scope.js";
 import { NO_TRUST_MESSAGE, TrustError } from "../trust/webauthn.js";
 import { buildDefinition, removeDefinition, saveDefinition } from "./definition.js";
 import { cancelTaskRun, defaultManagerDeps, describeRun, startTask, waitForTaskRun, type ManagerDeps } from "./manager.js";
 import { readTaskRun } from "./run-store.js";
 
 /** A condition script may run this long; longer counts as not met. */
-export const TODO_CHECK_TIMEOUT_SEC = 30;
+export const TASK_CHECK_TIMEOUT_SEC = 30;
 
 /**
- * The relay's way to run one todo step on this computer, as a hidden tool like `workspace_manage`: never listed, only relays call it,
- * and `start` runs only under an Owner passkey `todo_scope` approval this device verifies itself (src/trust/todo-scope.ts). A run is
+ * The relay's way to run one task step on this computer, as a hidden tool like `workspace_manage`: never listed, only relays call it,
+ * and `start` runs only under an Owner passkey `task_scope` approval this device verifies itself (src/trust/task-scope.ts). A run is
  * named by the relay's own run key, so a retried `start` returns the same run and `status` / `cancel` find it again after a reconnect.
  */
-export const TODO_DISPATCH_TOOL = "task_dispatch";
-export const TODO_SCOPE_META_KEY = "frely/todo-scope";
+export const TASK_DISPATCH_TOOL = "task_dispatch";
+export const TASK_SCOPE_META_KEY = "frely/task-scope";
 const RUN_KEY = /^[A-Za-z0-9_-]{8,128}$/u;
 const MAX_INSTRUCTION_BYTES = 16 * 1024;
 const MAX_STEP_SECONDS = 3600;
@@ -31,7 +31,7 @@ const ANSWER_LIMIT = 4000;
 
 interface RunMap { [runKey: string]: { runId: string; task: string } }
 
-export interface TodoDispatchDeps extends ManagerDeps { /** Tests shorten how long a check is waited for. */ checkWaitMs?: number; now?: () => number; refreshTrust?: TrustRefresh; defaultAgent?: () => Promise<AgentId> }
+export interface TaskDispatchDeps extends ManagerDeps { /** Tests shorten how long a check is waited for. */ checkWaitMs?: number; now?: () => number; refreshTrust?: TrustRefresh; defaultAgent?: () => Promise<AgentId> }
 
 const text = (args: Record<string, unknown>, name: string, max = 4096): string => {
   const value = args[name];
@@ -61,7 +61,7 @@ async function runView(runKey: string, runId: string): Promise<Record<string, un
   return { runKey, status: view.status, ...(view.startedAt ? { startedAt: view.startedAt } : {}), ...(view.endedAt ? { endedAt: view.endedAt } : {}), ...(view.exitCode !== undefined ? { exitCode: view.exitCode } : {}), ...(view.error ? { error: view.error } : {}), ...(answer !== undefined ? { answer } : {}) };
 }
 
-export async function runTodoDispatch(args: Record<string, unknown>, meta: unknown, deps: TodoDispatchDeps = defaultManagerDeps, workspaces: readonly string[] = []): Promise<Record<string, unknown>> {
+export async function runTaskDispatch(args: Record<string, unknown>, meta: unknown, deps: TaskDispatchDeps = defaultManagerDeps, workspaces: readonly string[] = []): Promise<Record<string, unknown>> {
   const action = args.action;
   if (action !== "start" && action !== "status" && action !== "cancel" && action !== "check" && action !== "hash") throw new Error("action must be one of start, status, cancel, check, hash.");
   if (action === "hash") return hashScriptFiles(args, workspaces);
@@ -70,9 +70,9 @@ export async function runTodoDispatch(args: Record<string, unknown>, meta: unkno
   const identity = observeIdentity();
   if (!identity) throw new TrustError("device_not_bound");
   const directory = trustDirectory({ relayUrl: identity.relayUrl, userId: identity.userId });
-  const mapPath = join(directory, "todo-runs.json");
+  const mapPath = join(directory, "task-runs.json");
 
-  if (action === "check") return runTodoCheck(args, meta, identity, directory, deps);
+  if (action === "check") return runTaskCheck(args, meta, identity, directory, deps);
   if (action !== "start") {
     const found = (await readRuns(mapPath))[runKey];
     if (!found) return { runKey, status: "unknown", note: "This computer has no run with that key." };
@@ -85,7 +85,7 @@ export async function runTodoDispatch(args: Record<string, unknown>, meta: unkno
     if (existing) return runView(runKey, existing.runId);
     const trust = await readTrustOrRefresh({ relayUrl: identity.relayUrl, userId: identity.userId }, deps.refreshTrust ?? refreshAccountTrust);
     if (!trust) throw new TrustError("no_trust_record", NO_TRUST_MESSAGE);
-    const approval = (meta && typeof meta === "object" ? (meta as Record<string, unknown>)[TODO_SCOPE_META_KEY] : undefined) as SignedApproval | undefined;
+    const approval = (meta && typeof meta === "object" ? (meta as Record<string, unknown>)[TASK_SCOPE_META_KEY] : undefined) as SignedApproval | undefined;
     if (!approval || typeof approval !== "object") throw new TrustError("approval_missing");
     const sites = Array.isArray(args.sites) ? args.sites.filter((site): site is string => typeof site === "string") : [];
     const now = deps.now?.() ?? Date.now();
@@ -95,11 +95,11 @@ export async function runTodoDispatch(args: Record<string, unknown>, meta: unkno
     const runner = script ? SCRIPT_EXECUTOR : isAgentId(args.executor) ? args.executor : await (deps.defaultAgent ?? defaultAgentId)();
     const credentials = script && Array.isArray(args.credentials) ? args.credentials.filter((name): name is string => typeof name === "string") : [];
     const instruction = text(args, "instruction", MAX_INSTRUCTION_BYTES);
-    const authorization = await authorizeTodoStep(approval, { record: trust.record, device: identity.device, deviceKey: identity.deviceKey, counterDirectory: directory, now }, {
-      todoId: text(args, "todoId", 128), stepKey: runKey, cwd: text(args, "cwd", 1024), sites, executor: runner,
+    const authorization = await authorizeTaskStep(approval, { record: trust.record, device: identity.device, deviceKey: identity.deviceKey, counterDirectory: directory, now }, {
+      taskId: text(args, "taskId", 128), stepKey: runKey, cwd: text(args, "cwd", 1024), sites, executor: runner,
       ...(script ? { script: { command: instruction }, credentials } : {}),
     });
-    const name = `todo-${createHash("sha256").update(runKey).digest("hex").slice(0, 24)}`;
+    const name = `task-${createHash("sha256").update(runKey).digest("hex").slice(0, 24)}`;
     const remaining = Math.floor((Date.parse(authorization.expiresAt) - now) / 1000);
     const definition = buildDefinition({
       name, runner, command: instruction, cwd: args.cwd as string, network: sites,
@@ -118,27 +118,27 @@ export async function runTodoDispatch(args: Record<string, unknown>, meta: unkno
 
 
 /**
- * One check of a `script` todo condition: the script runs inside the sandbox in the signed folder, with no network, no credentials (the
+ * One check of a `script` task condition: the script runs inside the sandbox in the signed folder, with no network, no credentials (the
  * task environment is the plain pass-through list) and at most 30 seconds. Only `met` (exit code 0) and the code go back; the output does not.
  * The script's sha256 must be in the owner's signed scope, so an edited script is refused here whatever the cloud sent.
  */
-async function runTodoCheck(args: Record<string, unknown>, meta: unknown, identity: { relayUrl: string; userId: string; device: string; deviceKey: string }, directory: string, deps: TodoDispatchDeps): Promise<Record<string, unknown>> {
+async function runTaskCheck(args: Record<string, unknown>, meta: unknown, identity: { relayUrl: string; userId: string; device: string; deviceKey: string }, directory: string, deps: TaskDispatchDeps): Promise<Record<string, unknown>> {
   const trust = await readTrustOrRefresh({ relayUrl: identity.relayUrl, userId: identity.userId }, deps.refreshTrust ?? refreshAccountTrust);
   if (!trust) throw new TrustError("no_trust_record", NO_TRUST_MESSAGE);
-  const approval = (meta && typeof meta === "object" ? (meta as Record<string, unknown>)[TODO_SCOPE_META_KEY] : undefined) as SignedApproval | undefined;
+  const approval = (meta && typeof meta === "object" ? (meta as Record<string, unknown>)[TASK_SCOPE_META_KEY] : undefined) as SignedApproval | undefined;
   if (!approval || typeof approval !== "object") throw new TrustError("approval_missing");
   const script = text(args, "script", MAX_INSTRUCTION_BYTES);
   const cwd = text(args, "cwd", 1024);
   const now = deps.now?.() ?? Date.now();
-  await authorizeTodoCheck(approval, { record: trust.record, device: identity.device, deviceKey: identity.deviceKey, counterDirectory: directory, now }, {
-    todoId: text(args, "todoId", 128), cwd, scriptHash: createHash("sha256").update(script, "utf8").digest("hex"),
+  await authorizeTaskCheck(approval, { record: trust.record, device: identity.device, deviceKey: identity.deviceKey, counterDirectory: directory, now }, {
+    taskId: text(args, "taskId", 128), cwd, scriptHash: createHash("sha256").update(script, "utf8").digest("hex"),
   });
-  const name = `todo-check-${createHash("sha256").update(text(args, "runKey", 128)).digest("hex").slice(0, 20)}`;
-  const definition = buildDefinition({ name, runner: "script", command: script, cwd, network: [], timeoutSec: TODO_CHECK_TIMEOUT_SEC }, undefined, new Date(now));
+  const name = `task-check-${createHash("sha256").update(text(args, "runKey", 128)).digest("hex").slice(0, 20)}`;
+  const definition = buildDefinition({ name, runner: "script", command: script, cwd, network: [], timeoutSec: TASK_CHECK_TIMEOUT_SEC }, undefined, new Date(now));
   await saveDefinition(definition);
   try {
     const run = await startTask(name, { trigger: "remote" }, deps);
-    const done = await waitForTaskRun(run.runId, deps.checkWaitMs ?? (TODO_CHECK_TIMEOUT_SEC + 10) * 1000);
+    const done = await waitForTaskRun(run.runId, deps.checkWaitMs ?? (TASK_CHECK_TIMEOUT_SEC + 10) * 1000);
     if (done.status === "running" || done.status === "queued") { await cancelTaskRun(run.runId).catch(() => undefined); return { status: "checked", met: false, exitCode: null }; }
     return { status: "checked", met: done.status === "completed" && done.exitCode === 0, exitCode: done.exitCode ?? null };
   } finally { await removeDefinition(name).catch(() => undefined); }

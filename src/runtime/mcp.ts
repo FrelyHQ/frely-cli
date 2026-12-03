@@ -1,5 +1,5 @@
 import { lstat } from "node:fs/promises";
-import { runTodoDispatch, TODO_DISPATCH_TOOL } from "../task/todo-dispatch.js";
+import { runTaskDispatch, TASK_DISPATCH_TOOL } from "../task/task-dispatch.js";
 import { controlLocalTask, LOCAL_TASK_CONTROL_TOOL } from "../task/report.js";
 import { applySecretDrop, prepareSecretDrop, SECRET_DROP_APPLY_TOOL, SECRET_DROP_PREPARE_TOOL } from "../secret-drop.js";
 import { siteLogin, siteLoginAvailable, SITE_LOGIN_TOOL } from "../vault/site-login.js";
@@ -192,9 +192,9 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
       }
       // `frely link workspace add|remove` edits the registry while this runtime keeps running; pick the change up per call.
       const primaryRoot = await syncWorkspaces(workspaces, launchRoot);
-      if (name === TODO_DISPATCH_TOOL) {
-        // Relay-made, never listed. `start` needs a passkey todo_scope approval this device verifies itself.
-        return { content: [{ type: "text" as const, text: JSON.stringify(await runTodoDispatch(args, request.params._meta, undefined, [...workspaces.keys()])) }] };
+      if (name === TASK_DISPATCH_TOOL) {
+        // Relay-made, never listed. `start` needs a passkey task_scope approval this device verifies itself.
+        return { content: [{ type: "text" as const, text: JSON.stringify(await runTaskDispatch(args, request.params._meta, undefined, [...workspaces.keys()])) }] };
       }
       if (name === LOCAL_TASK_CONTROL_TOOL) {
         // Relay-made, never listed: the owner's pause, resume, run now or cron change from the web Tasks page.

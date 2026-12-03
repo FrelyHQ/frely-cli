@@ -7,13 +7,13 @@ import { verifyApproval, type ApprovalPayload, type SignedApproval, type TrustRe
 import { TrustError } from "./webauthn.js";
 
 /**
- * Device-side enforcement of a todo's scope. The cloud checks the same rules before it dispatches, but this device never trusts that:
- * it accepts a step only under an Owner passkey `todo_scope` approval it verifies itself against its pinned trust record, and it
+ * Device-side enforcement of a task's scope. The cloud checks the same rules before it dispatches, but this device never trusts that:
+ * it accepts a step only under an Owner passkey `task_scope` approval it verifies itself against its pinned trust record, and it
  * keeps its own step count per approval. The relay's `active` flag, a terminal confirmation or any unsigned claim is not accepted.
  */
-export const TODO_SCOPE_GRANT = "todo_scope";
+export const TASK_SCOPE_GRANT = "task_scope";
 /** The device's own cap, whatever the signed expiry says. */
-export const TODO_SCOPE_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const TASK_SCOPE_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_STEPS = 100;
 const MAX_SITES = 20;
 const SITE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/u;
@@ -26,9 +26,9 @@ const HEX64 = /^[0-9a-f]{64}$/u;
 const sha256 = (data: string | Uint8Array): string => createHash("sha256").update(data).digest("hex");
 
 /** `script` steps: the command text, and the files it names that are read when the step starts. */
-export interface TodoStepRequest { todoId: string; stepKey: string; cwd: string; sites: readonly string[]; executor?: string; script?: { command: string }; credentials?: readonly string[] }
-export interface TodoAuthContext { record: TrustRecord; device: string; deviceKey: string; counterDirectory: string; now?: number }
-export interface TodoAuthorization { approvalId: string; scope: NonNullable<ApprovalPayload["scope"]>; expiresAt: string; stepsUsed: number; duplicate: boolean }
+export interface TaskStepRequest { taskId: string; stepKey: string; cwd: string; sites: readonly string[]; executor?: string; script?: { command: string }; credentials?: readonly string[] }
+export interface TaskAuthContext { record: TrustRecord; device: string; deviceKey: string; counterDirectory: string; now?: number }
+export interface TaskAuthorization { approvalId: string; scope: NonNullable<ApprovalPayload["scope"]>; expiresAt: string; stepsUsed: number; duplicate: boolean }
 
 /** A file a script step names: relative to the step folder, no parent hops, no NUL. */
 function isStepFilePath(path: string): boolean {
@@ -48,7 +48,7 @@ export { MAX_SCRIPT_FILES };
 
 function shapedScope(payload: ApprovalPayload): NonNullable<ApprovalPayload["scope"]> {
   const scope = payload.scope;
-  if (!scope || typeof scope.todo !== "string" || typeof scope.workspace !== "string" || !isAbsolute(scope.workspace) || scope.workspace.includes("\0")) throw new TrustError("scope_invalid");
+  if (!scope || typeof scope.task !== "string" || typeof scope.workspace !== "string" || !isAbsolute(scope.workspace) || scope.workspace.includes("\0")) throw new TrustError("scope_invalid");
   if (!Array.isArray(scope.sites) || scope.sites.length > MAX_SITES || !scope.sites.every((site) => typeof site === "string" && SITE.test(site))) throw new TrustError("scope_invalid");
   if (scope.executors !== undefined && (!Array.isArray(scope.executors) || scope.executors.length < 1 || !scope.executors.every((item) => isAgentId(item) || item === SCRIPT_EXECUTOR))) throw new TrustError("scope_invalid");
   if (scope.scriptHashes !== undefined && (!Array.isArray(scope.scriptHashes) || scope.scriptHashes.length > 20 || !scope.scriptHashes.every((hash) => typeof hash === "string" && /^[0-9a-f]{64}$/u.test(hash)))) throw new TrustError("scope_invalid");
@@ -75,7 +75,7 @@ const serial = <T>(work: () => Promise<T>): Promise<T> => { const run = queue.th
 /** Reserve one step under an approval. The same step key is not counted twice, so a retried dispatch cannot burn the limit. Entries of expired approvals are dropped. */
 function reserve(directory: string, approvalId: string, exp: string, stepKey: string, max: number, now: number): Promise<{ used: number; duplicate: boolean }> {
   return serial(async () => {
-    const path = join(directory, "todo-steps.json");
+    const path = join(directory, "task-steps.json");
     let counters: Counters = {};
     try { counters = JSON.parse(await readFile(path, "utf8")) as Counters; } catch { /* first use */ }
     for (const [id, entry] of Object.entries(counters)) if (Date.parse(entry.exp) < now - 24 * 3600_000) delete counters[id];
@@ -97,14 +97,14 @@ function reserve(directory: string, approvalId: string, exp: string, stepKey: st
  * Accept or refuse one step. Throws TrustError (code says why). Order: signature and bindings, then what the approval grants, then the
  * folder and sites of this step, and only then is the step counted.
  */
-export async function authorizeTodoStep(approval: SignedApproval, context: TodoAuthContext, request: TodoStepRequest): Promise<TodoAuthorization> {
+export async function authorizeTaskStep(approval: SignedApproval, context: TaskAuthContext, request: TaskStepRequest): Promise<TaskAuthorization> {
   const now = context.now ?? Date.now();
   const payload = verifyApproval(approval, { record: context.record, device: context.device, deviceKey: context.deviceKey, now });
-  if (payload.grant.kind !== TODO_SCOPE_GRANT || payload.grant.mode !== "authorization") throw new TrustError("wrong_grant");
+  if (payload.grant.kind !== TASK_SCOPE_GRANT || payload.grant.mode !== "authorization") throw new TrustError("wrong_grant");
   if (payload.ctl !== undefined || payload.bind !== undefined) throw new TrustError("approval_invalid");
   const scope = shapedScope(payload);
-  if (payload.grant.resource !== request.todoId || scope.todo !== request.todoId) throw new TrustError("todo_mismatch");
-  if (Date.parse(payload.exp) - Date.parse(payload.iat) > TODO_SCOPE_MAX_TTL_MS) throw new TrustError("ttl_too_long");
+  if (payload.grant.resource !== request.taskId || scope.task !== request.taskId) throw new TrustError("task_mismatch");
+  if (Date.parse(payload.exp) - Date.parse(payload.iat) > TASK_SCOPE_MAX_TTL_MS) throw new TrustError("ttl_too_long");
   if (!(await insideWorkspace(scope.workspace, request.cwd))) throw new TrustError("outside_workspace");
   const allowed = new Set(scope.sites);
   if (!request.sites.every((site) => allowed.has(site))) throw new TrustError("site_not_allowed");
@@ -118,17 +118,17 @@ export async function authorizeTodoStep(approval: SignedApproval, context: TodoA
 }
 
 /**
- * Accept or refuse one script check of a `script` todo condition. Same signature, todo, expiry and folder rules as a step, and the script's
+ * Accept or refuse one script check of a `script` task condition. Same signature, task, expiry and folder rules as a step, and the script's
  * sha256 must be one the owner signed: an edited script is refused (`script_mismatch`). A check is not a step and is not counted.
  */
-export async function authorizeTodoCheck(approval: SignedApproval, context: TodoAuthContext, request: { todoId: string; cwd: string; scriptHash: string }): Promise<{ approvalId: string; expiresAt: string }> {
+export async function authorizeTaskCheck(approval: SignedApproval, context: TaskAuthContext, request: { taskId: string; cwd: string; scriptHash: string }): Promise<{ approvalId: string; expiresAt: string }> {
   const now = context.now ?? Date.now();
   const payload = verifyApproval(approval, { record: context.record, device: context.device, deviceKey: context.deviceKey, now });
-  if (payload.grant.kind !== TODO_SCOPE_GRANT || payload.grant.mode !== "authorization") throw new TrustError("wrong_grant");
+  if (payload.grant.kind !== TASK_SCOPE_GRANT || payload.grant.mode !== "authorization") throw new TrustError("wrong_grant");
   if (payload.ctl !== undefined || payload.bind !== undefined) throw new TrustError("approval_invalid");
   const scope = shapedScope(payload);
-  if (payload.grant.resource !== request.todoId || scope.todo !== request.todoId) throw new TrustError("todo_mismatch");
-  if (Date.parse(payload.exp) - Date.parse(payload.iat) > TODO_SCOPE_MAX_TTL_MS) throw new TrustError("ttl_too_long");
+  if (payload.grant.resource !== request.taskId || scope.task !== request.taskId) throw new TrustError("task_mismatch");
+  if (Date.parse(payload.exp) - Date.parse(payload.iat) > TASK_SCOPE_MAX_TTL_MS) throw new TrustError("ttl_too_long");
   if (!(await insideWorkspace(scope.workspace, request.cwd))) throw new TrustError("outside_workspace");
   if (!(scope.scriptHashes ?? []).includes(request.scriptHash)) throw new TrustError("script_mismatch");
   return { approvalId: payload.id, expiresAt: payload.exp };
@@ -138,7 +138,7 @@ export async function authorizeTodoCheck(approval: SignedApproval, context: Todo
  * A `script` step runs only the command whose sha256 the owner signed, and only while every file signed with it still has the signed
  * content. Credential groups are allowed only when signed too. A changed file is refused (`script_changed`): the owner signs again.
  */
-async function authorizeScriptStep(scope: NonNullable<ApprovalPayload["scope"]>, request: TodoStepRequest): Promise<void> {
+async function authorizeScriptStep(scope: NonNullable<ApprovalPayload["scope"]>, request: TaskStepRequest): Promise<void> {
   if (!request.script || typeof request.script.command !== "string") throw new TrustError("script_mismatch");
   const commandHash = sha256(request.script.command);
   const signed = (scope.stepScripts ?? []).find((item) => item.command === commandHash);

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tasksDir, writeTaskJson } from "../task/definition.js";
-import { nextFireOf, planSync, REMINDER_LIST, type ReminderFacts, type SyncAction, type TodoFacts } from "./plan.js";
+import { nextFireOf, planSync, REMINDER_LIST, type ReminderFacts, type SyncAction, type TaskFacts } from "./plan.js";
 
 type Call = (name: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
 export type Reminders = (args: readonly string[]) => Promise<string>;
@@ -46,8 +46,8 @@ async function readReminders(run: Reminders): Promise<ReminderFacts[]> {
     dueDate: typeof row.dueDate === "string" ? row.dueDate : null, notes: typeof row.notes === "string" ? row.notes : null })).filter((row) => row.externalId !== "");
 }
 
-async function readTodos(call: Call): Promise<TodoFacts[]> {
-  const out: TodoFacts[] = [];
+async function readTasks(call: Call): Promise<TaskFacts[]> {
+  const out: TaskFacts[] = [];
   for (const status of LIVE) {
     const list = await call("task.list", { status: [status], pageSize: 100 }) as { items?: Array<{ id: string; title: string; status: string; steps?: { total?: number } }> };
     for (const item of list.items ?? []) {
@@ -58,7 +58,7 @@ async function readTodos(call: Call): Promise<TodoFacts[]> {
   return out;
 }
 
-/** The todos a tick may complete are read again with their state, so a todo done elsewhere is not touched twice. */
+/** The tasks a tick may complete are read again with their state, so a task done elsewhere is not touched twice. */
 async function apply(action: SyncAction, run: Reminders, call: Call): Promise<void> {
   const add = (a: { title: string; due: string | null; notes: string }) => run(["add", REMINDER_LIST, a.title, ...(a.due ? ["--due-date", a.due] : []), "--notes", a.notes, "--format", "json"]);
   switch (action.type) {
@@ -68,7 +68,7 @@ async function apply(action: SyncAction, run: Reminders, call: Call): Promise<vo
     case "complete": await run(["complete", REMINDER_LIST, action.reminderId]); return;
     case "uncomplete": await run(["uncomplete", REMINDER_LIST, action.reminderId]); return;
     case "delete": await run(["delete", REMINDER_LIST, action.reminderId]); return;
-    case "finish_todo": await call("task.update", { todoId: action.todoId, status: "done" }); return;
+    case "finish_task": await call("task.update", { todoId: action.taskId, status: "done" }); return;
     case "confirmed": return;
   }
 }
@@ -78,8 +78,8 @@ export interface SyncResult { readonly actions: number; readonly applied: Record
 /** One pass. Errors on single actions are collected; the next pass plans from the real state again. */
 export async function syncReminders(call: Call, run: Reminders = remindersCli): Promise<SyncResult> {
   if (process.platform !== "darwin") throw new Error("Apple Reminders works on macOS only.");
-  const [todos, reminders] = await Promise.all([readTodos(call), readReminders(run)]);
-  const actions = planSync(todos, reminders);
+  const [tasks, reminders] = await Promise.all([readTasks(call), readReminders(run)]);
+  const actions = planSync(tasks, reminders);
   const applied: Record<string, number> = {};
   const failed: string[] = [];
   for (const action of actions) {

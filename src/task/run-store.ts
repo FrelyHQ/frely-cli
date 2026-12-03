@@ -30,7 +30,7 @@ export interface TaskRunSnapshot {
   readonly input?: string;
   /** Shared pi tasks: `none` (a one-time empty folder), `read` (answer only, the project is not changed) or `worktree` (a worktree per call). */
   readonly workspace?: TaskWorkspace;
-  /** Credential groups (SENSITIVE_PATH_GROUPS names) this run may read, signed by the owner for a todo script step. */
+  /** Credential groups (SENSITIVE_PATH_GROUPS names) this run may read, signed by the owner for a task script step. */
   readonly credentials?: readonly string[];
   /** Session run: the buyer's copy of the task folder, and the agent session id to continue. Reads outside the copy are confined (D26). */
   readonly sessionDir?: string;
