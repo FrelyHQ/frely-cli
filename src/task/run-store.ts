@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { TaskLaunch } from "../agents/types.js";
 import type { RunnerId, TaskDefinition } from "./definition.js";
 import { tasksDir } from "./definition.js";
 
@@ -16,6 +17,7 @@ export type TaskTrigger = "manual" | "schedule" | "remote";
 export interface TaskRunSnapshot {
   readonly name: string;
   readonly runner: RunnerId;
+  readonly launch?: TaskLaunch;
   readonly command: string;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
@@ -88,7 +90,7 @@ export function snapshotOf(definition: TaskDefinition, sites: readonly string[],
   return {
     ...(extra.sessionDir === undefined ? {} : { sessionDir: extra.sessionDir }), ...(extra.resume === undefined ? {} : { resume: extra.resume }),
     ...(extra.input === undefined ? {} : { input: extra.input }), ...(extra.workspace === undefined ? {} : { workspace: extra.workspace }), ...(extra.credentials === undefined ? {} : { credentials: [...extra.credentials] }),
-    name: definition.name, runner: definition.runner, command: definition.command, cwd: definition.cwd, env: definition.env,
+    name: definition.name, runner: definition.runner, ...(definition.launch ? { launch: definition.launch } : {}), command: definition.command, cwd: definition.cwd, env: definition.env,
     timeoutSec: definition.timeoutSec, hash: definition.hash, sites: [...sites],
     ...(definition.model === undefined ? {} : { model: definition.model }),
     ...(definition.fallbackModels === undefined ? {} : { fallbackModels: definition.fallbackModels }),

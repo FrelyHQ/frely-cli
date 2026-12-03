@@ -3,15 +3,16 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { AGENT_IDS } from "../agents/registry.js";
-import type { AgentId } from "../agents/types.js";
+import type { AgentId, TaskLaunch } from "../agents/types.js";
 import { isValidTimezone, nextCronTime, parseCron } from "./cron.js";
 
 /**
  * Runners: `script` runs a shell command in the sandbox and gets its model through the model proxy. Any other runner is an agent installed
  * on this computer (src/agents/registry.ts) that runs the task text as its prompt, with its own model settings.
  */
-export const RUNNERS = ["script", ...AGENT_IDS] as const;
-export type RunnerId = "script" | AgentId;
+export const RUNNERS = ["script", ...AGENT_IDS, "agent"] as const;
+/** `agent`: any agent started by the `launch` data of the definition (ACP or a command), no dedicated adapter. */
+export type RunnerId = "script" | AgentId | "agent";
 
 export const TASK_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/u;
 export const MAX_COMMAND_BYTES = 16 * 1024;
@@ -34,6 +35,8 @@ export interface TaskDefinition {
   readonly version: 1;
   readonly name: string;
   readonly runner: RunnerId;
+  /** Runner `agent`: how to start it. */
+  readonly launch?: TaskLaunch;
   /** `script`: the shell command. An agent: the prompt. */
   readonly command: string;
   /** Absolute folder: the working directory, and the only place the task can write besides the temp folder. */
@@ -65,6 +68,7 @@ export interface TaskDefinition {
 export interface TaskDefinitionInput {
   readonly name: string;
   readonly runner?: RunnerId;
+  readonly launch?: TaskLaunch;
   readonly command: string;
   readonly cwd: string;
   readonly network?: readonly string[];
@@ -87,9 +91,9 @@ export function isLoopbackUrl(text: string): boolean {
   try { const url = new URL(text); return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]") && url.username === "" && url.password === ""; } catch { return false; }
 }
 
-export function taskHash(definition: Pick<TaskDefinition, "runner" | "command" | "cwd" | "network" | "env" | "timeoutSec" | "model" | "fallbackModels" | "worktree"> & { keepAlive?: { healthUrl?: string }; root?: boolean }): string {
+export function taskHash(definition: Pick<TaskDefinition, "launch" | "runner" | "command" | "cwd" | "network" | "env" | "timeoutSec" | "model" | "fallbackModels" | "worktree"> & { keepAlive?: { healthUrl?: string }; root?: boolean }): string {
   const canonical = JSON.stringify({
-    runner: definition.runner, command: definition.command, cwd: definition.cwd, network: [...definition.network].sort(),
+    runner: definition.runner, ...(definition.launch ? { launch: { kind: definition.launch.kind, command: definition.launch.command, resumeArgs: definition.launch.resumeArgs ?? null } } : {}), command: definition.command, cwd: definition.cwd, network: [...definition.network].sort(),
     env: Object.fromEntries(Object.entries(definition.env).sort(([a], [b]) => a.localeCompare(b))), timeoutSec: definition.timeoutSec,
     model: definition.model ?? null, fallbackModels: definition.fallbackModels ?? [], worktree: definition.worktree ?? false,
     ...(definition.keepAlive ? { keepAlive: { healthUrl: definition.keepAlive.healthUrl ?? null } } : {}),
@@ -103,6 +107,8 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
   if (!TASK_NAME.test(input.name)) throw new Error("A task name is lower-case letters, digits and dashes (at most 63).");
   const runner = input.runner ?? "script";
   if (!RUNNERS.includes(runner)) throw new Error(`Unknown runner ${JSON.stringify(runner)}. Use ${RUNNERS.join(" or ")}.`);
+  if (runner === "agent" ? input.launch === undefined : input.launch !== undefined) throw new Error(runner === "agent" ? "An agent task needs a launch command (--acp or --launch)." : "A launch command belongs to an agent task only.");
+  if (input.launch && (input.launch.command.trim() === "" || Buffer.byteLength(input.launch.command, "utf8") > 2048 || /\0/u.test(input.launch.command))) throw new Error("The launch command must be 1 to 2048 characters.");
   const command = input.command.trim();
   if (command === "" || Buffer.byteLength(command, "utf8") > MAX_COMMAND_BYTES) throw new Error(`A task needs a ${runner === "script" ? "command" : "prompt"} of at most 16 KiB.`);
   if (!isAbsolute(input.cwd)) throw new Error("The task folder must be an absolute path.");
@@ -128,7 +134,7 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
   if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC) throw new Error(`The timeout must be 1 to ${MAX_TIMEOUT_SEC} seconds.`);
   const stamp = now.toISOString();
   const core = {
-    runner, command, cwd: input.cwd, network, env, timeoutSec,
+    runner, ...(input.launch ? { launch: { kind: input.launch.kind, command: input.launch.command.trim(), ...(input.launch.resumeArgs === undefined ? {} : { resumeArgs: input.launch.resumeArgs }) } } : {}), command, cwd: input.cwd, network, env, timeoutSec,
     ...(input.model === undefined ? {} : { model: input.model }),
     ...(input.fallbackModels === undefined || input.fallbackModels.length === 0 ? {} : { fallbackModels: [...input.fallbackModels] }),
     ...(input.worktree === true ? { worktree: true } : {}),

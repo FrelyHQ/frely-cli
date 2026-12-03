@@ -31,7 +31,7 @@ const present = (...ids: string[]) => async (binary: string) => (ids.some((id) =
 
 test("the registry is the one list of agents, and task runners come from it", () => {
   assert.deepEqual(AGENT_IDS, ["pi", "codex", "claude-code"]);
-  assert.deepEqual([...RUNNERS], ["script", "pi", "codex", "claude-code"]);
+  assert.deepEqual([...RUNNERS], ["script", "pi", "codex", "claude-code", "agent"]);
   assert.equal(isAgentId("codex"), true);
   assert.equal(isAgentId("script"), false);
   assert.throws(() => getAgent("gemini"), /Unknown agent "gemini"\. Use pi, codex, claude-code\./u);

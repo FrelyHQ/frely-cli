@@ -28,6 +28,16 @@ export interface ParsedOutput {
   readonly sessionId?: string;
 }
 
+/** How a task starts an agent that has no dedicated adapter: data in the task definition, no agent-specific code (D36). */
+export interface TaskLaunch {
+  /** `acp`: the command speaks the Agent Client Protocol on stdin/stdout. `command`: a non-interactive command that reads the prompt on stdin and prints the answer. */
+  readonly kind: "acp" | "command";
+  /** The shell command line that starts the agent. */
+  readonly command: string;
+  /** `command` kind: extra arguments for a later turn of the same conversation (for example `--continue`); `{session}` is replaced by the session id when there is one. */
+  readonly resumeArgs?: string;
+}
+
 export interface AgentAdapter {
   readonly id: AgentId;
   readonly kind: "coding-agent" | "local-agent";
@@ -46,7 +56,12 @@ export interface AgentAdapter {
   /** Reads what the program printed (and the output file, when `usesOutputFile`). */
   parseOutput(output: string, fileText?: string): ParsedOutput;
   readonly usesOutputFile?: boolean;
+  /** Replaces `[binary, ...runArguments]` as the command line (generic launch only). */
+  commandLine?(input: RunInput): string;
 }
+
+/** The adapter of a generic launch: no binary lookup, the command line comes from the definition. */
+export type LaunchAdapter = Omit<AgentAdapter, "id"> & { readonly id: "agent" };
 
 export interface AgentDetection {
   readonly installed: boolean;

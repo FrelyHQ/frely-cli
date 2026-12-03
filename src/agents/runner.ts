@@ -8,8 +8,10 @@ import type { Runner, RunnerContext } from "../task/runner.js";
 import { taskEnv } from "../task/runner.js";
 import type { TaskRunRecord } from "../task/run-store.js";
 import { findBinary } from "./detect.js";
-import type { AgentAdapter } from "./types.js";
+import { ACP_AUTH_EXIT, AUTH_REQUIRED_CODE, launchAdapter } from "./launch.js";
+import type { AgentAdapter, LaunchAdapter } from "./types.js";
 
+const fail = (message: string): never => { throw new Error(message); };
 const shellQuote = (text: string): string => (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`);
 
 function git(cwd: string, args: string[]): Promise<string> {
@@ -35,7 +37,7 @@ export function summarizeDiff(diff: string): string {
 }
 
 /** What `prepare` decided and `finish` needs again. */
-interface RunState { readonly workdir: string; readonly kind: "direct" | "scratch" | "worktree" | "read" | "session"; readonly outputFile: string; readonly adapter: AgentAdapter; readonly source: string; readonly branch?: string }
+interface RunState { readonly workdir: string; readonly kind: "direct" | "scratch" | "worktree" | "read" | "session"; readonly outputFile: string; readonly adapter: AgentAdapter | LaunchAdapter; readonly source: string; readonly branch?: string }
 
 /** The prompt: the task's instructions, then the caller's request when a shared task got one. */
 export const promptOf = (snapshot: { command: string; input?: string }): string => (snapshot.input === undefined ? snapshot.command : `${snapshot.command}\n\nRequest from the caller:\n${snapshot.input}`);
@@ -48,14 +50,16 @@ export interface AgentRunnerDeps { readonly find?: (binary: string) => Promise<s
  * model settings; Frely holds none of them. Workspace: no `workspace` runs in the task folder (a git worktree when the task asks for one);
  * `none` in an empty folder; `read` in a throwaway worktree whose changes are dropped; `worktree` in a worktree whose changes are kept.
  */
-export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps = {}): Runner {
+export function createAgentRunner(base: AgentAdapter | LaunchAdapter, deps: AgentRunnerDeps = {}): Runner {
   const states = new Map<string, RunState>();
   return {
-    id: adapter.id,
+    id: base.id,
     nativeModel: true,
     async prepare(context: RunnerContext) {
       const { snapshot, record } = context;
-      const binary = await (deps.find ?? findBinary)(adapter.binary);
+      // The generic runner takes its program from the task definition; the dedicated adapters from the registry.
+      const adapter: AgentAdapter | LaunchAdapter = base.id === "agent" ? launchAdapter(snapshot.launch ?? fail("This task has no launch command.")) : base;
+      const binary = adapter.binary === "" ? "" : await (deps.find ?? findBinary)(adapter.binary);
       if (binary === undefined) throw new Error(`${adapter.title} is not installed on this computer. ${adapter.installHint}`);
       const mode = snapshot.workspace ?? (snapshot.worktree === true ? "worktree" : "direct");
       let workdir = context.cwd;
@@ -89,9 +93,10 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
       }
       const outputFile = join(tmpdir(), `frely-agent-${record.runId}.txt`);
       states.set(record.runId, { workdir, kind, outputFile, adapter, source: context.cwd, ...(branch === undefined ? {} : { branch }) });
-      const args = adapter.runArguments({ ...(snapshot.model === undefined ? {} : { model: snapshot.model }), ...(snapshot.resume === undefined ? {} : { resume: snapshot.resume }), ...(kind === "session" ? { persist: true } : {}), outputFile });
+      const input = { ...(snapshot.model === undefined ? {} : { model: snapshot.model }), ...(snapshot.resume === undefined ? {} : { resume: snapshot.resume }), ...(kind === "session" ? { persist: true } : {}), outputFile };
+      const args = adapter.runArguments(input);
       return {
-        command: [binary, ...args].map(shellQuote).join(" "),
+        command: adapter.commandLine?.(input) ?? [binary, ...args].map(shellQuote).join(" "),
         cwd: workdir,
         env: taskEnv(workdir, snapshot.env, undefined),
         stdin: promptOf(snapshot),
@@ -121,7 +126,8 @@ export function createAgentRunner(adapter: AgentAdapter, deps: AgentRunnerDeps =
         }
       }
       if (state.kind === "scratch") await rm(state.workdir, { recursive: true, force: true }).catch(() => undefined);
-      if (exit.code === 0 && parsed.answer === "") Object.assign(result, { error: { code: "no_answer", message: `${state.adapter.title} finished without an answer. See the log with frely result --log.` } });
+      if (state.adapter.id === "agent" && exit.code === ACP_AUTH_EXIT) Object.assign(result, { error: { code: AUTH_REQUIRED_CODE, message: "The agent asked to sign in. Sign in to it on this computer, then try again." } });
+      else if (exit.code === 0 && parsed.answer === "") Object.assign(result, { error: { code: "no_answer", message: `${state.adapter.title} finished without an answer. See the log with frely result --log.` } });
       return result;
     },
   };

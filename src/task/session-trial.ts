@@ -43,13 +43,13 @@ export async function trialRun(name: string, options: { waitSec?: number; manage
   if (errors.length > 0) throw new Error(`Fix these first:\n${errors.map((issue) => `- ${issue.message}`).join("\n")}`);
   const request = (await readFile(join(definition.cwd, "examples", "request.md"), "utf8").catch(() => "")).trim();
   if (request === "" || /^A sample request a buyer might send/u.test(request)) throw new Error("examples/request.md is still the placeholder: write a real sample request there.");
-  const adapter = getAgent(definition.runner);
+  const hosts = definition.runner === "agent" ? [] : getAgent(definition.runner).hosts;
   const contextId = `try-${Date.now().toString(36)}`;
   const started = Date.now();
   try {
     const copy = await createSessionCopy(definition.cwd, contextId);
     const before = await folderSize(copy.dir);
-    const record = await startTask(name, { trigger: "manual", workspace: "session", sessionDir: copy.dir, input: request, sites: adapter.hosts }, options.manager);
+    const record = await startTask(name, { trigger: "manual", workspace: "session", sessionDir: copy.dir, input: request, sites: hosts }, options.manager);
     let current = await waitForTaskRun(record.runId, (options.waitSec ?? 100) * 1000).catch(() => record);
     while (current.status === "running" || current.status === "queued") {
       if (Date.now() - started > definition.timeoutSec * 1000) { await cancelTaskRun(record.runId).catch(() => undefined); break; }

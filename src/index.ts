@@ -144,7 +144,7 @@ function providerIo(): RegisterIo {
 /** Commands that run often or inside other tools, where even a quick check of the agent folders is not worth it. */
 function skipsLinkSync(args: readonly string[]): boolean {
   const [command, sub] = args;
-  if (command === undefined || ["ssh-proxy", "--version", "-v", "help", "--help", "-h"].includes(command)) return true;
+  if (command === undefined || ["ssh-proxy", "acp-run", "--version", "-v", "help", "--help", "-h"].includes(command)) return true;
   if (command === "mcp" && (sub === "stdio" || sub === "serve")) return true;
   if ((command === "self" && sub === "uninstall") || (command === "link" && (sub === "proxy" || sub === "tunnel")) || (command === "item" && sub === "run")) return true;
   return command === "agent" && sub === "setup";
@@ -194,6 +194,26 @@ async function main(): Promise<void> {
     if (args.length !== 3 || !args[1] || !Number.isInteger(port) || port < 1 || port > 65535 || !proxyUrl) throw new Error("Usage: frely ssh-proxy <host> <port> (HTTP_PROXY must name the proxy).");
     await sshProxyConnect({ proxyUrl, host: args[1], port, input: process.stdin, output: process.stdout });
     process.exit(0);
+  }
+  // Internal: the ACP client of an agent task (started by the task runner inside the sandbox, not listed in help). Prompt on stdin;
+  // prints one JSON line {answer, sessionId}; exit 4 when the agent asks to sign in.
+  if (command === "acp-run") {
+    const split = args.indexOf("--");
+    const launch = split < 0 ? "" : args.slice(split + 1).join(" ");
+    if (launch === "") throw new Error("Usage: frely acp-run [--resume <session>] -- <agent command> (prompt on stdin).");
+    const resumeAt = args.indexOf("--resume");
+    const resume = resumeAt >= 0 && resumeAt < split ? args[resumeAt + 1] : undefined;
+    const { runAcpCommand, AcpError } = await import("./agents/acp-run.js");
+    const { ACP_AUTH_EXIT } = await import("./agents/launch.js");
+    const prompt = await (async () => { const chunks: Buffer[] = []; for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk)); return Buffer.concat(chunks).toString("utf8"); })();
+    try {
+      const turn = await runAcpCommand(launch, { cwd: process.cwd(), prompt, ...(resume === undefined ? {} : { resume }) });
+      stdout.write(`${JSON.stringify({ answer: turn.answer, sessionId: turn.sessionId })}\n`);
+      process.exit(0);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exit(error instanceof AcpError && error.kind === "auth" ? ACP_AUTH_EXIT : 1);
+    }
   }
   // Run inside the command sandbox: a loopback port that forwards to host:port through the sandbox proxy, for clients that need a raw TCP connection.
   if (command === "link" && args[1] === "tunnel") {

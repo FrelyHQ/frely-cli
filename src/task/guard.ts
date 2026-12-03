@@ -41,7 +41,7 @@ export function preventSleep(pid: number = process.pid, platform: NodeJS.Platfor
 /** Login failures: the agent could not sign in or was refused. Three in a row pause the shared task (the owner must look). */
 export const LOGIN_FAILURE_LIMIT = 3;
 const LOGIN_TEXT = /not logged in|please (log ?in|run .*login)|login required|invalid (api )?key|incorrect api key|unauthori[sz]ed|\b401\b|authentication (failed|error)|credit balance is too low|usage limit reached/iu;
-export const looksLikeLoginFailure = (text: string): boolean => LOGIN_TEXT.test(text);
+export const looksLikeLoginFailure = (text: string, code?: string): boolean => code === "auth_required" || LOGIN_TEXT.test(text);
 
 export class LoginWatch {
   private failures = 0;

@@ -111,7 +111,7 @@ export function createSessionService(share: SessionShare, deps: SessionDeps) {
       }
       const failed = final.status !== "completed";
       const reply = final.answer ?? final.error?.message ?? "";
-      if (failed && looksLikeLoginFailure(`${reply} ${final.error?.message ?? ""}`)) {
+      if (failed && looksLikeLoginFailure(`${reply} ${final.error?.message ?? ""}`, final.error?.code)) {
         if (watch.record(true)) { paused = "The agent could not sign in three times in a row."; log(`Shared task ${share.name} paused: ${paused}`); }
       } else watch.record(false);
       const delivery: Delivery = await readDelivery(session.copyDir, reply, { maxFileBytes: f.maxFileBytes, agentFailed: failed });

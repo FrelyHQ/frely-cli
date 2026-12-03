@@ -69,6 +69,10 @@ Five cron fields in an IANA time zone (default: this computer's). When both day-
 - A script task gets the request as `$FRELY_TASK_INPUT`.
 - `frely service stop <id|label>` stops sharing (`frely service list` shows the id).
 
+## Any other agent (`--acp`, `--launch`)
+
+`frely task local add <name> --acp "<command>"` starts an agent that speaks the Agent Client Protocol over stdio; `--launch "<command>" [--resume-args="<args>"]` runs a command that reads the prompt on stdin and prints the answer (`{session}` in `--resume-args` is the agent's session id). Frely itself is the ACP client, inside the same sandbox as any task; the definition holds only how to start the agent. A sign-in request from the agent (ACP error `auth_required`) counts as a login failure.
+
 ## Letting the agent on this computer take orders
 
 `frely task local add <name> --agent pi|codex|claude-code` without `--cwd` creates `~/Frely/tasks/<name>` (README.md, AGENTS.md, `.agents/skills`, `examples/`, `deps/`, `in/`, `out/`). `frely task local start <name> --workspace session` runs one trial round in a throwaway copy and prints the time, disk use and suggested limits. `frely service share --type task <name> --workspace session` checks the folder, suggests how many orders this computer can run at once and shares it: every buyer gets a conversation with their own copy, deleted when it ends. Per-order work happens in `~/Frely/.work` (move it with `FRELY_WORK_DIR`), which FrelyMCP cannot read or write.
