@@ -122,6 +122,7 @@ function fixture(active = true) {
   let version = VERSION, running = active;
   const installation = { method: "standalone" as const, entry: "/synthetic/frely", platform: "linux" as const };
   const d: UpdateDependencies = {
+    interactive: () => false, runWindowsUpdate: () => { calls.push("win-update"); },
     assertLoginUsable: async () => {},
     serviceWatchesInstallation: async () => true,
     inspectInstallation: async () => installation,
@@ -200,6 +201,16 @@ test("Windows update and current-version no-op never acquire a lock, install or 
   assert.match(result.message, /install\.ps1/); assert.deepEqual(f.calls, []);
   const old = fixture(); old.d.latestRelease = async () => ({ version: VERSION });
   assert.equal((await update(() => {}, old.d)).state, "current"); assert.deepEqual(old.calls, []);
+});
+
+test("Windows interactive update starts the installer itself instead of printing a command", async () => {
+  const f = fixture(); const started: string[] = [];
+  f.d.inspectInstallation = async () => ({ ...f.installation, platform: "win32" });
+  f.d.interactive = () => true; f.d.runWindowsUpdate = (command: string) => { started.push(command); };
+  const result = await update(() => {}, f.d);
+  assert.equal(result.state, "started"); assert.equal(started.length, 1);
+  assert.match(started[0]!, /^powershell -NoProfile -Command /); assert.match(started[0]!, /install\.ps1/);
+  assert.deepEqual(f.calls, []);
 });
 
 test("Windows package instructions preserve manager and prefix, escape paths, and restore only a running service", () => {
