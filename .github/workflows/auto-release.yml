@@ -69,7 +69,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           npm version "$version" --no-git-tag-version --allow-same-version >/dev/null
           git add package.json package-lock.json
-          git commit -m "release: v${version}"
+          # A version commit may already be on main without its tag (an earlier run stopped before tagging): tag the head as it is then.
+          if ! git diff --cached --quiet; then git commit -m "release: v${version}"; fi
           sha="$(git rev-parse HEAD)"
           # A rejected push (branch protection, or main moved) fails here, before any tag exists.
           git push origin HEAD:refs/heads/main
