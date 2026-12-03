@@ -61,7 +61,7 @@ test("read, ls and grep address the device by device:path and refuse local paths
   assert.equal(read.out, "line\n");
   assert.deepEqual((await run(["ls", "box"], () => text({}))).calls[0]!.input, { device: "box", action: "roots" });
   assert.deepEqual((await run(["ls", "box:src"], () => text({}))).calls[0]!.input, { device: "box", action: "list", path: "src" });
-  assert.deepEqual((await run(["grep", "box:src", "todo", "--regex", "--max", "5"], () => text({}))).calls[0]!.input, { device: "box", action: "search", path: "src", query: "todo", regex: true, caseSensitive: false, maxResults: 5 });
+  assert.deepEqual((await run(["grep", "box:src", "task", "--regex", "--max", "5"], () => text({}))).calls[0]!.input, { device: "box", action: "search", path: "src", query: "task", regex: true, caseSensitive: false, maxResults: 5 });
   assert.equal((await run(["read", "C:\\Users\\a\\x.txt"], () => text({}))).code, EXIT.cli);
   assert.equal((await run(["read", "notes.txt"], () => text({}))).code, EXIT.cli);
 });

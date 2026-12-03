@@ -85,7 +85,7 @@ import { isLinkAgent, LINK_AGENTS, linkLines } from "./skill/agent-links.js";
 import { redeemGift } from "./skill/gift.js";
 import { callRemoteTool, connectRemoteMcp, installRemoteMcpSkill, isNotASkill, listRemoteTools, mcpClientConfig, parseMcpName, RemoteMcpError } from "./skill/remote-mcp.js";
 import { callCloudTool, callCloudToolAwaiting } from "./cloud.js";
-import { runTodoCommand } from "./todo-command.js";
+import { runCloudTaskCommand } from "./cloud-task-command.js";
 import { runRemindersCommand } from "./reminders/command.js";
 import { superviseReminders } from "./reminders/sync.js";
 import { registerEmail } from "./skill/registration.js";
@@ -313,7 +313,7 @@ async function main(): Promise<void> {
     }
     if (args[1] === "reminders") { process.exitCode = await runRemindersCommand(args.slice(2), { out: (text) => { stdout.write(text); }, call: callCloudTool }); return; }
     if (args[1] === undefined) { stdout.write(subcommandUsage("task")); return; }
-    process.exitCode = await runTodoCommand(args.slice(1), { out: (text) => { stdout.write(text); }, call: callCloudTool });
+    process.exitCode = await runCloudTaskCommand(args.slice(1), { out: (text) => { stdout.write(text); }, call: callCloudTool });
     return;
   }
 
