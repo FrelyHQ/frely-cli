@@ -66,6 +66,7 @@ test("the frpc config has one http proxy on loopback, TLS, the session token and
   assert.match(toml, /^metadatas\.token = "frs_T{43}"$/mu);
   assert.match(toml, /^localIP = "127\.0\.0\.1"$/mu);
   assert.match(toml, /^localPort = 40123$/mu);
+  assert.match(toml, /^transport\.useEncryption = true$/mu);
   assert.match(toml, /^transport\.tls\.enable = true$/mu);
   assert.match(toml, /^type = "http"$/mu);
   assert.equal((toml.match(/\[\[proxies\]\]/gu) ?? []).length, 1);
