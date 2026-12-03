@@ -28,6 +28,7 @@ export const TASK_USAGE = `Usage:
   frely task local approve <name> --root [--revoke]    (a --root task: the owner approves the exact command to run as root, at a terminal)
   frely task local stop <name>    (a keep-alive service: stop it and keep it stopped)
   frely task local start <name> [--wait [--wait-sec <n>]] [--json]
+  frely task local factory init|check|probe ...    (a workspace you sell to others; frely task local factory help)
 Runs (task runs and item calls share these):
   frely result list [<name>] [--json]
   frely result [<runId>|--last] [--wait [--wait-sec <n>]] [--json]
@@ -96,6 +97,8 @@ export async function taskRunRecordCommand(action: "result" | "cancel" | "runs",
  */
 export function sandboxedTaskCommand(action: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env.SANDBOX_RUNTIME !== "1" || action === undefined || action === "help" || action === "--help") return undefined;
+  // `factory` only creates and inspects files in a factory folder, so the AI that builds one can run it here.
+  if (action === "factory") return undefined;
   return "frely task local cannot run inside the Frely command sandbox: the task files in ~/.config/frely are hidden from it, so nothing would be saved. "
     + "Do not retry it here. Either ask the owner to run the same command in their own terminal, or schedule the work through FrelyMCP: frely_call task.add, task.step_add with script: true and the device id, then task.schedule_add with a cron and timezone. "
     + "Only if the owner explicitly wants this command run here, request_permission with resource \"unsandboxed\" and this exact command.";
@@ -117,6 +120,7 @@ export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: 
       case "start": return await start(rest, io, deps);
       case "stop": return await stop(rest, io);
       case "handled": return await handledCommand(rest, io);
+      case "factory": return await (await import("../factory/command.js")).runFactoryCommand(rest, io);
       default: io.out(TASK_USAGE); return action === undefined || action === "help" || action === "--help" ? EXIT.ok : EXIT.cli;
     }
   } catch (error) {

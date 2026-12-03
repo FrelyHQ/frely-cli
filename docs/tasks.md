@@ -68,3 +68,7 @@ Five cron fields in an IANA time zone (default: this computer's). When both day-
 - One call runs at a time and three wait; further calls get a busy answer and nothing is charged. A call that takes longer than 50 seconds returns a task id; poll it with `tasks/get`. Local tasks start first when the computer is full.
 - A script task gets the request as `$FRELY_TASK_INPUT`.
 - `frely service stop <id|label>` stops sharing (`frely service list` shows the id).
+
+## Factories (selling a workspace)
+
+`frely task local factory init <name>` creates a workspace for taking orders from other people (`~/Frely/factories/<name>`: README.md, AGENTS.md, factory.json, `.agents/skills`, `examples/`, `deps/`, `in/`, `out/`). `factory check` lists what is missing and `factory probe` suggests how many orders this computer can run at once. Listing it for sale comes later. Per-order work happens in `~/Frely/.work` (move it with `FRELY_WORK_DIR`), which FrelyMCP cannot read or write.
