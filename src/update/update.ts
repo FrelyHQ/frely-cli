@@ -1,6 +1,6 @@
 import { currentInstance } from "../auth.js";
 import { createHash } from "node:crypto";
-import { execFile as execFileCallback } from "node:child_process";
+import { execFile as execFileCallback, spawn } from "node:child_process";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
@@ -24,7 +24,7 @@ import { isLoginFailure } from "../mcp-authorization.js";
 
 const execFile = promisify(execFileCallback);
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-export interface UpdateResult { state: "current" | "manual" | "updated"; message: string }
+export interface UpdateResult { state: "current" | "manual" | "updated" | "started"; message: string }
 
 export interface UpdateInspection { currentVersion: string; latestVersion?: string; installation: Installation; state: "unsupported" | "available" | "current" | "unavailable"; message: string }
 export async function inspectUpdate(): Promise<UpdateInspection> {
@@ -196,7 +196,17 @@ async function assertLoginUsable(): Promise<void> {
   }
 }
 
-const defaults = { assertLoginUsable, serviceWatchesInstallation, inspectInstallation, latestRelease, installedVersion, serviceStatus, serviceCommand, stopMcpService, startMcpService,
+/**
+ * Windows holds the running executable, so the update cannot replace it from inside this process. A helper PowerShell waits for this process to exit,
+ * then runs the same installer command that is otherwise printed for the user. It inherits the terminal so the output stays visible.
+ */
+export function runWindowsUpdate(command: string, pid = process.pid): void {
+  const script = `Wait-Process -Id ${Math.trunc(pid)} -ErrorAction SilentlyContinue; ${command}`;
+  const child = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { detached: true, stdio: "inherit" });
+  child.unref();
+}
+
+const defaults = { runWindowsUpdate, interactive: () => Boolean(process.stdin.isTTY && process.stderr.isTTY), assertLoginUsable, serviceWatchesInstallation, inspectInstallation, latestRelease, installedVersion, serviceStatus, serviceCommand, stopMcpService, startMcpService,
   readDeviceBinding, readConnectionStatus, acquireMaintenance, prepareStandalone, installPackage, lockInstallation, pause };
 export type UpdateDependencies = typeof defaults;
 
@@ -207,7 +217,14 @@ export async function update(write: (message: string) => void, dependencies: Upd
   const release = await d.latestRelease(installation);
   if (compareVersions(release.version, VERSION) <= 0) return { state: "current", message: `Frely ${VERSION} is up to date.` };
   const service = await d.serviceStatus();
-  if (installation.platform === "win32") return { state: "manual", message: `Update ${VERSION} → ${release.version}. Finish any running Frely tasks, then run this command in a local PowerShell terminal:\n\n${manualUpdateCommand(installation, release.version, service.active, (await currentInstance()).setupUrl)}\n\nAfter installation, run frely doctor. No files or services were changed by frely self update.` };
+  if (installation.platform === "win32") {
+    const command = manualUpdateCommand(installation, release.version, service.active, (await currentInstance()).setupUrl);
+    if (d.interactive()) {
+      d.runWindowsUpdate(command);
+      return { state: "started", message: `Updating Frely ${VERSION} → ${release.version}. The installer continues in this terminal once this command exits; afterwards run frely doctor.` };
+    }
+    return { state: "manual", message: `Update ${VERSION} → ${release.version}. Finish any running Frely tasks, then run this command in a local PowerShell terminal:\n\n${command}\n\nAfter installation, run frely doctor. No files or services were changed by frely self update.` };
+  }
   if (!["darwin", "linux"].includes(installation.platform)) throw new Error("This platform requires a manual update.");
   if (service.active) {
     const command = await d.serviceCommand();
