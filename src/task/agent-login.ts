@@ -1,32 +1,9 @@
-import type { TaskDefinition } from "./definition.js";
-
 /**
- * Who may run a task on whose login (D2). An agent runs with the login of the account that signed in to it. Sharing with yourself or
- * your Team may use the owner's own login; sharing with everyone (public) must not: a run for others uses a dedicated agent config folder
- * holding an API key or the Frely gateway, never the owner's subscription login.
- * The variable below is what each agent reads to find its config folder.
+ * The variable each agent reads to find its own login and settings folder (`frely task local add --agent-config <dir>`). Optional: how the
+ * agent gets its model (subscription login, API key, local model, the Frely gateway) is the owner's choice; Frely does not decide it.
  */
 export const AGENT_CONFIG_ENV: Readonly<Record<string, string>> = {
   codex: "CODEX_HOME",
   "claude-code": "CLAUDE_CONFIG_DIR",
-  // Not yet confirmed against a real pi install; the check falls back to refusing, which is the safe side.
   pi: "PI_CODING_AGENT_DIR",
 };
-
-export type ShareVisibility = "private" | "team" | "public";
-
-/** Whether the definition points its agent at a dedicated config folder (an absolute path set in the task's env). */
-export function usesOwnAgentConfig(definition: Pick<TaskDefinition, "runner" | "env">): boolean {
-  const name = AGENT_CONFIG_ENV[definition.runner];
-  if (name === undefined) return false;
-  const value = definition.env[name];
-  return typeof value === "string" && value.trim() !== "";
-}
-
-/** Why a definition may not be shared with everyone, or undefined. Scripts have no login to leak. */
-export function publicShareRefusal(definition: Pick<TaskDefinition, "name" | "runner" | "env">, visibility: ShareVisibility | undefined): string | undefined {
-  if (visibility !== "public" || definition.runner === "script") return undefined;
-  if (usesOwnAgentConfig(definition)) return undefined;
-  const name = AGENT_CONFIG_ENV[definition.runner];
-  return `${definition.name} runs ${definition.runner} with your own login, so it cannot be shared with everyone: a caller would spend your subscription. Share it with yourself or your Team, or give the task its own agent config folder (frely task local add --agent-config <dir>, which sets ${name}) with an API key or the Frely gateway.`;
-}
