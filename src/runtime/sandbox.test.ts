@@ -391,8 +391,7 @@ test("scheduler and service commands are refused by name, not by substring", () 
 });
 
 test("the autostart refusal names the Frely schedule tools that exist, remote and local", () => {
-  for (const part of ["task.add", "script: true", "task.schedule_add", "frely task local add", "--cron", "request_permission", "unsandboxed"]) assert.ok(AUTOSTART_REFUSAL.includes(part), part);
-  assert.ok(!AUTOSTART_REFUSAL.includes("task.create"));
+  for (const part of ["task.create", "script: true", "schedule", "frely task local add", "--cron", "request_permission", "unsandboxed"]) assert.ok(AUTOSTART_REFUSAL.includes(part), part);
 });
 
 test("the open network lets native-TLS programs verify certificates; a restricted network does not", () => {

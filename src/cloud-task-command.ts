@@ -83,7 +83,7 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
     const parsed = parseCloudTaskArgs(rest, []);
     const taskId = parsed.positional[0];
     if (!taskId) throw new Error("Usage: frely task show <taskId> [--json]");
-    const result = await io.call("task.show", { todoId: taskId }) as { todo?: Task; steps?: Step[] };
+    const result = await io.call("task.read", { todoId: taskId }) as { todo?: Task; steps?: Step[] };
     emit(result, parsed.json, () => `${line(result.todo ?? {})}${result.todo?.description ? `${result.todo.description}\n` : ""}${(result.steps ?? []).map(stepLine).join("") || "  (no steps)\n"}`);
     return 0;
   }
@@ -91,7 +91,7 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
     const parsed = parseCloudTaskArgs(rest, ["--description", "--step", "--device", "--tag"]);
     const title = parsed.positional.join(" ").trim();
     if (!title) throw new Error("Usage: frely task add <title> [--description <text>] [--step <instruction> [--device <id>]]... [--tag <tag>]... [--json]");
-    const result = await io.call("task.add", { title, ...(one(parsed, "--description") ? { description: one(parsed, "--description") } : {}), ...(parsed.flags.has("--step") ? { steps: steps(parsed) } : {}), ...(parsed.flags.has("--tag") ? { tags: parsed.flags.get("--tag") } : {}) }) as { todo?: Task };
+    const result = await io.call("task.create", { title, ...(one(parsed, "--description") ? { description: one(parsed, "--description") } : {}), ...(parsed.flags.has("--step") ? { steps: steps(parsed) } : {}), ...(parsed.flags.has("--tag") ? { tags: parsed.flags.get("--tag") } : {}) }) as { todo?: Task };
     emit(result, parsed.json, () => `Created ${result.todo?.id}\n`);
     return 0;
   }
@@ -100,7 +100,7 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
     const taskId = parsed.positional[0];
     if (!taskId) throw new Error(action === "archive" ? "Usage: frely task archive <taskId>" : "Usage: frely task update <taskId> [--title <t>] [--description <t>] [--status open|in_progress|done|cancelled|archived] [--tag <tag>]...");
     const input: Record<string, unknown> = { todoId: taskId };
-    if (action === "archive") input.status = "archived";
+    if (action === "archive") { const archived = await io.call("task.delete", { todoId: taskId }) as { todo?: Task }; emit(archived, parsed.json, () => `Deleted ${archived.todo?.id}\n`); return 0; }
     else {
       if (one(parsed, "--title") !== undefined) input.title = one(parsed, "--title");
       if (one(parsed, "--description") !== undefined) input.description = one(parsed, "--description");
@@ -117,7 +117,7 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
     const parsed = parseCloudTaskArgs(rest, ["--step", "--device"]);
     const taskId = parsed.positional[0];
     if (!taskId) throw new Error("Usage: frely task plan <taskId> [--step <instruction> [--device <id>]]... [--json] (replaces the steps that have not started; no --step clears them)");
-    const result = await io.call("task.plan", { todoId: taskId, steps: steps(parsed) }) as { steps?: Step[] };
+    const result = await io.call("task.update", { todoId: taskId, steps: steps(parsed) }) as { steps?: Step[] };
     emit(result, parsed.json, () => (result.steps ?? []).map(stepLine).join("") || "  (no steps)\n");
     return 0;
   }
@@ -128,7 +128,11 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
       const [taskId, ...words] = parsed.positional;
       const instruction = words.join(" ").trim();
       if (!taskId || !instruction) throw new Error("Usage: frely task step add <taskId> <instruction> [--device <id>] [--json]");
-      const result = await io.call("task.step_add", { todoId: taskId, instruction, ...(one(parsed, "--device") ? { deviceId: one(parsed, "--device") } : {}), ...(one(parsed, "--executor") ? { executor: oneOf(AGENT_IDS, one(parsed, "--executor")!, "--executor") } : {}) }) as { steps?: Step[] };
+      // task.update replaces the steps that have not started, so appending one means sending the pending ones again with the new one last.
+      const current = await io.call("task.read", { todoId: taskId }) as { steps?: Array<{ status?: string; instruction?: string; deviceId?: string | null; executor?: string | null; scriptFiles?: string[] }> };
+      const kept = (current.steps ?? []).filter((step) => step.status === "pending").map((step) => ({ instruction: step.instruction, ...(step.deviceId ? { deviceId: step.deviceId } : {}), ...(step.executor === "script" ? { script: true, files: step.scriptFiles ?? [] } : step.executor ? { executor: step.executor } : {}) }));
+      const added = { instruction, ...(one(parsed, "--device") ? { deviceId: one(parsed, "--device") } : {}), ...(one(parsed, "--executor") ? { executor: oneOf(AGENT_IDS, one(parsed, "--executor")!, "--executor") } : {}) };
+      const result = await io.call("task.update", { todoId: taskId, steps: [...kept, added] }) as { steps?: Step[] };
       emit(result, parsed.json, () => (result.steps ?? []).map(stepLine).join(""));
       return 0;
     }
@@ -136,14 +140,14 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
       const parsed = parseCloudTaskArgs(rest.slice(1), ["--instruction", "--device", "--executor", "--status", "--result"]);
       const [taskId, stepId] = parsed.positional;
       if (!taskId || !stepId) throw new Error("Usage: frely task step update <taskId> <stepId> [--instruction <t>] [--device <id>] [--executor <agent>] [--status pending|succeeded|failed|skipped|cancelled] [--result <text>] [--json]");
-      const input: Record<string, unknown> = { todoId: taskId, stepId };
+      const input: Record<string, unknown> = {};
       if (one(parsed, "--instruction") !== undefined) input.instruction = one(parsed, "--instruction");
       if (one(parsed, "--device") !== undefined) input.deviceId = one(parsed, "--device");
       if (one(parsed, "--status")) input.status = oneOf(TASK_STEP_STATUSES, one(parsed, "--status")!, "--status");
       if (one(parsed, "--result") !== undefined) input.resultSummary = one(parsed, "--result");
-      if (Object.keys(input).length === 2) throw new Error("Nothing to update: pass --instruction, --device, --executor, --status or --result.");
-      const result = await io.call("task.step_update", input) as { step?: Step };
-      emit(result, parsed.json, () => stepLine(result.step ?? {}));
+      if (Object.keys(input).length === 0) throw new Error("Nothing to update: pass --instruction, --device, --executor, --status or --result.");
+      const result = await io.call("task.update", { todoId: taskId, steps: [{ id: stepId, ...input }] }) as { steps?: Step[] };
+      emit(result, parsed.json, () => (result.steps ?? []).filter((step) => step.id === stepId).map(stepLine).join(""));
       return 0;
     }
     throw new Error("Usage: frely task step add|update");
@@ -154,17 +158,17 @@ export async function runCloudTaskCommand(args: readonly string[], io: CloudTask
     const taskId = parsed.positional[0];
     const file = one(parsed, "--script"), deviceId = one(parsed, "--device"), every = Number(one(parsed, "--every"));
     if (!taskId || !file || !deviceId || !Number.isInteger(every)) throw new Error("Usage: frely task condition add <taskId> --script <file> --device <id> --every <minutes> [--json] (the script runs on that device in the sandbox, with no network and no credentials; exit code 0 means met)");
-    const result = await io.call("task.condition_add", { todoId: taskId, deviceId, script: await readFile(file, "utf8"), intervalMinutes: every }) as { condition?: { id?: string; nextCheckAt?: string | null } };
-    emit(result, parsed.json, () => `Added script condition ${result.condition?.id}. Approve device access for this task on the web so the script's hash is signed; an edited script needs that approval again.\n`);
+    const result = await io.call("task.update", { todoId: taskId, condition: { deviceId, script: await readFile(file, "utf8"), intervalMinutes: every } }) as { conditions?: Array<{ id?: string; type?: string }> };
+    emit(result, parsed.json, () => `Set the script condition ${result.conditions?.find((item) => item.type === "script")?.id ?? ""}. Approve device access for this task on the web so the script's hash is signed; an edited script needs that approval again.\n`);
     return 0;
   }
   if (action === "schedule") {
     const parsed = parseCloudTaskArgs(rest, ["--cron", "--tz", "--until"]);
     const taskId = parsed.positional[0];
     const cron = one(parsed, "--cron"), timezone = one(parsed, "--tz");
-    if (!taskId || !cron || !timezone) throw new Error("Usage: frely task schedule <taskId> --cron \"<m h dom mon dow>\" --tz <zone> [--until <iso>] [--json] (recurring, at most hourly; the plan restarts on each fire; the owner approves device access on the web)");
-    const result = await io.call("task.schedule_add", { todoId: taskId, cron, timezone, ...(one(parsed, "--until") ? { until: one(parsed, "--until") } : {}) }) as { condition?: { id?: string; nextCheckAt?: string | null } };
-    emit(result, parsed.json, () => `Scheduled ${taskId} (condition ${result.condition?.id}${result.condition?.nextCheckAt ? `, next ${result.condition.nextCheckAt}` : ""}).\n`);
+    if (!taskId || !cron || !timezone) throw new Error("Usage: frely task schedule <taskId> --cron \"<m h dom mon dow>\" --tz <zone> [--until <iso>] [--json] (recurring, as often as every minute; the plan restarts on each fire; the owner approves device access on the web)");
+    const result = await io.call("task.update", { todoId: taskId, schedule: { cron, timezone, ...(one(parsed, "--until") ? { until: one(parsed, "--until") } : {}) } }) as { conditions?: Array<{ id?: string; type?: string; nextCheckAt?: string | null }> };
+    emit(result, parsed.json, () => { const cond = result.conditions?.find((item) => item.type === "cron"); return `Scheduled ${taskId} (condition ${cond?.id}${cond?.nextCheckAt ? `, next ${cond.nextCheckAt}` : ""}).\n`; });
     return 0;
   }
   io.out(`${USAGE}\n`);
