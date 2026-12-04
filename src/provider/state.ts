@@ -74,29 +74,19 @@ export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.includes(host) || /^127\.\d+\.\d+\.\d+$/u.test(host);
 }
 
-/** An IP literal in a private range: 10/8, 172.16/12, 192.168/16, fd00::/8. Names never qualify, so the address cannot change under the registration. */
-export function isPrivateLanHost(host: string): boolean {
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if ([1, 2, 3, 4].some((index) => Number(v4[index]) > 255)) return false;
-    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  return /^\[fd[0-9a-f]{2}:[0-9a-f:]+\]$/u.test(host);
-}
-
 /**
- * The OpenAI-compatible `/v1` endpoint of a local Provider: plain http on this computer or an IP literal in a private network range
- * (a model gateway on the home or office LAN). The owner confirms a LAN address when registering it, and it is the only address that
- * remote callers can ever reach through this Provider.
+ * The OpenAI-compatible `/v1` endpoint of a local Provider: an http or https URL at any address this computer can reach (this computer,
+ * a LAN or Tailscale address, a host name, a public address that only this computer may use). Outside loopback the owner confirms the exact URL
+ * (typing yes at the terminal, or with a second factor on the web), and it is the only address that remote callers can ever reach through this Provider.
  */
 export function normalizeLocalOpenAiBaseUrl(value: string): string {
   const url = new URL(value);
-  if (url.protocol !== "http:") throw new Error("Local Provider URL must use HTTP on this computer or a private network address.");
-  if (!isLoopbackHost(url.hostname) && !isPrivateLanHost(url.hostname)) throw new Error("Local Provider URL must be loopback or a private network IP address (10.x, 172.16-31.x, 192.168.x, fd00::), not a host name.");
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Local Provider URL must use http or https.");
+  if (!url.hostname) throw new Error("Local Provider URL needs a host.");
   return normalizeOpenAiPath(url);
 }
 
+/** Whether the endpoint is anywhere but this computer, so the owner must confirm it. (Named for the common case, a LAN address.) */
 export function isLanBaseUrl(value: string): boolean {
   return !isLoopbackHost(new URL(value).hostname);
 }

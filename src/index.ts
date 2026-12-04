@@ -28,10 +28,11 @@ import { otherInstallNotes, otherInstalls } from "./other-installs.js";
 import { startStdioMcp } from "./runtime/mcp.js";
 import { adoptMcpService, migrateRelayRestartPolicy, SERVICE_AUTH_REQUIRED, installDeviceRelayService, serviceStatus, wakeInstalledService, trimServiceLog, startMcpService, stopMcpService, uninstallMcpService } from "./service.js";
 import { createLocalModelsHub } from "./provider/local-models.js";
+import { createPortShareHub } from "./share/port-share.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askSecretTerminal, askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
 import { DEFAULT_LOCAL_MODEL_URLS, probeLocalEndpoints } from "./provider/local.js";
-import { folderShareUsage, probeLoopback, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
+import { folderShareUsage, probeLoopback, probeTcp, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
 import { accountServiceControl } from "./share/service-control.js";
 import { ensureFrpc } from "./share/frpc.js";
@@ -1024,13 +1025,13 @@ async function main(): Promise<void> {
           resumable: true,
           // Which process this is: when two processes share one device key the relay logs both (pid, version, hashed program path).
           instance: { pid: process.pid, version: VERSION, entry: createHash("sha256").update(IS_STANDALONE ? process.execPath : process.argv[1] ?? "").digest("hex").slice(0, 16) },
-          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1 }))),
+          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 1 }))),
           ...(localMcp ? { localMcp: localMcp.capabilities() } : {}),
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
         };
       };
-      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels: createLocalModelsHub() }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
+      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels: createLocalModelsHub(), portShare: createPortShareHub({ models: createLocalModelsHub() }) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
@@ -1254,7 +1255,7 @@ main().catch((error) => {
 /** What `frely service` share/list/stop/remove use to reach the account and run frpc. */
 function serviceDeps(signal: AbortSignal = new AbortController().signal) {
   return {
-    control: accountServiceControl, probe: probeLoopback, ensureFrpc: () => ensureFrpc({ log: (text: string) => { process.stdout.write(text); } }), spawnFrpc: spawnFrpcProcess, signal,
+    control: accountServiceControl, probe: probeTcp, ensureFrpc: () => ensureFrpc({ log: (text: string) => { process.stdout.write(text); } }), spawnFrpc: spawnFrpcProcess, signal,
     installDaemon: async () => { await installDeviceRelayService(); },
     model: {
       share: shareLocalProvider, confirmLan: (baseUrl: string) => confirmLanEndpoint(baseUrl, providerIo()), readSecret: () => readStdinSecret(8192),

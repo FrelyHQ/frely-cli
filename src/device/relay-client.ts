@@ -28,6 +28,7 @@ import { diagnostic, mcpDiagnosticContext, type DiagnosticLog } from "../runtime
 import { RelayMcpSession } from "../runtime/relay-mcp.js";
 import type { LocalMcpHub } from "../runtime/local-mcp.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
+import type { PortShareHub } from "../share/port-share.js";
 import type { RelaySession } from "../runtime/relay-session.js";
 import { openLocalProviderRequest, readLocalProviderBody } from "../provider/local.js";
 import { relayReachable, startStuckWatchdog } from "./stuck-watchdog.js";
@@ -55,6 +56,8 @@ export interface RelayServeOptions {
   localMcp?: LocalMcpHub;
   /** Lets device MCP probe and share loopback model servers (the local_models tool). */
   localModels?: LocalModelsHub;
+  /** Lets the web page share an endpoint this device can reach (the relay-made port_share tool). */
+  portShare?: PortShareHub;
 }
 
 interface InflightRequest {
@@ -265,6 +268,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
                 assertAuthorized: () => guard.assert(), signal: guard.controller.signal, log, ...(maintenance ? { maintenance } : {}),
                 ...(options.localMcp ? { localMcp: options.localMcp } : {}),
                 ...(options.localModels ? { localModels: options.localModels } : {}),
+                ...(options.portShare ? { portShare: options.portShare } : {}),
                 ...(activeUpgrader ? { requestUpgrade: () => startSelfUpgrade(activeUpgrader!) } : {}),
               });
               const activeSession = session;

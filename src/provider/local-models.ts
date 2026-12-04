@@ -1,12 +1,13 @@
 import { DEFAULT_LOCAL_MODEL_URLS, fetchLocalModelIds, LocalModelAuthError, probeLocalEndpoints } from "./local.js";
 import { shareLocalProvider } from "./share.js";
-import { isSupportedLocalModelName, listLocalProviders, normalizeLoopbackOpenAiBaseUrl } from "./state.js";
+import { isSupportedLocalModelName, listLocalProviders, normalizeLocalOpenAiBaseUrl, normalizeLoopbackOpenAiBaseUrl } from "./state.js";
 import { readConfig } from "../auth.js";
 
 /** The daemon's side of the `local_models` device tool: it probes and shares from the daemon process, never from the command sandbox. */
 export interface LocalModelsHub {
-  list(url: string | undefined, signal: AbortSignal): Promise<unknown>;
-  share(input: { url: string; models?: string[]; name?: string }, signal: AbortSignal): Promise<unknown>;
+  /** `confirmed`: the owner confirmed `url` on the Frely web page, so it may be any address this computer can reach; otherwise only loopback is probed. */
+  list(url: string | undefined, signal: AbortSignal, options?: { confirmed?: boolean }): Promise<unknown>;
+  share(input: { url: string; models?: string[]; name?: string; creator?: boolean; slot?: string; confirmed?: boolean }, signal: AbortSignal): Promise<unknown>;
 }
 
 const PROBE_TIMEOUT_MS = 2_000;
@@ -34,12 +35,13 @@ export interface LocalModelsHubOptions {
 
 export function createLocalModelsHub(options: LocalModelsHubOptions = {}): LocalModelsHub {
   return {
-    async list(url, signal) {
+    async list(url, signal, listOptions = {}) {
       const shared = (await listLocalProviders()).map((provider) => ({ providerId: provider.providerId, name: provider.name, url: provider.baseUrl, models: provider.models, ...(provider.pending ? { pending: true } : {}) }));
       if (url) {
-        const normalized = normalizeLoopbackOpenAiBaseUrl(url);
+        const confirmed = listOptions.confirmed === true;
+        const normalized = confirmed ? normalizeLocalOpenAiBaseUrl(url) : normalizeLoopbackOpenAiBaseUrl(url);
         try {
-          return { servers: [{ url: normalized, models: (await fetchLocalModelIds(normalized, PROBE_TIMEOUT_MS)).slice(0, MAX_LISTED_MODELS) }], shared };
+          return { servers: [{ url: normalized, models: (await fetchLocalModelIds(normalized, PROBE_TIMEOUT_MS, { lan: confirmed })).slice(0, MAX_LISTED_MODELS) }], shared };
         } catch (error) {
           if (error instanceof LocalModelAuthError) return { servers: [{ url: normalized, authRequired: true, hint: authRequiredHint(normalized) }], shared };
           throw error;
@@ -53,7 +55,7 @@ export function createLocalModelsHub(options: LocalModelsHubOptions = {}): Local
       signal.throwIfAborted();
       const invalid = input.models?.find((model) => !isSupportedLocalModelName(model));
       if (invalid !== undefined) throw new Error(`Model name "${invalid}" is not supported: no whitespace, no leading or trailing "/", no "//".`);
-      const result = await (options.share ?? shareLocalProvider)({ driver: "openai-compatible", url: input.url, ...(input.models?.length ? { models: input.models } : {}), ...(input.name ? { name: input.name } : {}), installService: false, accessPoints: true }, () => undefined)
+      const result = await (options.share ?? shareLocalProvider)({ driver: "openai-compatible", url: input.url, ...(input.models?.length ? { models: input.models } : {}), ...(input.name ? { name: input.name } : {}), ...(input.creator ? { creator: true } : {}), ...(input.slot ? { slot: input.slot } : {}), ...(input.confirmed ? { lan: true } : {}), installService: false, accessPoints: true }, () => undefined)
         .catch((error: unknown) => { throw error instanceof LocalModelAuthError ? new Error(authRequiredHint(input.url)) : error; });
       const username = await (options.username ?? configUsername)().catch(() => null);
       const callNames = username ? [...new Set(result.provider.models.flatMap((model) => localCallName(model) ?? []))].map((name) => `${username}/${name}`) : null;

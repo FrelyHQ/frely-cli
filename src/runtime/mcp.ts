@@ -24,6 +24,8 @@ import { changeWorkspaces, ensureWorkspaceRegistered, readWorkspaceState, Worksp
 import { OutsideWorkspaceError, resolveWorkspace, resolveWorkspacePair } from "./workspace-router.js";
 import type { LocalMcpHub } from "./local-mcp.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
+import type { PortShareHub } from "../share/port-share.js";
+import { PORT_SHARE_TOOL } from "../share/port-target.js";
 import { customWritePath, pathGrantsFromMeta } from "./sandbox.js";
 import { networkAllowFromMeta, webFetch } from "./web-fetch.js";
 import { TRANSFER_TOOLS, transferAllowedFromMeta, transferCheck, transferDownload, transferPrepare, transferUpload, type TransferTarget } from "./transfer.js";
@@ -50,6 +52,8 @@ export interface McpRuntimeOptions {
   getLocalMcps?: () => string[];
   /** Probes and shares loopback model servers from the daemon process. Without it (stdio mode) the local_models tool stays hidden. */
   localModels?: LocalModelsHub;
+  /** The relay-made `port_share` tool: the owner's web-confirmed shares of an endpoint this device can reach. Never listed. */
+  portShare?: PortShareHub;
   /**
    * Managed service only. Called when a client runs exactly `frely self update`: the service upgrades itself (outside the command sandbox, release signature required,
    * idle-only) and switches over without anyone logging in. Resolves true when it took the request; false runs the command as usual.
@@ -203,6 +207,11 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
       if (name === SECRET_DROP_PREPARE_TOOL || name === SECRET_DROP_APPLY_TOOL) {
         // Relay-made, never listed. The receipt carries no part of the value; `apply` verifies the owner's passkey approval itself.
         return { content: [{ type: "text" as const, text: JSON.stringify(name === SECRET_DROP_PREPARE_TOOL ? prepareSecretDrop(args) : await applySecretDrop(args)) }] };
+      }
+      if (name === PORT_SHARE_TOOL) {
+        // Relay-made, never listed. Every call must carry the owner's web confirmation for the exact URL; the hub checks it.
+        if (!options.portShare) throw new Error("Port sharing is not available on this connection.");
+        return { content: [{ type: "text" as const, text: JSON.stringify(await options.portShare.handle(args, request.params._meta, AbortSignal.any([lifecycle.signal, extra.signal]))) }] };
       }
       if (name === WORKSPACE_MANAGE_TOOL) {
         const state = await manageWorkspaces(args, request.params._meta, launchRoot);

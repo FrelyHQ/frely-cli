@@ -24,13 +24,16 @@ after(async () => {
 });
 beforeEach(async () => { process.env.XDG_CONFIG_HOME = await mkdtemp(join(root, "config-")); });
 
-test("local Provider addresses: loopback or private IP literals only", () => {
-  for (const ok of ["http://127.0.0.1:3000/v1", "http://192.168.201.98:3000/v1/", "http://10.0.0.5/v1", "http://172.16.0.1:8080/v1", "http://172.31.255.254/v1", "http://[fd00::5]:8080/v1", "http://localhost:11434/v1"]) {
+test("local Provider addresses: any http(s) host, /v1 only, no credentials", () => {
+  for (const ok of ["http://127.0.0.1:3000/v1", "http://192.168.201.98:3000/v1/", "http://10.0.0.5/v1", "http://172.31.255.254/v1", "http://[fd00::5]:8080/v1", "http://localhost:11434/v1", "http://100.101.102.103:8080/v1", "http://mac.local:1234/v1", "http://box.tail1234.ts.net/v1", "https://llm.example.com/v1", "https://8.8.8.8:8443/v1/"]) {
     assert.doesNotThrow(() => normalizeLocalOpenAiBaseUrl(ok), ok);
   }
-  for (const bad of ["http://172.32.0.1/v1", "http://172.15.0.1/v1", "http://8.8.8.8/v1", "http://example.com/v1", "http://nas.local:3000/v1", "http://192.168.1.1.nip.io/v1", "https://192.168.1.2/v1", "http://192.168.1.2/api", "http://user:pw@192.168.1.2/v1", "http://[fe80::1]/v1", "http://169.254.169.254/v1", "http://192.168.1.256/v1"]) {
+  for (const bad of ["ftp://192.168.1.2/v1", "http://192.168.1.2/api", "http://user:pw@192.168.1.2/v1", "https://llm.example.com/v1?x=1", "http://192.168.1.2/v1#frag", "http://192.168.1.256/v1", "not a url"]) {
     assert.throws(() => normalizeLocalOpenAiBaseUrl(bad), Error, bad);
   }
+  assert.equal(normalizeLocalOpenAiBaseUrl("https://llm.example.com/v1/"), "https://llm.example.com/v1");
+  assert.equal(isLanBaseUrl("https://llm.example.com/v1"), true);
+  assert.equal(isLanBaseUrl("http://100.101.102.103:8080/v1"), true);
   assert.equal(isLanBaseUrl("http://192.168.1.2:3000/v1"), true);
   assert.equal(isLanBaseUrl("http://127.0.0.1:3000/v1"), false);
   assert.equal(defaultEndpointLimit("http://127.0.0.1:3000/v1"), 1);
