@@ -241,6 +241,17 @@ export function probeLoopback(port: number): Promise<boolean> {
   });
 }
 
+/** Whether something accepts connections at `target` (this computer, or the address the owner confirmed). */
+export function probeTcp(target: { host: string; port: number }): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: target.host, port: target.port });
+    const done = (ok: boolean) => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(3000, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
 export function spawnFrpcProcess(binary: string, configPath: string): FrpcProcess {
   const child = spawn(binary, ["-c", configPath], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let stderr = "";

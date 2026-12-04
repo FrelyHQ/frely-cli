@@ -1,4 +1,5 @@
 import { frpcTransportLines } from "./frpc-config.js";
+import { SERVICE_HOST, type ServiceTarget } from "./port-target.js";
 /** What the relay returns for a service session (`POST /api/user/device-relay/services`, action session). */
 export interface ServiceGrant {
   readonly id: string;
@@ -66,12 +67,15 @@ export function parseServiceRecord(value: unknown): ServiceShareRecord {
 }
 
 /**
- * The frpc config for a service: exactly one stcp proxy that points at a port on loopback. `localIP` is fixed here and the port comes
- * from the author's own command line; the relay never supplies a target. No client plugin, no admin port and no other proxy type are written.
+ * The frpc config for a service: exactly one stcp proxy that points at the address the owner confirmed (a port on this computer unless a
+ * target was given). The target comes from this computer's own state, never from the relay. An https target is reached through frp's
+ * `http2https` plugin, because the visitor speaks plain http through the tunnel. No admin port and no other proxy type are written.
  * The stcp key and `allowUsers` (Frely's visitor) come from the grant.
  */
-export function serviceFrpcConfigToml(grant: ServiceGrant, localPort: number, env: NodeJS.ProcessEnv = process.env): string {
-  if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) throw new Error("Invalid local port.");
+export function serviceFrpcConfigToml(grant: ServiceGrant, target: number | ServiceTarget, env: NodeJS.ProcessEnv = process.env): string {
+  const { protocol, host, port } = typeof target === "number" ? { protocol: "http" as const, host: "127.0.0.1", port: target } : target;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid local port.");
+  if (!SERVICE_HOST.test(host)) throw new Error("Invalid service host.");
   const q = (text: string): string => JSON.stringify(text);
   return [
     `serverAddr = ${q(grant.frpc.serverAddr.replace(/^\[|\]$/gu, ""))}`,
@@ -89,10 +93,10 @@ export function serviceFrpcConfigToml(grant: ServiceGrant, localPort: number, en
     `type = "stcp"`,
     `secretKey = ${q(grant.frpc.secretKey)}`,
     `allowUsers = [${grant.frpc.allowUsers.map(q).join(", ")}]`,
-    `localIP = "127.0.0.1"`,
-    `localPort = ${localPort}`,
+    ...(protocol === "https" ? [] : [`localIP = ${q(host)}`, `localPort = ${port}`]),
     // The admission plugin forces encrypted work connections on the server; frpc must use the same setting.
     `transport.useEncryption = true`,
     ``,
+    ...(protocol === "https" ? [`[proxies.plugin]`, `type = "http2https"`, `localAddr = ${q(`${host.includes(":") ? `[${host}]` : host}:${port}`)}`, `hostHeaderRewrite = ${q(host)}`, ``] : []),
   ].join("\n");
 }

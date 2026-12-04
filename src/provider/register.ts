@@ -21,8 +21,8 @@ export interface RegisterIo {
  */
 export async function confirmLanEndpoint(baseUrl: string, io: RegisterIo): Promise<void> {
   if (!isLanBaseUrl(baseUrl)) return;
-  const question = `${baseUrl} is a network address, not this computer. Frely will send model calls there from this computer, and only to this exact address and port. Type "yes" to register it: `;
-  if (!io.interactive) throw new Error(`${baseUrl} is a network address, so the owner must register it in a terminal on this computer (the confirmation cannot be answered remotely).`);
+  const question = `${baseUrl} is not on this computer. Frely will send calls there from this computer, and only to this exact address and port. Type "yes" to register it: `;
+  if (!io.interactive) throw new Error(`${baseUrl} is not on this computer, so the owner must register it in a terminal on this computer (the confirmation cannot be answered remotely).`);
   const answer = io.ask ? await io.ask(question) : await askTerminal(question);
   if (answer.trim().toLowerCase() !== "yes") throw new Error("Not registered: the address was not confirmed.");
 }

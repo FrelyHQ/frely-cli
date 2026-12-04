@@ -42,11 +42,31 @@ test("the config has one stcp proxy named svc on loopback and nothing else", () 
 });
 
 test("service share arguments are validated", () => {
-  assert.deepEqual(parseServiceShareArguments(["--type", "mcp", "--port", "8080"]), { type: "mcp", port: 8080, label: "local-mcp", background: false, json: false });
-  assert.deepEqual(parseServiceShareArguments(["--type=a2a", "--port=9", "--label", " My agent ", "--background", "--json"]), { type: "a2a", port: 9, label: "My agent", background: true, json: true });
+  assert.deepEqual(parseServiceShareArguments(["--type", "mcp", "--port", "8080"]), { type: "mcp", target: { protocol: "http", host: "127.0.0.1", port: 8080 }, label: "local-mcp", background: false, json: false });
+  assert.deepEqual(parseServiceShareArguments(["--type=a2a", "--port=9", "--label", " My agent ", "--background", "--json"]), { type: "a2a", target: { protocol: "http", host: "127.0.0.1", port: 9 }, label: "My agent", background: true, json: true });
   for (const args of [[], ["--type", "mcp"], ["--port", "80"], ["--type", "http", "--port", "80"], ["--type", "mcp", "--port", "0"], ["--type", "mcp", "--port", "65536"], ["--type", "mcp", "--port", "8x"],
     ["--type", "mcp", "--port", "80", "--host", "10.0.0.5"], ["--type", "mcp", "--port", "80", "192.168.1.2:80"], ["--type", "mcp", "--port", "80", "--label", ""], ["--type", "mcp", "--port", "80", "--label", "x".repeat(61)], ["--type", "mcp", "--port"]])
     assert.throws(() => parseServiceShareArguments(args), Error, JSON.stringify(args));
+});
+
+test("--url names any address this computer can reach; --port and --url are exclusive", () => {
+  assert.deepEqual(parseServiceShareArguments(["--type", "mcp", "--url", "http://192.168.1.5:8080/mcp"]).target, { protocol: "http", host: "192.168.1.5", port: 8080 });
+  assert.deepEqual(parseServiceShareArguments(["--type", "a2a", "--url=https://agent.example.com"]).target, { protocol: "https", host: "agent.example.com", port: 443 });
+  assert.deepEqual(parseServiceShareArguments(["--type", "mcp", "--url", "http://[fd00::5]:9000"]).target, { protocol: "http", host: "fd00::5", port: 9000 });
+  for (const args of [["--type", "mcp", "--port", "80", "--url", "http://10.0.0.1:80"], ["--type", "mcp", "--url", "ftp://10.0.0.1"], ["--type", "mcp", "--url", "http://u:p@10.0.0.1:80"], ["--type", "mcp", "--url", "nonsense"]])
+    assert.throws(() => parseServiceShareArguments(args), Error, JSON.stringify(args));
+});
+
+test("the config forwards to the confirmed host; https goes through the http2https plugin", () => {
+  const grant = parseServiceGrant(grantValue());
+  const lan = serviceFrpcConfigToml(grant, { protocol: "http", host: "192.168.1.5", port: 8080 });
+  assert.match(lan, /type = "stcp"[\s\S]*localIP = "192.168.1.5"\nlocalPort = 8080\n/u);
+  assert.doesNotMatch(lan, /plugin/u);
+  const secure = serviceFrpcConfigToml(grant, { protocol: "https", host: "agent.example.com", port: 443 });
+  assert.match(secure, /\[proxies\.plugin\]\ntype = "http2https"\nlocalAddr = "agent.example.com:443"\nhostHeaderRewrite = "agent.example.com"\n/u);
+  assert.doesNotMatch(secure, /localIP|localPort/u);
+  assert.match(serviceFrpcConfigToml(grant, { protocol: "http", host: "fd00::5", port: 9000 }), /localIP = "fd00::5"/u);
+  assert.throws(() => serviceFrpcConfigToml(grant, { protocol: "http", host: 'a"b', port: 80 }), /Invalid service host/u);
 });
 
 function fixture() {
@@ -107,6 +127,19 @@ test("--background saves the service for the daemon and starts nothing here; a n
     assert.equal((await listLocalServices())[0]?.background, true);
     await assert.rejects(runServiceCommand(["share", "--type", "mcp", "--port", "9000"], f.io, f.deps), /already kept connected/u);
     await assert.rejects(runServiceCommand(["share", "--type", "mcp", "--port", "9001"], f.io, { ...f.deps, probe: async () => false }), /Nothing is listening/u);
+  });
+});
+
+test("a non-loopback --url needs the owner's confirmation and is saved with its host", async () => {
+  await withHome(async () => {
+    const f = fixture();
+    const confirmed: string[] = [];
+    const deps = { ...f.deps, model: { share: async () => { throw new Error("unused"); }, confirmLan: async (url: string) => { confirmed.push(url); }, readSecret: async () => "" } };
+    assert.equal(await runServiceCommand(["share", "--type", "mcp", "--url", "http://192.168.1.5:8080", "--background"], f.io, deps), 0);
+    assert.deepEqual(confirmed, ["http://192.168.1.5:8080"]);
+    assert.deepEqual((await listLocalServices()).map((s) => [s.host, s.port, s.protocol]), [["192.168.1.5", 8080, undefined]]);
+    await assert.rejects(runServiceCommand(["share", "--type", "mcp", "--url", "http://192.168.1.5:8080"], f.io, { ...f.deps, model: { ...deps.model, confirmLan: async () => { throw new Error("Not registered: the address was not confirmed."); } } }), /not confirmed/u);
+    await assert.rejects(runServiceCommand(["share", "--type", "mcp", "--url", "http://192.168.1.6:8080"], f.io, f.deps), /confirmed by the owner/u);
   });
 });
 

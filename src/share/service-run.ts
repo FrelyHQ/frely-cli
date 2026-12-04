@@ -1,13 +1,14 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serviceFrpcConfigToml, SERVICE_SHARE_ID, type ServiceGrant, type ServiceType } from "./service-config.js";
+import { serviceFrpcConfigToml, SERVICE_SHARE_ID, type ServiceGrant, type ServiceShareRecord, type ServiceType } from "./service-config.js";
 import { accountServiceControl, type ServiceControl } from "./service-control.js";
-import { listLocalServices, removeLocalService, saveLocalService, type LocalService } from "./service-state.js";
+import { listLocalServices, removeLocalService, saveLocalService, serviceTargetOf, type LocalService } from "./service-state.js";
+import { isLoopbackTarget, parseServiceTarget, serviceTargetUrl, type ServiceTarget } from "./port-target.js";
 import { ensureFrpc } from "./frpc.js";
 import { modelShareArguments, parseModelShareArguments, shareModel, MODEL_SHARE_USAGE, type ModelShareDeps } from "./model-share.js";
 import { ALLOWANCE_NOTE, remainingAllowanceLine } from "./allowance.js";
-import { describeFrpcExit, probeLoopback, spawnFrpcProcess, waitForTunnel, type FrpcProcess } from "./run.js";
+import { describeFrpcExit, spawnFrpcProcess, waitForTunnel, type FrpcProcess } from "./run.js";
 
 const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_FAILURES = 3;
@@ -17,11 +18,11 @@ const RETRY_MAX_MS = 10 * 60_000;
 
 export { ALLOWANCE_NOTE };
 
-export interface ServiceShareOptions { readonly type: ServiceType; readonly port: number; readonly label: string; readonly background: boolean; readonly json: boolean }
+export interface ServiceShareOptions { readonly type: ServiceType; readonly target: ServiceTarget; readonly label: string; readonly background: boolean; readonly json: boolean }
 
 export function serviceUsage(): string {
   return [
-    "frely service share --type mcp|a2a --port <n> [--label <text>] [--background] [--json]",
+    "frely service share --type mcp|a2a (--port <n> | --url <http(s)://host:port>) [--label <text>] [--background] [--json]",
     MODEL_SHARE_USAGE,
     "frely service list [--json]",
     "frely service stop <id|label>",
@@ -30,7 +31,7 @@ export function serviceUsage(): string {
 }
 
 export function parseServiceShareArguments(args: readonly string[]): ServiceShareOptions {
-  let type: string | undefined, port: number | undefined, label: string | undefined;
+  let type: string | undefined, target: ServiceTarget | undefined, label: string | undefined;
   let background = false, json = false;
   const value = (i: number, arg: string, name: string): string => {
     const inline = arg.startsWith(`${name}=`) ? arg.slice(name.length + 1) : args[i + 1];
@@ -43,18 +44,23 @@ export function parseServiceShareArguments(args: readonly string[]): ServiceShar
     if (name === "--type") { type = value(i, arg, name); if (!arg.includes("=")) i++; }
     else if (name === "--port") {
       const text = value(i, arg, name); if (!arg.includes("=")) i++;
-      port = Number(text);
-      if (!/^\d+$/u.test(text) || port < 1 || port > 65535) throw new Error("--port must be a port number from 1 to 65535 on this computer (127.0.0.1).");
+      if (!/^\d+$/u.test(text) || Number(text) < 1 || Number(text) > 65535) throw new Error("--port must be a port number from 1 to 65535 on this computer (127.0.0.1).");
+      if (target !== undefined) throw new Error("Use either --port or --url, not both.");
+      target = parseServiceTarget(Number(text));
+    } else if (name === "--url") {
+      const text = value(i, arg, name); if (!arg.includes("=")) i++;
+      if (target !== undefined) throw new Error("Use either --port or --url, not both.");
+      target = parseServiceTarget(text);
     } else if (name === "--label") { label = value(i, arg, name); if (!arg.includes("=")) i++; }
     else if (arg === "--background") background = true;
     else if (arg === "--json") json = true;
-    else throw new Error(`${arg.startsWith("-") ? "Unknown option" : "Unexpected argument"} ${arg}. A service is a port on this computer; no address is accepted.\n${serviceUsage()}`);
+    else throw new Error(`${arg.startsWith("-") ? "Unknown option" : "Unexpected argument"} ${arg}.\n${serviceUsage()}`);
   }
   if (type !== "mcp" && type !== "a2a") throw new Error(`--type must be mcp or a2a.\n${serviceUsage()}`);
-  if (port === undefined) throw new Error(`--port is required.\n${serviceUsage()}`);
+  if (target === undefined) throw new Error(`--port or --url is required.\n${serviceUsage()}`);
   const text = (label ?? `local-${type}`).trim();
   if (text.length < 1 || text.length > 60 || /[\u0000-\u001f\u007f]/u.test(text)) throw new Error("--label must be 1 to 60 characters.");
-  return { type, port, label: text, background, json };
+  return { type, target, label: text, background, json };
 }
 
 export interface ServiceSessionDeps {
@@ -70,7 +76,7 @@ export interface ServiceSessionDeps {
 }
 
 /** One session of one service: ask Frely for it, run frpc on it, heartbeat, and revoke when it ends. Returns why it ended. */
-export async function runServiceSession(service: Pick<LocalService, "serviceShareId" | "port">, deps: ServiceSessionDeps): Promise<{ reason: string; stopped: boolean }> {
+export async function runServiceSession(service: Pick<LocalService, "serviceShareId" | "port" | "host" | "protocol">, deps: ServiceSessionDeps): Promise<{ reason: string; stopped: boolean }> {
   const binary = await deps.ensureFrpc();
   const grant = await deps.control.session(service.serviceShareId);
   let directory: string | undefined, frpc: FrpcProcess | undefined;
@@ -79,7 +85,7 @@ export async function runServiceSession(service: Pick<LocalService, "serviceShar
     directory = await mkdtemp(join(tmpdir(), "frely-service-"));
     await chmod(directory, 0o700).catch(() => undefined);
     const configPath = join(directory, "frpc.toml");
-    await writeFile(configPath, serviceFrpcConfigToml(grant, service.port), { mode: 0o600 });
+    await writeFile(configPath, serviceFrpcConfigToml(grant, serviceTargetOf(service)), { mode: 0o600 });
     frpc = deps.spawnFrpc(binary, configPath);
     configTimer = setTimeout(() => { void rm(configPath, { force: true }).catch(() => undefined); }, deps.configLifetimeMs ?? 3000);
     const up = await waitForTunnel(frpc);
@@ -123,7 +129,7 @@ export function allowanceLines(grant: ServiceGrant): string[] {
 }
 
 /** Keeps one service connected until aborted: when a session ends for any reason but a stop, ask for a new one after a growing pause. */
-export async function keepServiceConnected(service: Pick<LocalService, "serviceShareId" | "port" | "label">, deps: ServiceSessionDeps, sleep: (ms: number, signal: AbortSignal) => Promise<void> = abortableSleep): Promise<void> {
+export async function keepServiceConnected(service: Pick<LocalService, "serviceShareId" | "port" | "host" | "protocol" | "label">, deps: ServiceSessionDeps, sleep: (ms: number, signal: AbortSignal) => Promise<void> = abortableSleep): Promise<void> {
   let pause = RETRY_MIN_MS;
   while (!deps.signal.aborted) {
     const started = Date.now();
@@ -157,7 +163,7 @@ export async function superviseServices(options: { signal: AbortSignal; log: (te
     const wanted = (await listLocalServices().catch(() => [])).filter((service) => service.background);
     for (const [id, entry] of running) {
       const current = wanted.find((service) => service.serviceShareId === id);
-      if (!current || (current.port !== (entry as { port?: number }).port)) { entry.abort.abort(); await entry.done; running.delete(id); }
+      if (!current || serviceTargetUrl(serviceTargetOf(current)) !== (entry as { target?: string }).target) { entry.abort.abort(); await entry.done; running.delete(id); }
     }
     for (const service of wanted) {
       if (running.has(service.serviceShareId)) continue;
@@ -169,7 +175,7 @@ export async function superviseServices(options: { signal: AbortSignal; log: (te
         control, ensureFrpc: () => ensureFrpc({ log: () => undefined }), spawnFrpc: spawnFrpcProcess, write: (text) => options.log(text.trimEnd()), signal: abort.signal,
         onGrant: (grant) => options.log(`Service ${service.label} connected. ${allowanceLines(grant).join(" ")}`), ...options.session,
       }).finally(() => options.signal.removeEventListener("abort", onParent));
-      running.set(service.serviceShareId, Object.assign({ abort, done }, { port: service.port }));
+      running.set(service.serviceShareId, Object.assign({ abort, done }, { target: serviceTargetUrl(serviceTargetOf(service)) }));
     }
   };
   while (!options.signal.aborted) {
@@ -183,7 +189,7 @@ export async function superviseServices(options: { signal: AbortSignal; log: (te
 export interface ServiceCommandIo { readonly write: (text: string) => void }
 export interface ServiceCommandDeps {
   readonly control: () => Promise<ServiceControl>;
-  readonly probe: (port: number) => Promise<boolean>;
+  readonly probe: (target: ServiceTarget) => Promise<boolean>;
   readonly ensureFrpc: () => Promise<string>;
   readonly spawnFrpc: (binary: string, configPath: string) => FrpcProcess;
   readonly signal: AbortSignal;
@@ -240,15 +246,32 @@ async function findLocal(selector: string): Promise<LocalService> {
   return matches[0]!;
 }
 
+/**
+ * Registers a service with Frely and remembers where it listens. The caller has already had the target confirmed (the owner at the terminal, or on the web);
+ * this is the one place a port share of type mcp or a2a is created, from the command and from the web page alike.
+ */
+export async function registerServiceShare(input: { type: ServiceType; label: string; target: ServiceTarget; background: boolean }, control: ServiceControl): Promise<{ record: ServiceShareRecord; service: LocalService }> {
+  const record = await control.register({ type: input.type, label: input.label });
+  const existing = (await listLocalServices()).find((service) => service.serviceShareId === record.id);
+  const service: LocalService = {
+    serviceShareId: record.id, type: record.type, label: record.label, port: input.target.port, createdAt: existing?.createdAt || record.createdAt || new Date().toISOString(), background: input.background,
+    ...(input.target.host === "127.0.0.1" ? {} : { host: input.target.host }), ...(input.target.protocol === "http" ? {} : { protocol: input.target.protocol }),
+  };
+  if (existing?.background && !input.background) throw new Error(`${record.label} is already kept connected by the background service. Run \`frely service stop ${record.id}\` first, or share it again with --background.`);
+  await saveLocalService(service);
+  return { record, service };
+}
+
 async function shareService(options: ServiceShareOptions, io: ServiceCommandIo, deps: ServiceCommandDeps): Promise<number> {
   const say = (text: string) => { if (!options.json) io.write(text); };
-  if (!(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your ${options.type.toUpperCase()} service first.`);
+  const where = serviceTargetUrl(options.target);
+  if (!isLoopbackTarget(options.target)) {
+    if (!deps.model) throw new Error("This address must be confirmed by the owner at a terminal.");
+    await deps.model.confirmLan(where);
+  }
+  if (!(await deps.probe(options.target))) throw new Error(`Nothing is listening on ${where}. Start your ${options.type.toUpperCase()} service first.`);
   const control = await deps.control();
-  const record = await control.register({ type: options.type, label: options.label });
-  const existing = (await listLocalServices()).find((service) => service.serviceShareId === record.id);
-  if (existing?.background && !options.background) throw new Error(`${record.label} is already kept connected by the background service. Run \`frely service stop ${record.id}\` first, or share it again with --background.`);
-  const service: LocalService = { serviceShareId: record.id, type: record.type, label: record.label, port: options.port, createdAt: existing?.createdAt || record.createdAt || new Date().toISOString(), background: options.background };
-  await saveLocalService(service);
+  const { record, service } = await registerServiceShare({ type: options.type, label: options.label, target: options.target, background: options.background }, control);
   if (options.background) {
     await deps.installDaemon();
     if (options.json) io.write(`${JSON.stringify({ serviceShareId: record.id, type: record.type, label: record.label, background: true })}\n`);
@@ -259,7 +282,7 @@ async function shareService(options: ServiceShareOptions, io: ServiceCommandIo, 
     control, ensureFrpc: deps.ensureFrpc, spawnFrpc: deps.spawnFrpc, write: io.write, signal: deps.signal,
     onGrant: (grant) => {
       if (options.json) { io.write(`${JSON.stringify({ serviceShareId: record.id, type: record.type, label: record.label, sessionId: grant.id, expiresAt: grant.expiresAt, remainingBytes: grant.remainingBytes })}\n`); return; }
-      say(`Sharing ${record.type.toUpperCase()} service ${record.id} (${record.label}) from 127.0.0.1:${options.port}. There is no public link; only Frely can reach it.\n`);
+      say(`Sharing ${record.type.toUpperCase()} service ${record.id} (${record.label}) from ${where}. There is no public link; only Frely can reach it.\n`);
       for (const line of allowanceLines(grant)) say(`${line}\n`);
       say(`Expires ${grant.expiresAt}; run again to renew, or use --background to keep it connected. Press Ctrl+C to stop.\n`);
     },
