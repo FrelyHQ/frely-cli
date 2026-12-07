@@ -127,53 +127,6 @@ test("approvalOf reads the server's approval object, or the older loose fields",
   assert.equal(approvalOf({ code: "permission_required", url: "https://x.test" }), null);
 });
 
-test("callCloudToolAwaiting waits for the owner's approval inside the call, then runs it once with the approval code", async () => {
-  const { callCloudToolAwaiting } = await import("./cloud.js");
-  const { CloudToolError, ApprovalRequiredError } = await import("./skill/cloud-item.js");
-  const refusal = failure({ code: "confirmation_required", approvalCode: "ABCDEFGH", url: "https://frely.cloud/device?g=ABCDEFGH", expiresAt: new Date(Date.now() + 60_000).toISOString(), summary: "Install" });
-  const calls: Array<Record<string, unknown>> = [];
-  const deps = {
-    openReader: async () => ({ tools: async () => [], call: async () => { throw new CloudToolError("tool_unavailable_or_forbidden"); }, close: async () => undefined }),
-    openControllerConnection: async () => ({
-      call: async (_name: string, args: Record<string, unknown>) => { calls.push(args); return (args.arguments as Record<string, unknown>).approvalCode ? { content: [{ type: "text", text: JSON.stringify({ kind: "skill", id: "s", name: "a/b" }) }], structuredContent: { kind: "skill", id: "s", name: "a/b" } } : refusal; },
-      close: async () => undefined,
-    }),
-  };
-  const done = await callCloudToolAwaiting("items.claim_install", { name: "a/b" }, deps as never, async () => ({ status: "approved" }) as ApprovalOutcome);
-  assert.equal(done.kind, "skill");
-  assert.equal(calls.length, 2);
-  assert.equal((calls[1]!.arguments as Record<string, unknown>).approvalCode, "ABCDEFGH");
-  // Not approved in time: the approval is handed back as fields, and nothing runs a second time.
-  calls.length = 0;
-  await assert.rejects(callCloudToolAwaiting("items.claim_install", { name: "a/b" }, deps as never, async () => ({ status: "pending" }) as ApprovalOutcome), (error: unknown) => error instanceof ApprovalRequiredError && error.approval.code === "ABCDEFGH");
-  assert.equal(calls.length, 1);
-});
-
-test("callCloudToolAwaiting hands the approval to the caller before it waits, and tells the owner to keep the command running", async () => {
-  const { callCloudToolAwaiting } = await import("./cloud.js");
-  const { CloudToolError } = await import("./skill/cloud-item.js");
-  const refusal = failure({ code: "confirmation_required", approvalCode: "ABCDEFGH", url: "https://frely.cloud/device?g=ABCDEFGH", expiresAt: new Date(Date.now() + 60_000).toISOString(), summary: "Install" });
-  const order: string[] = [];
-  const deps = {
-    openReader: async () => ({ tools: async () => [], call: async () => { throw new CloudToolError("tool_unavailable_or_forbidden"); }, close: async () => undefined }),
-    openControllerConnection: async () => ({
-      call: async (_name: string, args: Record<string, unknown>) => (args.arguments as Record<string, unknown>).approvalCode
-        ? { content: [{ type: "text", text: JSON.stringify({ kind: "skill", id: "s", name: "a/b" }) }], structuredContent: { kind: "skill", id: "s", name: "a/b" } } : refusal,
-      close: async () => undefined,
-    }),
-  };
-  const written: string[] = [];
-  const original = process.stderr.write.bind(process.stderr);
-  process.stderr.write = ((text: string) => { written.push(String(text)); return true; }) as typeof process.stderr.write;
-  try {
-    await callCloudToolAwaiting("items.claim_install", { name: "a/b" }, deps as never, async () => { order.push("wait"); return { status: "approved" } as ApprovalOutcome; },
-      (approval) => { order.push(`approval:${approval.code}:${approval.url}`); });
-  } finally { process.stderr.write = original; }
-  assert.deepEqual(order, ["approval:ABCDEFGH:https://frely.cloud/device?g=ABCDEFGH", "wait"]);
-  assert.match(written.join(""), /Keep this command running/);
-  assert.doesNotMatch(written.join(""), /run the same call again/i);
-});
-
 test("the install-style hint never mentions --wait or a wait command", () => {
   const confirmation = permissionHint(failure({ code: "confirmation_required", approvalCode: "CDEFGHJK", summary: "Install frely/gpt800.", url: "https://frely.cloud/device?g=CDEFGHJK" }), "install")!;
   assert.match(confirmation, /Approve this in your browser:\nhttps:\/\/frely.cloud\/device\?g=CDEFGHJK\nCode: CDEF-GHJK/);
@@ -190,17 +143,6 @@ test("a pending outcome of a command that waits by itself says to run it again, 
   try { await rerunAfterApproval(first, async () => ok, {}, waiter("pending").wait, () => 0, "The owner has not answered yet. Run the same command again to keep waiting."); }
   finally { process.stderr.write = original; }
   assert.deepEqual(written, ["The owner has not answered yet. Run the same command again to keep waiting.\n"]);
-});
-
-test("a known write tool goes straight to the FrelyMCP connection without opening the read-only one", async () => {
-  const { callCloudToolAwaiting } = await import("./cloud.js");
-  let readers = 0;
-  const deps = {
-    openReader: async () => { readers++; throw new Error("the reader must not be opened"); },
-    openControllerConnection: async () => ({ call: async () => ({ content: [{ type: "text", text: JSON.stringify({ kind: "skill", id: "s", name: "a/b" }) }], structuredContent: { kind: "skill", id: "s", name: "a/b" } }), close: async () => undefined }),
-  };
-  assert.equal((await callCloudToolAwaiting("mcps.connect", { name: "a/b" }, deps as never)).kind, "skill");
-  assert.equal(readers, 0);
 });
 
 test("an approved permission followed by a confirmation waits for that one too, once, and repeats with its approvalCode", async () => {
@@ -230,34 +172,6 @@ test("the chained confirmation is not repeated when it is not approved, and a th
   assert.equal(seen.length, 4);
 });
 
-test("callCloudToolAwaiting prints each approval once, including the chained one, and its error says to run the same command again", async () => {
-  const { callCloudToolAwaiting } = await import("./cloud.js");
-  const { CloudToolError, ApprovalRequiredError } = await import("./skill/cloud-item.js");
-  const permission = failure({ code: "permission_required", shortCode: "ABCDEFGH", url: "https://frely.cloud/r/ab", expiresAt: new Date(Date.now() + 60_000).toISOString() });
-  const confirmation = failure({ code: "confirmation_required", approvalCode: "CDEFGHJK", url: "https://frely.cloud/c/c_1", expiresAt: new Date(Date.now() + 60_000).toISOString() });
-  const deps = {
-    openReader: async () => ({ tools: async () => [], call: async () => { throw new CloudToolError("tool_unavailable_or_forbidden"); }, close: async () => undefined }),
-    openControllerConnection: async () => ({
-      call: async (_name: string, args: Record<string, unknown>) => (args.arguments as Record<string, unknown>).approvalCode ? { content: [{ type: "text", text: "{}" }], structuredContent: { done: true } } : (calls++ === 0 ? permission : confirmation),
-      close: async () => undefined,
-    }),
-  };
-  let calls = 0;
-  const written: string[] = [];
-  const original = process.stderr.write.bind(process.stderr);
-  process.stderr.write = ((text: string) => { written.push(String(text)); return true; }) as typeof process.stderr.write;
-  const announced: string[] = [];
-  try {
-    await callCloudToolAwaiting("items.claim_install", {}, deps as never, async () => ({ status: "approved" }) as ApprovalOutcome, (approval) => { announced.push(approval.code); });
-    calls = 0;
-    await assert.rejects(callCloudToolAwaiting("items.claim_install", {}, deps as never, async () => ({ status: "pending" }) as ApprovalOutcome), (error: unknown) => error instanceof ApprovalRequiredError && error.approval.then === "repeat");
-  } finally { process.stderr.write = original; }
-  assert.deepEqual(announced, ["ABCDEFGH", "CDEF" + "GHJK"]);
-  const output = written.join("");
-  assert.equal(output.match(/Code: ABCD-EFGH/g)?.length, 2);
-  assert.equal(output.match(/Code: CDEF-GHJK/g)?.length, 1);
-});
-
 test("a confirmation_limited refusal tells when asking again can work", () => {
   assert.match(retryDetail("2026-11-26T10:03:00.000Z", Date.parse("2026-11-26T10:00:30.000Z"))!, /in about 3 min/);
   assert.equal(retryDetail(undefined), undefined);
@@ -275,14 +189,13 @@ test("a gift claim runs on the login alone: it prints the approval once, repeats
   const slept: number[] = [];
   const deps = {
     openReader: async () => ({ tools: async () => [], call: async (_name: string, args: Record<string, unknown>) => { seen.push(args); return answers.shift()!; }, close: async () => undefined }),
-    openControllerConnection: async () => { throw new Error("the controller must not be opened"); },
     sleep: async (ms: number) => { slept.push(ms); },
   };
   const written: string[] = [];
   const original = process.stderr.write.bind(process.stderr);
   process.stderr.write = ((text: string) => { written.push(String(text)); return true; }) as typeof process.stderr.write;
   const announced: string[] = [];
-  try { assert.equal((await callCloudToolAwaiting("items.claim_install", { name: "u/n", gift: "fsl_x" }, deps as never, undefined, (approval) => { announced.push(approval.code); })).kind, "agent"); }
+  try { assert.equal((await callCloudToolAwaiting("items.claim_install", { name: "u/n", gift: "fsl_x" }, deps as never, (approval) => { announced.push(approval.code); })).kind, "agent"); }
   finally { process.stderr.write = original; }
   assert.equal(seen.length, 3);
   assert.deepEqual(seen[0], seen[2]);
@@ -298,7 +211,6 @@ test("a gift claim that is not approved in time ends with the approval to run ag
   let clock = 0;
   const waiting = {
     openReader: async () => ({ tools: async () => [], call: async () => refusal, close: async () => undefined }),
-    openControllerConnection: async () => { throw new Error("the controller must not be opened"); },
     sleep: async (ms: number) => { clock += ms * 1000; }, now: () => clock,
   };
   const original = process.stderr.write.bind(process.stderr);
@@ -308,4 +220,43 @@ test("a gift claim that is not approved in time ends with the approval to run ag
     const denied = { ...waiting, openReader: async () => ({ tools: async () => [], call: async () => failure({ code: "confirmation_limited", retryAt: new Date(Date.now() + 120_000).toISOString() }), close: async () => undefined }) };
     await assert.rejects(callCloudToolAwaiting("items.claim_install", {}, denied as never), (error: unknown) => error instanceof CloudToolError && error.code === "confirmation_limited" && /ask again after/.test(error.message));
   } finally { process.stderr.write = original; }
+});
+
+const sleepNow = async () => undefined;
+const reply = (value: Record<string, unknown>) => ({ content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value });
+
+test("a write on the computer's own login waits for the owner, repeats the same call, and runs once approved; nothing but the login is opened", async () => {
+  const { callCloudToolAwaiting } = await import("./cloud.js");
+  const refusal = failure({ code: "permission_required", need: "write", group: "keys", shortCode: "ABCDEFGH", url: "https://frely.cloud/device?g=ABCDEFGH", expiresAt: new Date(Date.now() + 60_000).toISOString() });
+  const seen: Array<Record<string, unknown>> = [];
+  let polls = 0;
+  const deps = { sleep: sleepNow, openReader: async () => ({ tools: async () => [], call: async (_name: string, args: Record<string, unknown>) => { seen.push(args); return ++polls < 3 ? refusal : reply({ created: "key_1" }); }, close: async () => undefined }) };
+  const written: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((text: string) => { written.push(String(text)); return true; }) as typeof process.stderr.write;
+  const announced: string[] = [];
+  try { assert.deepEqual(await callCloudToolAwaiting("keys.create", { name: "ci" }, deps as never, (approval) => { announced.push(approval.code); }), { created: "key_1" }); }
+  finally { process.stderr.write = original; }
+  assert.deepEqual(seen, [{ name: "ci" }, { name: "ci" }, { name: "ci" }]);
+  assert.deepEqual(announced, ["ABCDEFGH"]);
+  assert.equal(written.join("").match(/Code: ABCD-EFGH/g)?.length, 1);
+  assert.match(written.join(""), /Keep this command running/);
+});
+
+test("a write nobody approved in time hands the approval back as ApprovalRequiredError, and a permission followed by a confirmation announces both once", async () => {
+  const { callCloudToolAwaiting } = await import("./cloud.js");
+  const { ApprovalRequiredError } = await import("./skill/cloud-item.js");
+  const permission = failure({ code: "permission_required", shortCode: "ABCDEFGH", url: "https://frely.cloud/r/ab", expiresAt: new Date(Date.now() + 60_000).toISOString() });
+  const confirmation = failure({ code: "confirmation_required", approvalCode: "CDEFGHJK", url: "https://frely.cloud/c/c_1", expiresAt: new Date(Date.now() + 60_000).toISOString() });
+  const answers = [permission, permission, confirmation];
+  let clock = 0, index = 0;
+  const deps = { sleep: async () => { clock += 10 * 60_000; }, now: () => clock, openReader: async () => ({ tools: async () => [], call: async () => answers[Math.min(index++, answers.length - 1)]!, close: async () => undefined }) };
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  const announced: string[] = [];
+  try {
+    await assert.rejects(callCloudToolAwaiting("keys.create", {}, deps as never, (approval) => { announced.push(approval.code); }),
+      (error: unknown) => error instanceof ApprovalRequiredError && error.approval.then === "repeat");
+  } finally { process.stderr.write = original; }
+  assert.deepEqual(announced, ["ABCDEFGH", "CDEFGHJK"]);
 });

@@ -22,39 +22,22 @@ function reader(result: DirectResultLike | Error, log: string[]) {
   });
 }
 
-function controller(result: DirectResultLike | Error, log: string[]) {
-  return async () => ({
-    call: async (name: string, args: Record<string, unknown>) => {
-      log.push(`controller:${name}:${JSON.stringify(args)}`);
-      if (result instanceof Error) throw result;
-      return result;
-    },
-    close: async () => { log.push("controller-close"); },
-  });
-}
-
-test("a read-only Cloud call runs on the login reader alone and never opens a controller", async () => {
+test("a Cloud call runs on the login reader alone", async () => {
   const log: string[] = [];
   const value = await callCloudToolWith("skills.install", { skill: "frely/gpt800" }, {
     openReader: reader(relayResult({ installed: true }), log),
-    openControllerConnection: controller(relayResult({ installed: true }), log),
   });
   assert.deepEqual(value, { installed: true });
   assert.deepEqual(log, ["reader", "reader-close"]);
 });
 
-test("a tool the read-only login cannot see falls back to the controller connection (frely_call)", async () => {
+test("a write the login is refused is reported as it is and never retried on another connection", async () => {
   const log: string[] = [];
-  const value = await callCloudToolWith("keys.create", { name: "ci" }, {
-    openReader: reader(relayResult({ error: { code: "tool_unavailable_or_forbidden" } }, true), log),
-    openControllerConnection: controller(relayResult({ created: "key_1" }), log),
-  });
-  assert.deepEqual(value, { created: "key_1" });
-  assert.deepEqual(log, [
-    "reader", "reader-close",
-    `controller:frely_call:{"tool":"keys.create","arguments":{"name":"ci"}}`,
-    "controller-close",
-  ]);
+  await assert.rejects(
+    callCloudToolWith("keys.create", { name: "ci" }, { openReader: reader(relayResult({ error: { code: "tool_unavailable_or_forbidden" } }, true), log) }),
+    (error: unknown) => error instanceof CloudToolError && error.code === "tool_unavailable_or_forbidden",
+  );
+  assert.deepEqual(log, ["reader", "reader-close"]);
 });
 
 test("any other Cloud failure propagates without a fallback", async () => {
@@ -62,7 +45,6 @@ test("any other Cloud failure propagates without a fallback", async () => {
   await assert.rejects(
     callCloudToolWith("skills.install", { skill: "frely/gpt800" }, {
       openReader: reader(relayResult({ error: { code: "creator_pass_required" } }, true), log),
-      openControllerConnection: controller(relayResult({ ok: true }), log),
     }),
     (error: unknown) => error instanceof CloudToolError && error.code === "creator_pass_required",
   );
@@ -74,7 +56,6 @@ test("a success whose body is not a JSON object fails as invalid_operation_outpu
   await assert.rejects(
     callCloudToolWith("skills.install", {}, {
       openReader: reader({ isError: false, content: [{ type: "text", text: JSON.stringify("just a string") }] }, log),
-      openControllerConnection: controller(relayResult({ ok: true }), log),
     }),
     (error: unknown) => error instanceof CloudToolError && error.code === "invalid_operation_output",
   );

@@ -2,8 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { credentialStore } from "./credential-store.js";
 import { inspectAuth, normalizeRelayUrl } from "./auth.js";
 import { ApprovalRequiredError, CloudToolError, type Approval } from "./skill/cloud-item.js";
-import { openController } from "./controller/client.js";
-import { waitForApproval, type ApprovalOutcome, type ApprovalRef } from "./controller/approval-wait.js";
+import type { ApprovalOutcome, ApprovalRef } from "./controller/approval-wait.js";
 import { openCloudReader, type CloudReader, type DirectResult } from "./cloud/direct.js";
 
 const SERVICE = "frely-cli-cloud-v1";
@@ -110,8 +109,8 @@ export const API_USAGE = `Frely API — call your Frely account's business opera
   frely api call <tool> [--json '<object>' | --input <file>] [--wait]
 
 "list" prints the operations grouped by area with a one-line description each; add --json for the full tool list.
-Other results are JSON. The first write call asks you to approve this computer in your browser;
-frely logout also revokes it. Without a terminal it prints the approval link and exits; run it again after approving.
+Other results are JSON. The first write to a group asks you to approve it for this computer in your browser;
+without --wait the refusal prints the approval link and exits; run it again after approving.
 Calls may create resources or incur usage. Failed writes are never replayed automatically.
 A new device may only read non-sensitive data; for anything else the error links to the web
 console page where you grant it (passkey or authenticator code required).
@@ -222,58 +221,37 @@ export async function runApi(args: readonly string[]): Promise<{ value?: unknown
     if (!value || Array.isArray(value) || typeof value !== "object") throw new Error("Cloud input must be a JSON object.");
     input = value as Record<string, unknown>;
   }
-  return (await runApiDirect({ action, name, options, fullJson, wait, input })) ?? runApiViaController({ action, name, options, fullJson, wait, input });
+  return runApiDirect({ action, name, options, fullJson, wait, input });
 }
 
 /**
- * `frely api list/describe` and read-only calls run on the login token alone; a write or paid tool is invisible there, and
- * `--wait` needs the FreyMCP connection to poll the approval, so those return null and the caller falls back to that path.
+ * `frely api` runs on this computer's own login. Reads need nothing more. A write or paid tool is limited by the groups the owner approved for
+ * this computer (the server knows the computer by its machine id): without approval the refusal carries a link, and with --wait this command
+ * prints it, waits for the owner on the web, and runs the call once. No other computer's connection is ever used for an account write.
  */
-async function runApiDirect(request: { action: string; name: string | undefined; options: Map<string, string>; fullJson: boolean; wait: boolean; input: Record<string, unknown> }): Promise<{ value?: unknown; text?: string; failed?: boolean } | null> {
+async function runApiDirect(request: { action: string; name: string | undefined; options: Map<string, string>; fullJson: boolean; wait: boolean; input: Record<string, unknown> }): Promise<{ value?: unknown; text?: string; failed?: boolean }> {
   const reader = await openCloudReader();
   try {
     if (request.action === "list" || request.action === "describe") {
       const tools = await reader.tools();
       if (request.action === "describe") {
         const tool = tools.find((entry) => entry.name === request.name);
-        return tool ? { value: tool } : null;
+        if (!tool) throw new Error(`No Cloud tool named ${request.name}. Run frely api list.`);
+        return { value: tool };
       }
       const group = request.options.get("--group");
       const visible = group ? tools.filter((tool) => tool.name.startsWith(group + ".")) : tools;
       return request.fullJson ? { value: visible } : { text: formatApiList(visible) };
     }
-    let result = await reader.call(request.name!, request.input);
+    if (request.wait) {
+      const result = await callUntilApproved(reader, request.name!, request.input, { sleep: undefined, now: undefined }, undefined, true);
+      return { value: result, failed: result.isError === true };
+    }
+    const result = await reader.call(request.name!, request.input);
     const hint = permissionHint(result);
     if (hint) process.stderr.write(hint + "\n");
-    if (result.isError === true && request.wait) {
-      const error = toolError(result);
-      if (error && (error.code === "permission_required" || error.code === "confirmation_required")) return null;
-    }
     return { value: result, failed: result.isError === true };
   } finally { await reader.close().catch(() => undefined); }
-}
-
-/** `frely api` on this machine's FreyMCP connection: the account tools are FrelyMCP's frely_list and frely_call, so the answers and approvals are the same as in an AI client. */
-async function runApiViaController(request: { action: string; name: string | undefined; options: Map<string, string>; fullJson: boolean; wait: boolean; input: Record<string, unknown> }): Promise<{ value?: unknown; text?: string; failed?: boolean }> {
-  const controller = await openController();
-  try {
-    const textOf = (result: CallResult) => (Array.isArray(result.content) ? (result.content as Array<{ type?: unknown; text?: unknown }>).filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text as string).join("\n") : "");
-    if (request.action === "list" || request.action === "describe") {
-      const group = request.action === "describe" ? request.name!.split(".")[0] : request.options.get("--group");
-      const result = await controller.call("frely_list", group ? { group } : {}) as CallResult;
-      if (result.isError === true || request.action === "describe" || request.fullJson) return { value: result, failed: result.isError === true };
-      return { text: textOf(result) + "\n" };
-    }
-    const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: request.name, arguments: arguments_ }) as Promise<CallResult>;
-    let result = await call(request.input);
-    const hint = permissionHint(result);
-    if (hint) process.stderr.write(hint + "\n");
-    if (hint && request.wait) {
-      process.stderr.write("Waiting for approval; this command runs the call once, by itself, as soon as the owner approves (up to 10 minutes).\n");
-      result = await rerunAfterApproval(result, call, request.input, (ref, timeoutMs) => waitForApproval(controller, ref, timeoutMs));
-    }
-    return { value: result, failed: result.isError === true };
-  } finally { await controller.close().catch(() => undefined); }
 }
 
 /**
@@ -282,7 +260,7 @@ async function runApiViaController(request: { action: string; name: string | und
  * server's error code. Writes are never retried.
  */
 export async function callCloudTool(name: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
-  return callCloudToolWith(name, input, { openReader: openCloudReader, openControllerConnection });
+  return callCloudToolWith(name, input, { openReader: openCloudReader });
 }
 
 /**
@@ -290,102 +268,70 @@ export async function callCloudTool(name: string, input: Record<string, unknown>
  * link at once, then waits for the owner here (up to 30 minutes) and runs the call once when it is approved. Not approved in time: the same
  * ApprovalRequiredError, so the caller can exit with 3 and say what to run again.
  */
-/** Tools the read-only reader can never see, so a command that calls one goes straight to the FrelyMCP connection and saves a handshake. */
-const KNOWN_WRITE_TOOLS = new Set(["mcps.connect", "devices.confirm_workspace_change"]);
-/**
- * A claim (a gift or share link) only adds to the caller's own account and spends nothing, so it needs no controller: the login alone asks for it.
- * The owner approves once on the web. The wait is the call itself, repeated: the server hands back the open approval, and runs the call once the owner confirmed it.
- */
-const CLAIM_TOOLS = new Set(["items.claim_install", "share_links.redeem"]);
-const CLAIM_POLL_MS = 3_000;
+const POLL_MS = 3_000;
 
-async function callClaimWithLogin(name: string, input: Record<string, unknown>, deps: CloudCallDeps, onApproval?: (approval: Approval) => void): Promise<Record<string, unknown> | null> {
-  const reader = await deps.openReader();
+interface WaitDeps { sleep?: ((ms: number) => Promise<void>) | undefined; now?: (() => number) | undefined }
+
+/**
+ * Calls one tool on this computer's login. While the owner has not yet approved what it needs (a group grant, or this exact call), the same
+ * call is repeated: the server hands back the open approval and runs the call once the owner has approved. Each approval is announced once.
+ * `bare` leaves out the "run again" advice (for `frely api call --wait`, whose caller prints the result). Returns the last raw result; it is a
+ * refusal only when the owner denied it or the wait ran out.
+ */
+async function callUntilApproved(reader: CloudReader, name: string, input: Record<string, unknown>, deps: WaitDeps, onApproval?: (approval: Approval) => void, bare = false): Promise<DirectResult> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   const deadline = now() + WAIT_MAX_MS;
-  let announced = false;
-  try {
-    for (;;) {
-      const result = await reader.call(name, input);
-      const error = toolError(result);
-      if (result.isError === true && error?.code === "tool_unavailable_or_forbidden") return null;
-      if (result.isError !== true || error?.code !== "confirmation_required") return cloudToolResult(result, true);
-      const approval = approvalOf(error);
-      if (!approval) return cloudToolResult(result, true);
-      if (!announced) {
-        announced = true;
-        onApproval?.(approval);
-        process.stderr.write(`${approval.summary ? approval.summary + "\n" : ""}Approve this in your browser:\n${approval.url}\nCode: ${approval.code.slice(0, 4)}-${approval.code.slice(4)}\n`
-          + `Keep this command running (up to ${WAIT_MAX_MS / 60_000} minutes): it continues by itself once the owner approves. If it has already ended, run the same command again.\n`);
-      }
-      if (now() >= deadline) throw new ApprovalRequiredError("confirmation_required", { ...approval, then: "repeat" });
-      await sleep(CLAIM_POLL_MS);
+  let announced: string | null = null;
+  for (;;) {
+    const result = await reader.call(name, input);
+    const error = result.isError === true ? toolError(result) : null;
+    if (!error || (error.code !== "permission_required" && error.code !== "confirmation_required")) return result;
+    const approval = approvalOf(error);
+    if (!approval) return result;
+    if (announced !== approval.code) {
+      announced = approval.code;
+      onApproval?.(approval);
+      process.stderr.write(`${approval.summary ? approval.summary + "\n" : ""}Approve this in your browser:\n${approval.url}\nCode: ${approval.code.slice(0, 4)}-${approval.code.slice(4)}\n`
+        + `Keep this command running (up to ${WAIT_MAX_MS / 60_000} minutes): it continues by itself once the owner approves.${bare ? "" : " If it has already ended, run the same command again."}\n`);
     }
-  } finally { await reader.close().catch(() => undefined); }
+    if (now() >= deadline) return result;
+    await sleep(POLL_MS);
+  }
 }
 
-export async function callCloudToolAwaiting(name: string, input: Record<string, unknown>, deps: CloudCallDeps = { openReader: openCloudReader, openControllerConnection },
-  wait: (controller: { call(name: string, args: Record<string, unknown>): Promise<DirectResult> }, ref: ApprovalRef, timeoutMs: number) => Promise<ApprovalOutcome> = (controller, ref, timeoutMs) => waitForApproval(controller as never, ref, timeoutMs),
+/**
+ * Like callCloudTool, for a command that should not hand the owner's approval back to the caller: a write that needs approval prints the
+ * link at once, then waits for the owner here (up to 30 minutes) and runs the call once when it is approved. Not approved in time: the same
+ * ApprovalRequiredError, so the caller can exit with 3 and say what to run again. Runs on this computer's login only.
+ */
+export async function callCloudToolAwaiting(name: string, input: Record<string, unknown>, deps: CloudCallDeps = { openReader: openCloudReader },
   /** Called with the approval as soon as the server asks for it, before this command starts to wait: a host that only reads the first lines of output can show it. */
   onApproval?: (approval: Approval) => void): Promise<Record<string, unknown>> {
-  if (CLAIM_TOOLS.has(name)) {
-    const claimed = await callClaimWithLogin(name, input, deps, onApproval).catch((error: unknown) => {
-      if (error instanceof CloudToolError && error.code === "tool_unavailable_or_forbidden") return null;
-      throw error;
-    });
-    if (claimed) return claimed;
-  }
-  if (!KNOWN_WRITE_TOOLS.has(name)) {
-    const reader = await deps.openReader();
-    try {
-      return cloudToolResult(await reader.call(name, input));
-    } catch (error) {
-      if (!(error instanceof CloudToolError && error.code === "tool_unavailable_or_forbidden")) throw error;
-    } finally { await reader.close().catch(() => undefined); }
-  }
-  const controller = await deps.openControllerConnection();
+  const reader = await deps.openReader();
   try {
-    const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: name, arguments: arguments_ }) as Promise<CallResult>;
-    let result = await call(input);
-    // This command waits for the owner itself, so the generic hint's "run the call again" does not apply: print each approval once and say to keep it running.
-    const announce = (refused: CallResult) => {
-      const approval = approvalOf(toolError(refused) ?? {});
-      if (approval) onApproval?.(approval);
-      process.stderr.write((approval ? `${approval.summary ? approval.summary + "\n" : ""}Approve this in your browser:\n${approval.url}\nCode: ${approval.code.slice(0, 4)}-${approval.code.slice(4)}\n` : permissionHint(refused, "install") + "\n")
-        + `Keep this command running (up to ${WAIT_MAX_MS / 60_000} minutes): it continues by itself once the owner approves. If it has already ended, run the same command again.\n`);
-    };
-    if (permissionHint(result, "install")) {
-      announce(result);
-      result = await rerunAfterApproval(result, call, input, (ref, timeoutMs) => wait(controller, ref, timeoutMs), Date.now,
-        "The owner has not answered yet. Run the same command again to keep waiting.", announce);
-    }
+    const result = await callUntilApproved(reader, name, input, deps, onApproval);
     try { return cloudToolResult(result, true); }
     catch (error) {
       // This command takes no approval code: an identical rerun reuses the same pending confirmation.
       if (error instanceof ApprovalRequiredError) throw new ApprovalRequiredError(error.code, { ...error.approval, then: "repeat" });
       throw error;
     }
-  } finally { await controller.close().catch(() => undefined); }
+  } finally { await reader.close().catch(() => undefined); }
 }
 
-/** The two connections a Cloud call needs; production opens the login's reader directly and FreyMCP only on fallback. */
+/** The connection a Cloud call needs: this computer's own login (its machine id decides which approved groups apply). */
 export interface CloudCallDeps {
   openReader(): Promise<CloudReader>;
-  /** Test seams for the claim wait. */
+  /** Test seams for the approval wait. */
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
-  openControllerConnection(): Promise<{ call(name: string, args: Record<string, unknown>): Promise<DirectResult>; close(): Promise<void> }>;
 }
 
 export async function callCloudToolWith(name: string, input: Record<string, unknown>, deps: CloudCallDeps): Promise<Record<string, unknown>> {
   const reader = await deps.openReader();
   try {
     return cloudToolResult(await reader.call(name, input));
-  } catch (error) {
-    // A read-only reader cannot see write or paid tools; those go to the FreyMCP connection and its approval codes.
-    if (error instanceof CloudToolError && error.code === "tool_unavailable_or_forbidden") return callCloudToolViaController(name, input, deps.openControllerConnection);
-    throw error;
   } finally { await reader.close().catch(() => undefined); }
 }
 
@@ -421,16 +367,4 @@ function cloudToolResult(result: DirectResult, hintShown = false): Record<string
   const value: unknown = result.structuredContent ?? (typeof text === "string" ? JSON.parse(text) : null);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new CloudToolError("invalid_operation_output");
   return value as Record<string, unknown>;
-}
-
-async function openControllerConnection(): Promise<{ call(name: string, args: Record<string, unknown>): Promise<DirectResult>; close(): Promise<void> }> {
-  const controller = await openController();
-  return { call: (name, args) => controller.call(name, args), close: () => controller.close() };
-}
-
-/** The same call on the FreyMCP connection (frely_call): for write and paid tools, where an approval code guards every write. */
-async function callCloudToolViaController(name: string, input: Record<string, unknown>, open: CloudCallDeps["openControllerConnection"]): Promise<Record<string, unknown>> {
-  const controller = await open();
-  try { return cloudToolResult(await controller.call("frely_call", { tool: name, arguments: input })); }
-  finally { await controller.close().catch(() => undefined); }
 }

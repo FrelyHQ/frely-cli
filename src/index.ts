@@ -599,7 +599,7 @@ async function main(): Promise<void> {
           if (!noBrowser) openVerificationUrl(approval.url);
         };
         try {
-          const claimed = await claimInstall(itemRef, gift, (name, input) => callCloudToolAwaiting(name, input, undefined, undefined, announce));
+          const claimed = await claimInstall(itemRef, gift, (name, input) => callCloudToolAwaiting(name, input, undefined, announce));
           if (claimed !== null) resolved = claimed;
           else if (gift !== undefined) { await redeemGift(gift, callCloudTool, json ? process.stderr : stdout); resolved = null; }
         } catch (error) {
@@ -1071,7 +1071,7 @@ async function main(): Promise<void> {
     await runWorkspaceCommand({ args, primary: metadata?.grant.workspace ?? null, write: (text) => { stdout.write(text); },
       confirm: async ({ action, path }) => {
         if (!deviceId) throw new Error("MCP is not enabled. Run frely link on.");
-        try { await callCloudToolAwaiting("devices.confirm_workspace_change", { deviceId, action, path }, undefined, undefined, announce); }
+        try { await callCloudToolAwaiting("devices.confirm_workspace_change", { deviceId, action, path }, undefined, announce); }
         catch (error) {
           if (error instanceof CloudToolError && error.code === "tool_unavailable_or_forbidden") throw new Error("Frely cannot confirm workspace changes yet. Update Frely CLI with frely self update, or sign in again, and try again.");
           throw error;
