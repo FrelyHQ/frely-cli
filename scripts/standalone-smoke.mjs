@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const executable = resolve(process.argv[2] ?? `artifacts/frely-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`);
@@ -21,6 +22,27 @@ try {
   const diagnostic = JSON.parse((await run(executable, ["doctor", "--json"], { env, cwd: directory, timeout: 10000 })).stdout);
   assert.equal(diagnostic.ok, true);
   assert.ok(diagnostic.checks.some((check) => check.name === "mcp" && check.ok && /not enabled/i.test(check.detail)));
+  // The application bundle replaces the compiled-in application when it is newer, intact and compatible; otherwise the compiled-in one runs.
+  // Runs on macOS, Linux and Windows alike, because the loader, paths and import() of an absolute file differ per platform.
+  const bundlePath = join(dirname(executable), "frely-app.js");
+  const manifest = JSON.parse(await readFile(join(dirname(executable), "app-manifest.json"), "utf8"));
+  assert.equal(manifest.version, version);
+  const copy = join(directory, basename(executable));
+  await copyFile(executable, copy); await chmod(copy, 0o755);
+  const overlayDir = join(directory, ".frely-app", "99.0.0");
+  await mkdir(overlayDir, { recursive: true });
+  const newer = (await readFile(bundlePath, "utf8")).replaceAll(`"${version}"`, '"99.0.0"');
+  assert.notEqual(newer, await readFile(bundlePath, "utf8"), "the bundle carries its version");
+  await writeFile(join(overlayDir, "app.js"), newer);
+  const point = (abi) => writeFile(join(directory, ".frely-app", "current.json"), JSON.stringify({ version: "99.0.0", file: "99.0.0/app.js", sha256: createHash("sha256").update(newer).digest("hex"), minRuntimeAbi: abi }));
+  const reported = async () => (await run(copy, ["--version"], { env, cwd: directory, timeout: 10000 })).stdout.trim();
+  await point(manifest.minRuntimeAbi);
+  assert.equal(await reported(), "99.0.0", "the overlay application runs");
+  await point(manifest.minRuntimeAbi + 1);
+  assert.equal(await reported(), version, "an overlay that needs a newer launcher is ignored");
+  await point(manifest.minRuntimeAbi);
+  await writeFile(join(overlayDir, "app.js"), `${newer}\n// tampered`);
+  assert.equal(await reported(), version, "a tampered overlay is ignored");
   const size = (await stat(executable)).size;
   if (process.env.GITHUB_ACTIONS && basename(executable) === "frely-linux-x64") assert.ok(size < 120 * 1024 * 1024, `frely-linux-x64 is ${size} bytes`);
   console.log(`Standalone smoke passed (${process.platform}/${process.arch}): no Node/npm/Bun on PATH, no keyring, no config autoload.`);
