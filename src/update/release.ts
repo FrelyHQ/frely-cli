@@ -1,3 +1,4 @@
+import { runtimeInfo } from "../runtime-info.js";
 import type { Installation } from "./installation.js";
 
 /** Where one standalone release can be downloaded; tried in order, each verified on its own. */
@@ -130,8 +131,7 @@ export async function latestRelease(installation: Installation, request: typeof 
   throw new Error(`Release lookup failed on GitHub, npmmirror and npmjs. (${failures.join("; ")})`);
 }
 
-declare const FRELY_BUILD_TARGET: string | undefined;
-export function standaloneAsset(platform = process.platform, arch = process.arch, target = typeof FRELY_BUILD_TARGET === "string" ? FRELY_BUILD_TARGET : undefined): string {
+export function standaloneAsset(platform = process.platform, arch = process.arch, target = runtimeInfo()?.target): string {
   // Compiled target includes libc, so an Alpine executable never changes distribution during an update.
   const value = target ?? `${platform === "win32" ? "windows" : platform}-${arch}`;
   if (!/^(?:darwin-(?:arm64|x64)|linux-(?:arm64|x64)(?:-musl)?|windows-(?:arm64|x64))$/u.test(value)) throw new Error("This platform has no standalone release.");

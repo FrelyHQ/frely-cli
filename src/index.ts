@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./app-entered.js";
 import { formatApprovalCode } from "./approval-code.js";
 import { applyDataDir, activeDataDir } from "./data-dir.js";
 import { update } from "./update/update.js";

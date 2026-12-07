@@ -108,6 +108,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # The application bundle is identical for every target, so one job uploads it.
+      - name: Upload application bundle
+        if: matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-app
+          path: |
+            artifacts/frely-app.js
+            artifacts/frely-app.js.sha256
+            artifacts/app-manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     needs: [verify, standalone, release-assets]
     runs-on: macos-latest
@@ -213,6 +226,11 @@ jobs:
             cp "artifacts/${name}.sha256" "github-assets/"
             if [[ -f "artifacts/${name}.sha256.sig" ]]; then cp "artifacts/${name}.sha256.sig" "github-assets/"; fi
           done
+          # The application bundle for updates that keep the installed runtime: gzip, with the checksum and signature of the plain file.
+          test -f artifacts/frely-app.js && test -f artifacts/frely-app.js.sha256 && test -f artifacts/app-manifest.json
+          gzip -9 -n -c artifacts/frely-app.js > github-assets/frely-app.js.gz
+          test "$(awk 'NR == 1 { print $1 }' artifacts/frely-app.js.sha256)" = "$(gunzip -c github-assets/frely-app.js.gz | sha256sum | awk '{print $1}')"
+          cp artifacts/frely-app.js.sha256 artifacts/frely-app.js.sha256.sig artifacts/app-manifest.json github-assets/
           cp install.sh install.ps1 start.sh start.ps1 github-assets/
           find github-assets -maxdepth 1 -type f -print | sort
           if find github-assets -maxdepth 1 -type f -name 'frely-*' ! -name '*.gz' ! -name '*.sha256' ! -name '*.sig' | grep .; then

@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+const RUNTIME_ABI = Number(/export const RUNTIME_ABI = (\d+);/u.exec(await readFile("src/runtime-info.ts", "utf8"))?.[1]);
+if (!Number.isInteger(RUNTIME_ABI)) throw new Error("RUNTIME_ABI not found in src/runtime-info.ts");
 const targets = new Set(["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl", "windows-x64", "windows-arm64"]);
 const target = process.argv[2] ?? `${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`;
 if (!targets.has(target)) throw new Error(`Unsupported standalone target: ${target}`);
@@ -19,7 +21,7 @@ function run(command, args) {
 }
 {
   await new Promise((resolve, reject) => {
-    const child = spawn("bun", ["build", "src/index.ts", "--compile", `--target=bun-${target}`, "--minify",
+    const child = spawn("bun", ["build", "src/launcher.ts", "--compile", `--target=bun-${target}`, "--minify",
       "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json",
       "--define", `FRELY_BUILD_VERSION=${JSON.stringify(metadata.version)}`, "--define", "FRELY_STANDALONE=true", "--define", `FRELY_BUILD_TARGET=${JSON.stringify(target)}`,
       "--outfile", output], { stdio: "inherit" });
@@ -33,6 +35,19 @@ function run(command, args) {
   } else if (target.startsWith("darwin") && process.env.GITHUB_ACTIONS) {
     throw new Error("darwin standalone targets must be built on macOS so they can be re-signed.");
   }
+}
+// The same application as a standalone bundle: an update downloads this instead of the whole executable when the launcher is compatible.
+// It is identical for every target (the launcher supplies the target at run time), so it is written once; later targets reuse the file.
+{
+  const bundle = join("artifacts", "frely-app.js");
+  await new Promise((resolve, reject) => {
+    const child = spawn("bun", ["build", "src/index.ts", "--target=bun", "--minify", "--define", `FRELY_BUILD_VERSION=${JSON.stringify(metadata.version)}`, "--define", "FRELY_STANDALONE=true", "--outfile", bundle], { stdio: "inherit" });
+    child.once("error", reject);
+    child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`Application bundle failed: ${code}`)));
+  });
+  const bundleHash = createHash("sha256").update(await readFile(bundle)).digest("hex");
+  await writeFile(`${bundle}.sha256`, `${bundleHash}  frely-app.js\n`);
+  await writeFile(join("artifacts", "app-manifest.json"), `${JSON.stringify({ version: metadata.version, minRuntimeAbi: RUNTIME_ABI, sha256: bundleHash })}\n`);
 }
 const hash = createHash("sha256").update(await readFile(output)).digest("hex");
 await writeFile(`${output}.sha256`, `${hash}  ${filename}\n`);
