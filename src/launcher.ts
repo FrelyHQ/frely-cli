@@ -10,7 +10,9 @@ declare const FRELY_BUILD_TARGET: string | undefined;
 const info: RuntimeInfo = { abi: RUNTIME_ABI, target: typeof FRELY_BUILD_TARGET === "string" ? FRELY_BUILD_TARGET : undefined, entered: false };
 setRuntimeInfo(info);
 
-const overlay = process.env.FRELY_NO_APP_OVERLAY ? undefined : await selectOverlay(process.execPath, VERSION, RUNTIME_ABI).catch(() => undefined);
+// FRELY_APP_PATH runs one given bundle (an update tries a downloaded bundle this way before installing it); FRELY_NO_APP_OVERLAY ignores any.
+const explicit = process.env.FRELY_APP_PATH ? { path: process.env.FRELY_APP_PATH } : undefined;
+const overlay = explicit ?? (process.env.FRELY_NO_APP_OVERLAY ? undefined : await selectOverlay(process.execPath, VERSION, RUNTIME_ABI).catch(() => undefined));
 if (overlay) {
   try { await import(pathToFileURL(overlay.path).href); }
   catch (error) {

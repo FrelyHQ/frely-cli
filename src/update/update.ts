@@ -19,6 +19,8 @@ import { acquireMaintenance, MaintenanceBusyError } from "./maintenance.js";
 import { checkReleaseSignature } from "./release-signature.js";
 import { openRelease } from "./fetch-release.js";
 import { rankSources } from "./source-probe.js";
+import { prepareAppUpdate, probeBundle } from "./app-update.js";
+import { pruneOverlay } from "../app-overlay.js";
 import { requireLogin } from "../auth.js";
 import { isLoginFailure } from "../mcp-authorization.js";
 
@@ -206,8 +208,14 @@ export function runWindowsUpdate(command: string, pid = process.pid): void {
   child.unref();
 }
 
+/** Only the application bundle, when the installed runtime can run it; undefined means a full download is needed. */
+export function prepareApplication(installation: Installation, release: Release, signing?: { keys?: readonly string[]; required?: boolean }): Promise<PreparedUpdate | undefined> {
+  return prepareAppUpdate(installation, release, { fetchFile: download, gunzip: gunzipLimited, probe: probeBundle, ...(signing ? { signing } : {}) });
+}
+
 const defaults = { runWindowsUpdate, interactive: () => Boolean(process.stdin.isTTY && process.stderr.isTTY), assertLoginUsable, serviceWatchesInstallation, inspectInstallation, latestRelease, installedVersion, serviceStatus, serviceCommand, stopMcpService, startMcpService,
-  readDeviceBinding, readConnectionStatus, acquireMaintenance, prepareStandalone, installPackage, lockInstallation, pause };
+  readDeviceBinding, readConnectionStatus, acquireMaintenance, prepareStandalone,
+  prepareAppUpdate: prepareApplication, installPackage, lockInstallation, pause };
 export type UpdateDependencies = typeof defaults;
 
 /** Update in the calling terminal. Busy MCP callers fail before any service stop or package write. */
@@ -217,7 +225,11 @@ export async function update(write: (message: string) => void, dependencies: Upd
   const release = await d.latestRelease(installation);
   if (compareVersions(release.version, VERSION) <= 0) return { state: "current", message: `Frely ${VERSION} is up to date.` };
   const service = await d.serviceStatus();
-  if (installation.platform === "win32") {
+  // A compiled installation whose runtime can run the new application only needs that small bundle; anything else downloads the whole executable.
+  const appOnly = installation.method === "standalone" ? await d.prepareAppUpdate(installation, release).catch(() => undefined) : undefined;
+  let unlock: (() => Promise<void>) | undefined;
+  try {
+  if (installation.platform === "win32" && !appOnly) {
     const command = manualUpdateCommand(installation, release.version, service.active, (await currentInstance()).setupUrl);
     if (d.interactive()) {
       d.runWindowsUpdate(command);
@@ -225,21 +237,22 @@ export async function update(write: (message: string) => void, dependencies: Upd
     }
     return { state: "manual", message: `Update ${VERSION} → ${release.version}. Finish any running Frely tasks, then run this command in a local PowerShell terminal:\n\n${command}\n\nAfter installation, run frely doctor. No files or services were changed by frely self update.` };
   }
-  if (!["darwin", "linux"].includes(installation.platform)) throw new Error("This platform requires a manual update.");
+  if (!["darwin", "linux", "win32"].includes(installation.platform) || (installation.platform === "win32" && !appOnly)) throw new Error("This platform requires a manual update.");
   if (service.active) {
     const command = await d.serviceCommand();
     const entry = command?.[installation.method === "standalone" ? 0 : 1];
     if (!service.pid || !entry || await realpath(entry).catch(() => entry) !== installation.entry) throw new Error("The running service does not match this installation. Inspect frely doctor -v before updating.");
   }
   if (service.active) await d.assertLoginUsable();
-  const unlock = await d.lockInstallation(installation);
+  unlock = await d.lockInstallation(installation);
+  } catch (error) { await appOnly?.cleanup(); throw error; }
   let prepared: PreparedUpdate | undefined, releaseMaintenance: (() => void) | undefined;
   let attempted = false, stopped = false, preserveRecovery = false, deferredSwitch = false;
   try {
     write(`Updating Frely ${VERSION} → ${release.version} (${installation.method}).\n`);
-    prepared = installation.method === "standalone" ? await d.prepareStandalone(installation, release) : {
+    prepared = appOnly ?? (installation.method === "standalone" ? await d.prepareStandalone(installation, release) : {
       apply: () => d.installPackage(installation, release.version), restore: () => d.installPackage(installation, VERSION), cleanup: async () => {},
-    };
+    });
     // Prepare downloads before pausing admission. A command inside this MCP is itself busy and cannot stop its parent.
     if (service.active) {
       try { releaseMaintenance = await d.acquireMaintenance(service.pid!); }
@@ -260,6 +273,8 @@ export async function update(write: (message: string) => void, dependencies: Upd
     attempted = true;
     await prepared.apply();
     if (await d.installedVersion(installation) !== release.version) throw new Error("Installed executable did not report the target version.");
+    // A whole new executable carries its own application: bundles from before it must not outlive it.
+    if (!appOnly && installation.method === "standalone") await pruneOverlay(installation.entry).catch(() => {});
     attempted = false; // Installation verified. Service/network failures must not revert a working binary.
     if (deferredSwitch) return { state: "updated", message: `Frely ${release.version} is installed. The service is busy, so it switches to the new version once its tasks finish.` };
     if (stopped) {
@@ -299,6 +314,6 @@ export async function update(write: (message: string) => void, dependencies: Upd
     throw new Error(`${error instanceof Error ? error.message : "Update failed."}${recovery}`);
   } finally {
     releaseMaintenance?.();
-    try { if (!preserveRecovery) await prepared?.cleanup(); } finally { await unlock(); }
+    try { if (!preserveRecovery) await prepared?.cleanup(); } finally { await unlock!(); }
   }
 }

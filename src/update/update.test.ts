@@ -134,6 +134,7 @@ function fixture(active = true) {
     startMcpService: async () => { calls.push("start"); running = true; return d.serviceStatus(); },
     readDeviceBinding: async () => null, readConnectionStatus: async () => null,
     acquireMaintenance: async () => { calls.push("drain"); return () => { calls.push("resume"); }; },
+    prepareAppUpdate: async () => undefined,
     prepareStandalone: async () => ({ apply: async () => { calls.push("apply"); version = NEW; }, restore: async () => { calls.push("restore"); version = VERSION; }, cleanup: async () => { calls.push("cleanup"); } }),
     installPackage: async () => { throw new Error("not used"); },
     lockInstallation: async () => { calls.push("lock"); return async () => { calls.push("unlock"); }; },
@@ -151,6 +152,27 @@ test("update restores active service, preserves stopped service and does not mis
     assert.equal(calls.includes("restore"), false);
     assert.equal(calls.at(-1), "unlock");
   }
+});
+
+test("an application-only update replaces nothing else, and skips the full download", async () => {
+  const { d, calls } = fixture(true);
+  d.prepareAppUpdate = async () => ({ apply: async () => { calls.push("apply-app"); }, restore: async () => { calls.push("restore-app"); }, cleanup: async () => { calls.push("cleanup-app"); } });
+  d.prepareStandalone = async () => { throw new Error("the full download must not start"); };
+  d.installedVersion = async () => (calls.includes("apply-app") ? NEW : VERSION);
+  assert.equal((await update(() => {}, d)).state, "updated");
+  assert.deepEqual(calls.filter((call) => call.endsWith("-app")), ["apply-app", "cleanup-app"]);
+});
+
+test("on Windows an application-only update needs no installer; without one the installer command is still offered", async () => {
+  const win = { method: "standalone" as const, entry: "C:\\f\\frely.exe", platform: "win32" as const };
+  const withApp = fixture(false);
+  withApp.d.inspectInstallation = async () => win;
+  withApp.d.prepareAppUpdate = async () => ({ apply: async () => { withApp.calls.push("apply-app"); }, restore: async () => {}, cleanup: async () => {} });
+  withApp.d.installedVersion = async () => (withApp.calls.includes("apply-app") ? NEW : VERSION);
+  assert.equal((await update(() => {}, withApp.d)).state, "updated");
+  const without = fixture(false);
+  without.d.inspectInstallation = async () => win;
+  assert.equal((await update(() => {}, without.d)).state, "manual");
 });
 
 test("busy or mismatched service cancels before replacement or stop", async () => {

@@ -8,7 +8,8 @@ import { inspectInstallation, manualUpdateCommand, type Installation } from "./i
 import type { MaintenanceGate } from "./maintenance.js";
 import { compareVersions, latestRelease } from "./release.js";
 import { isFileInUse, stagePendingUpdate } from "./windows-pending.js";
-import { installedVersion, lockInstallation, prepareStandalone, removeStaleWindowsExecutables, type PreparedUpdate } from "./update.js";
+import { pruneOverlay } from "../app-overlay.js";
+import { installedVersion, lockInstallation, prepareStandalone, prepareApplication, removeStaleWindowsExecutables, type PreparedUpdate } from "./update.js";
 
 export type UpgradeOutcome = "current" | "busy" | "updated" | "pending_restart" | "manual" | "unsupported" | "failed";
 export interface UpgradeStatus { state: "idle" | "running" | UpgradeOutcome; target?: string; command?: string; at: string }
@@ -17,7 +18,7 @@ let status: UpgradeStatus = { state: "idle", at: new Date(0).toISOString() };
 /** What the web console shows next to the version number; reported with the device capabilities. */
 export const upgradeStatus = (): UpgradeStatus => status;
 
-const defaults = { stagePendingUpdate, inspectInstallation, latestRelease, installedVersion, prepareStandalone, lockInstallation, removeStaleWindowsExecutables };
+const defaults = { stagePendingUpdate, inspectInstallation, latestRelease, installedVersion, prepareAppUpdate: prepareApplication, prepareStandalone, lockInstallation, removeStaleWindowsExecutables };
 export type UpgradeDependencies = typeof defaults;
 
 /** Older versions had an automatic updater with a local switch; both are gone. Only deletes the leftover files. */
@@ -51,13 +52,17 @@ export class Upgrader {
       const unlock = await d.lockInstallation(installation);
       let prepared: PreparedUpdate | undefined;
       try {
-        prepared = await d.prepareStandalone(installation, release, undefined, undefined, undefined, { required: true, ...(this.options.signing ?? {}) });
+        const signing = { required: true, ...(this.options.signing ?? {}) };
+        // Only the application bundle when the installed runtime can run it; otherwise the whole executable.
+        const appOnly = await d.prepareAppUpdate(installation, release, signing).catch(() => undefined);
+        prepared = appOnly ?? await d.prepareStandalone(installation, release, undefined, undefined, undefined, signing);
         let paused = false;
         try { gate.pause(); paused = true; } catch { return set("busy", { target: release.version }); }
         if (!gate.idle) return set("busy", { target: release.version });
         try {
           await prepared.apply();
           if (await d.installedVersion(installation) !== release.version) throw new Error("Installed executable did not report the target version.");
+          if (!appOnly) await pruneOverlay(installation.entry).catch(() => {});
         } catch (error) {
           // Windows: the running executable is held. Keep the verified one; the next service start (a sign-in or a restart) finishes the swap.
           if (installation.platform === "win32" && prepared.verifiedFile && isFileInUse(error)) {
