@@ -14,6 +14,7 @@ function release(t) {
   const key = publicKey.export({ format: "der", type: "spki" }).toString("base64url");
   for (const asset of ["frely-linux-x64", "frely-windows-x64.exe"]) {
     writeFileSync(join(dir, `${asset}.gz`), "gz");
+    writeFileSync(join(dir, `${asset}.xz`), "xz");
     writeFileSync(join(dir, `${asset}.sha256`), `${createHash("sha256").update(asset).digest("hex")}  ${asset}\n`);
   }
   signArtifacts(dir, "1.2.3", privateKey.export({ format: "pem", type: "pkcs8" }));

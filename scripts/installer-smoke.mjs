@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -107,6 +107,19 @@ try {
     for (const file of [...files, `${asset}.sha256`]) await copyFile(join(releases, file), join(dir, file));
     await run(executable, args, { env: { ...env, FRELY_RELEASE_DIR: dir, FRELY_INSTALL_DIR: target }, timeout: 30000 });
     assert.equal(await hash(join(target, process.platform === "win32" ? "frely.exe" : "frely")), await hash(join("artifacts", asset)), name);
+  }
+  // With xz on the computer the .xz is used; a corrupt .xz falls back to the .gz; without xz (or FRELY_INSTALL_NO_XZ) the .gz is used.
+  if (process.platform !== "win32" && spawnSync("xz", ["--version"]).status === 0) {
+    const compressed = (await run("xz", ["-T0", "-6", "-c", join("artifacts", asset)], { encoding: "buffer", maxBuffer: 300 * 1024 * 1024 })).stdout;
+    for (const [name, xz, extra] of [["xz-only", compressed, {}], ["xz-corrupt", Buffer.from("not xz"), {}], ["xz-skipped", compressed, { FRELY_INSTALL_NO_XZ: "1" }]]) {
+      const dir = join(directory, name), target = join(directory, `bin-${name}`);
+      await mkdir(dir);
+      await copyFile(join(releases, `${asset}.sha256`), join(dir, `${asset}.sha256`));
+      await writeFile(join(dir, `${asset}.xz`), xz);
+      if (name !== "xz-only") await copyFile(join(releases, `${asset}.gz`), join(dir, `${asset}.gz`));
+      await run(executable, args, { env: { ...env, ...extra, FRELY_RELEASE_DIR: dir, FRELY_INSTALL_DIR: target }, timeout: 30000 });
+      assert.equal(await hash(join(target, "frely")), await hash(join("artifacts", asset)), name);
+    }
   }
   const corrupt = join(directory, "corrupt");
   await mkdir(corrupt);

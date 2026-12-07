@@ -25,8 +25,8 @@ const message = (version, asset, sha256) => Buffer.from(`frely.release.v1\n${ver
 /** Returns a list of problems; empty means every executable asset is checksummed and validly signed. */
 export function signatureProblems(dir, version, keys = trustedKeys()) {
   const files = readdirSync(dir);
-  // An executable asset is frely-<target>[.exe][.gz]; the checksum and signature belong to the decompressed executable.
-  const assets = [...new Set(files.filter((f) => /^frely-.+/u.test(f) && !/\.(sha256|sig)$/u.test(f)).map((f) => f.replace(/\.gz$/u, '')))];
+  // An executable asset is frely-<target>[.exe][.gz|.xz]; the checksum and signature belong to the decompressed executable.
+  const assets = [...new Set(files.filter((f) => /^frely-.+/u.test(f) && !/\.(sha256|sig)$/u.test(f)).map((f) => f.replace(/\.(?:gz|xz)$/u, '')))];
   if (assets.length === 0) return [`no frely-* assets found in ${dir}`];
   const problems = [];
   for (const asset of assets) {
