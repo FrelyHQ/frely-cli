@@ -175,11 +175,11 @@ export function linkSyncNotice(result: LinkSyncResult): string {
 }
 
 /** The background service's pass: once at start, then every `intervalMs` (default 10 minutes). Returns a stop function. */
-export function watchAgentLinks(input: { readonly log?: (message: string) => void; readonly intervalMs?: number; readonly home?: string } = {}): () => void {
+export function watchAgentLinks(input: { readonly log?: (message: string) => void; readonly intervalMs?: number; readonly home?: string; /** Runs after each link pass in the same loop (the Teams' required Skills). It must not throw. */ readonly then?: () => Promise<void> } = {}): () => void {
   const run = () => {
     void syncAgentLinks({ mode: "full", ...(input.home ? { home: input.home } : {}) }).then((result) => {
       if (result.added.length > 0) input.log?.(`agent_links.added ${result.added.length}`);
-    }, () => undefined);
+    }, () => undefined).then(() => input.then?.()).catch(() => undefined);
   };
   run();
   const timer = setInterval(run, input.intervalMs ?? 10 * 60_000);

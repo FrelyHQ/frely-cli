@@ -78,6 +78,8 @@ import { SKILL_HOSTS, type SkillHost, type SkillScope } from "./skill/managed.js
 import { CloudItemError, CloudToolError, installCloudItem, parseItemRef, trustCloudItem } from "./skill/cloud-item.js";
 import { installGithubItem } from "./skill/github-item.js";
 import { checkItemUpdates, updateCloudItem } from "./skill/item-update.js";
+import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js";
+import { requiredStatusOf } from "./skill/required-state.js";
 import { publishSkillFolder } from "./skill/publish.js";
 import { linkSyncNotice, syncAgentLinks } from "./skill/link-sync.js";
 import { runSealedScript } from "./skill/sealed-run.js";
@@ -375,9 +377,11 @@ async function main(): Promise<void> {
       if (!target || target.startsWith("-")) throw new KeyBudgetError("input_invalid", "Usage: frely item status (<username/name>|<folder>|--api-key-stdin [--relay <url>]) [--json]");
       const folders = await installedFoldersOf(target);
       if (folders !== null) {
-        const value = { kind: "item", installed: folders.length > 0, folders: folders.map((record) => ({ path: record.path, kind: record.kind, version: record.itemVersion ?? null })) };
+        const required = await requiredStatusOf(target, folders.map((record) => record.itemId));
+        const value = { kind: "item", installed: folders.length > 0, folders: folders.map((record) => ({ path: record.path, kind: record.kind, version: record.itemVersion ?? null })), ...(required ? { requiredBy: required } : {}) };
+        const requiredLine = required ? `Required by team ${required.teams.join(", ")} (v${required.version}${required.pinned ? ", locked" : ""}). ${required.reason}\n` : "";
         if (json) stdout.write(`${JSON.stringify(value)}\n`);
-        else stdout.write(folders.length === 0 ? "Not installed.\n" : folders.map((record) => `${record.kind}  v${record.itemVersion ?? "?"}  ${record.path}\n`).join(""));
+        else stdout.write((folders.length === 0 ? "Not installed.\n" : folders.map((record) => `${record.kind}  v${record.itemVersion ?? "?"}  ${record.path}\n`).join("")) + requiredLine);
         return;
       }
       const distributionId = await resolveAgentTarget(target, normalizeRelayUrl((await inspectAuth().catch(() => null))?.relayUrl));
@@ -454,6 +458,9 @@ async function main(): Promise<void> {
     if (args[1] === "update") {
       const folder = args[2] && !args[2].startsWith("-") ? args[2] : undefined;
       if (folder === undefined) {
+        // Skills a Team requires are installed and brought to the version it wants here too (the background service does it every 10 minutes); other items are only listed.
+        const required = await syncRequiredSkills({ call: callCloudTool }).catch(() => null);
+        if (required !== null) process.stderr.write(requiredSyncNotice(required));
         const statuses = await checkItemUpdates({ call: callCloudTool });
         if (args.includes("--json")) { stdout.write(`${JSON.stringify(statuses)}\n`); return; }
         if (statuses.length === 0) { stdout.write("No marketplace items installed.\n"); return; }
