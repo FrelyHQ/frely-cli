@@ -295,3 +295,4 @@ jobs:
           for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 linux-arm64-musl linux-x64-musl windows-arm64 windows-x64; do
             curl -fsS -X PUT "https://registry-direct.npmmirror.com/-/package/@frelyhq/cli-${target}/syncs" || true
           done
+          curl -fsS -X PUT "https://registry-direct.npmmirror.com/-/package/@frelyhq/cli-app/syncs" || true

@@ -15,6 +15,11 @@ export const NPM_REGISTRIES = ["https://registry.npmmirror.com", "https://regist
 export function platformPackage(asset = standaloneAsset()): string {
   return `@frelyhq/cli-${asset.replace(/^frely-/u, "").replace(/\.exe$/u, "")}`;
 }
+/** The application bundle as an npm package: the same file for every platform. */
+export const APP_PACKAGE = "@frelyhq/cli-app";
+export function appSources(version: string): ReleaseSource[] {
+  return NPM_REGISTRIES.map((registry) => ({ kind: "npm" as const, registry, tarballUrl: `${registry}/${APP_PACKAGE}/-/${APP_PACKAGE.split("/")[1]}-${version}.tgz` }));
+}
 export function releaseSources(version: string, asset = standaloneAsset()): ReleaseSource[] {
   const name = platformPackage(asset);
   return [
