@@ -286,6 +286,16 @@ export async function callCloudTool(name: string, input: Record<string, unknown>
 }
 
 /**
+ * One Cloud read on the login token alone. It never opens the FrelyMCP controller connection, so it can never ask the owner for an approval:
+ * a tool the reader cannot see fails. For work nobody is watching (the background service).
+ */
+export async function callCloudRead(name: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const reader = await openCloudReader();
+  try { return cloudToolResult(await reader.call(name, input), true); }
+  finally { await reader.close().catch(() => undefined); }
+}
+
+/**
  * Like callCloudTool, for a command that should not hand the owner's approval back to the caller: a write that needs approval prints the
  * link at once, then waits for the owner here (up to 30 minutes) and runs the call once when it is approved. Not approved in time: the same
  * ApprovalRequiredError, so the caller can exit with 3 and say what to run again.

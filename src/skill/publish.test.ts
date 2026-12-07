@@ -37,7 +37,7 @@ test("a folder without SKILL.md, a name, or with a symlink or oversized file is 
     await writeFile(join(folder, "SKILL.md"), "no frontmatter");
     await assert.rejects(packageSkillFolder(folder), /needs frontmatter with a name/u);
     await writeFile(join(folder, "SKILL.md"), "---\nname: demo\n---\n");
-    await writeFile(join(folder, "big.md"), "x".repeat(64 * 1024 + 1));
+    await writeFile(join(folder, "big.md"), "x".repeat(256 * 1024 + 1));
     await assert.rejects(packageSkillFolder(folder), (error: unknown) => error instanceof CloudItemError && /at most/u.test(error.message));
     await rm(join(folder, "big.md"));
     await symlink("/etc/hostname", join(folder, "link.md"));

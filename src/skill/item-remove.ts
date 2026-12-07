@@ -2,6 +2,7 @@ import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { unlinkSkill } from "./agent-links.js";
+import { dismissRequiredItems } from "./required-state.js";
 import { deleteInstall, listInstalls, readInstall, untouched, type InstallRecord } from "./registry.js";
 
 /** One folder `frely item install` wrote for a Skill, Prompt or remote MCP, and what `frely item remove` did with it. */
@@ -32,5 +33,7 @@ export async function removeInstalls(records: readonly InstallRecord[], home = h
     await deleteInstall(record.path, home);
     out.push({ path: record.path, state: clean ? "removed" : "kept" });
   }
+  // A Skill the Teams require stays off once the person removed it, until they install it again.
+  await dismissRequiredItems(records.map((record) => record.itemId), home).catch(() => undefined);
   return out;
 }

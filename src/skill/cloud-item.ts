@@ -1,3 +1,4 @@
+import { undismissRequiredItem } from "./required-state.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
@@ -154,6 +155,8 @@ export async function installCloudItem(input: {
   // A passing scan is bound to this version's files on the server, so the local review is already done.
   const scanned = manifest.kind === "skill" && manifest.scanned;
   if (scanned) await writeInstall({ ...written, trustedDigest: filesDigest(written.files) }, home);
+  // Installing a Skill the person had removed from the Teams' required list brings it back under the sync.
+  await undismissRequiredItem(manifest.id, home).catch(() => undefined);
   return Object.freeze({
     id: manifest.id, kind: manifest.kind, name: manifest.displayName, version: manifest.version,
     path: target, files: files.length, premium, hasScripts: manifest.hasScripts, sealedScripts: placed.sealed, needsReview: manifest.kind === "skill" && !scanned, scanned, links: linkOutcomes,

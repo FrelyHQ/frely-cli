@@ -4,8 +4,11 @@ import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { CloudItemError, type CloudToolCaller } from "./cloud-item.js";
 
-/** The zero-cost Creator tier's limits (relay `CLOUD_SKILL_FREE_LIMITS`); checked here so a package fails before it is uploaded. */
-export const PUBLISH_LIMITS = Object.freeze({ maxFiles: 64, maxFileBytes: 64 * 1024, maxTotalBytes: 128 * 1024, maxZipBytes: 256 * 1024 });
+/**
+ * What an unlisted Skill may be (relay `CLOUD_SKILL_PRIVATE_LIMITS`); checked here so a package fails before it is uploaded. A Skill that is
+ * opened to the profile, a Team or everyone must fit 64 files, 64 KiB per file, 128 KiB in total and 256 KiB zipped: the server decides, and its message is shown as it is.
+ */
+export const PUBLISH_LIMITS = Object.freeze({ maxFiles: 256, maxFileBytes: 256 * 1024, maxTotalBytes: 1024 * 1024, maxZipBytes: 1024 * 1024 });
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/u;
 /** Never part of a published Skill: project configuration, caches and dependency trees stay on the author's computer. */
 const EXCLUDED_NAMES = new Set(["skills-config", "node_modules", "__MACOSX"]);
