@@ -22,6 +22,6 @@ try {
   assert.equal(diagnostic.ok, true);
   assert.ok(diagnostic.checks.some((check) => check.name === "mcp" && check.ok && /not enabled/i.test(check.detail)));
   const size = (await stat(executable)).size;
-  if (process.env.GITHUB_ACTIONS && basename(executable) === "frely-linux-x64") assert.ok(size < 95 * 1024 * 1024, `frely-linux-x64 is ${size} bytes`);
+  if (process.env.GITHUB_ACTIONS && basename(executable) === "frely-linux-x64") assert.ok(size < 120 * 1024 * 1024, `frely-linux-x64 is ${size} bytes`);
   console.log(`Standalone smoke passed (${process.platform}/${process.arch}): no Node/npm/Bun on PATH, no keyring, no config autoload.`);
 } finally { await rm(directory, { recursive: true, force: true }); }

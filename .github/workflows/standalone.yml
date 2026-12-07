@@ -30,7 +30,7 @@ jobs:
       - name: Use the pinned Bun on the runner, else download it
         uses: ./.github/actions/pinned-bun
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
       - name: Install without dependency lifecycle scripts
         run: npm ci --ignore-scripts
 
