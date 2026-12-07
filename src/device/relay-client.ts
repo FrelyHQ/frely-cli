@@ -11,7 +11,8 @@ import { McpLease } from "../runtime/mcp-lease.js";
 import WebSocket, { type RawData } from "ws";
 import { observeApprovals, setObserveIdentity } from "../trust/observe.js";
 import { connectionGrant, directConnectionGrant, ensureDevice, refreshAccountTrust, storedDevice, type ConnectionGrant } from "./control.js";
-import { nextDeviceTransportKind, selectDeviceTransport, type DeviceTransportGrant, type DeviceTransportKind } from "./transport.js";
+import { nextDeviceTransportKey, selectDeviceTransport, transportKey, type DeviceTransportGrant } from "./transport.js";
+import { ENTRY_FAST_FAIL_MS, EntryRecovery, EntrySwitch, EntryTracker, handshakeTimeoutFor, probeEntry } from "./entries.js";
 import { connectionReporter, type ConnectionEvent } from "./connection-status.js";
 import { randomBytes } from "node:crypto";
 import {
@@ -217,7 +218,14 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
   let delayMs = 1000;
   let connectedAt: number | undefined;
   let restartSince: number | undefined;
-  let preferredTransport: DeviceTransportKind | undefined;
+  // A key from transportKey(): the entry to try next after one failed. Undefined starts from the best entry not known to be down.
+  let preferredTransport: string | undefined;
+  // Public entries (dmit-la first, the direct address last) that failed lately, and the request that moves a live connection back once one recovers.
+  const entryTracker = new EntryTracker();
+  const entrySwitch = new EntrySwitch();
+  let liveKey: string | undefined;
+  let pendingKey: string | undefined;
+  let recovery: EntryRecovery | undefined;
   // MCP commands that outlive a connection keep their session and lease here until they finish.
   const carry = createRelayCarry();
   let held: HeldMcp | undefined;
@@ -235,6 +243,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
       let selectedTransport: DeviceTransportGrant | undefined;
       let transports: readonly DeviceTransportGrant[] = [];
       let retryWithoutDelay = false;
+      let iterationConnectedAt: number | undefined;
       // Ends this connection alone, so the loop builds a new lease (the login came back after it had expired).
       const turn = new AbortController();
       try {
@@ -294,10 +303,13 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
         if (carryAuthorization !== authorization?.grant.id) { carry.outbox.clear(); carry.unacked.clear(); carry.unpinged.clear(); carryAuthorization = authorization?.grant.id; }
         const grant = await obtainGrant(device, authorization, lease, options.workspace, log, turn);
         transports = grant.transports;
-        selectedTransport = selectDeviceTransport(transports, preferredTransport);
-        const isFallback = preferredTransport !== undefined && selectedTransport.kind === preferredTransport;
+        selectedTransport = selectDeviceTransport(transports, preferredTransport ?? entryTracker.pick(transports));
+        const selectedKey = transportKey(selectedTransport);
+        liveKey = selectedKey; pendingKey = undefined;
+        const isFallback = preferredTransport !== undefined && selectedKey === preferredTransport;
+        const label = selectedTransport.entry ? `${selectedTransport.kind}.${selectedTransport.entry}` : selectedTransport.kind;
         reporter.report({ type: "connecting", mcpEnabled: Boolean(authorization), authorizationId: authorization?.grant.id, transport: selectedTransport.kind });
-        diagnostic(log, isFallback ? `relay.transport_selected_fallback.${selectedTransport.kind}` : `relay.transport_selected.${selectedTransport.kind}`);
+        diagnostic(log, isFallback ? `relay.transport_selected_fallback.${label}` : `relay.transport_selected.${label}`);
         await serveConnection(
           selectedTransport.websocketUrl,
           selectedTransport.accessToken,
@@ -307,17 +319,39 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
           AbortSignal.any([options.signal, turn.signal]),
           log,
           (event) => {
-            if (event.type === "connected") { connectedAt = Date.now(); restartSince = undefined; watchdog?.connected(); }
-            if (event.type === "disconnected") watchdog?.disconnected();
+            if (event.type === "connected") {
+              connectedAt = Date.now(); iterationConnectedAt = connectedAt; restartSince = undefined; watchdog?.connected();
+              // A moved connection is on the new entry from here; a better entry that is down is probed until it is back.
+              if (pendingKey !== undefined) { liveKey = pendingKey; pendingKey = undefined; }
+              recovery?.stop();
+              recovery = liveKey !== undefined ? new EntryRecovery({
+                transports, currentKey: liveKey, tracker: entryTracker, probe: (url) => probeEntry(url),
+                onRecovered: (key) => { diagnostic(log, `relay.entry_recovered.${key}`); entrySwitch.request(key); },
+              }) : undefined;
+              recovery?.start();
+            }
+            if (event.type === "disconnected") { watchdog?.disconnected(); recovery?.stop(); }
             reporter.report(event);
           },
           maintenance,
           options.capabilities,
           carry,
-          async () => {
+          async (targetKey) => {
             const next = await obtainGrant(device, authorization, lease, options.workspace, log, turn);
-            const transport = selectDeviceTransport(next.transports, selectedTransport?.kind);
-            return { websocketUrl: transport.websocketUrl, accessToken: transport.accessToken };
+            const transport = selectDeviceTransport(next.transports, targetKey ?? liveKey);
+            transports = next.transports;
+            const key = transportKey(transport);
+            pendingKey = key;
+            const handshakeTimeoutMs = handshakeTimeoutFor(next.transports, key);
+            return { websocketUrl: transport.websocketUrl, accessToken: transport.accessToken, key, ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}) };
+          },
+          false,
+          undefined,
+          {
+            key: selectedKey,
+            ...(handshakeTimeoutFor(transports, selectedKey) !== undefined ? { handshakeTimeoutMs: handshakeTimeoutFor(transports, selectedKey)! } : {}),
+            switch: entrySwitch,
+            onMigrateFailed: (key) => { pendingKey = undefined; entryTracker.markDown(key); diagnostic(log, `relay.entry_move_failed.${key}`); recovery?.start(); },
           },
         );
         preferredTransport = undefined;
@@ -335,8 +369,11 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
           }
           break;
         }
+        recovery?.stop();
+        // An entry that failed before it held for long is skipped by the next attempts, until a probe shows it is back.
+        if (selectedTransport?.entry && (iterationConnectedAt === undefined || Date.now() - iterationConnectedAt < ENTRY_FAST_FAIL_MS) && liveKey !== undefined) entryTracker.markDown(liveKey);
         if (selectedTransport && isTransportFallbackEligible(error)) {
-          const fallback = nextDeviceTransportKind(transports, selectedTransport.kind);
+          const fallback = nextDeviceTransportKey(transports, liveKey ?? transportKey(selectedTransport));
           if (fallback) {
             preferredTransport = fallback;
             retryWithoutDelay = true;
@@ -466,6 +503,17 @@ export function nextReconnectDelay(
   return { delayMs: Math.round(state.backoffMs * (1 - BACKOFF_JITTER + random() * 2 * BACKOFF_JITTER)), backoffMs: Math.min(state.backoffMs * 2, MAX_BACKOFF_MS) };
 }
 
+export interface ServeEntry {
+  /** The {@link transportKey} of the address this connection opened. */
+  key?: string;
+  /** Handshake limit for this address; short while another entry is behind it. */
+  handshakeTimeoutMs?: number;
+  /** A request here moves a live connection to that entry with the same zero-drop migration a relay restart uses. */
+  switch?: EntrySwitch;
+  /** The replacement for a requested move could not be opened; the old connection keeps serving. */
+  onMigrateFailed?: (targetKey: string) => void;
+}
+
 export async function serveConnection(
   websocketUrl: string,
   accessToken: string,
@@ -479,10 +527,12 @@ export async function serveConnection(
   capabilities?: () => Record<string, unknown> | Promise<Record<string, unknown>> | undefined,
   carry: RelayCarry = createRelayCarry(),
   /** Credentials for the connection a `migrate` frame asks for; defaults to the ones this connection used. */
-  migrateGrant: () => Promise<{ websocketUrl: string; accessToken: string }> = async () => ({ websocketUrl, accessToken }),
+  migrateGrant: (targetKey?: string) => Promise<{ websocketUrl: string; accessToken: string; key?: string; handshakeTimeoutMs?: number }> = async () => ({ websocketUrl, accessToken }),
   /** Internal: this connection is the replacement of a migrating one; it takes over once its capability report is out. */
   migrating = false,
   onReady?: () => void,
+  /** Which public entry this connection is on, and how the loop can move it to another one (see entries.ts). */
+  entry?: ServeEntry,
 ): Promise<void> {
   if (signal.aborted) return;
   // The lease this connection serves under, as this computer sees it: the web compares it with its own record.
@@ -499,7 +549,7 @@ export async function serveConnection(
       headers: { authorization: `Bearer ${accessToken}`, "x-frely-device-id": deviceId },
       maxPayload: DEVICE_RELAY_MAX_FRAME_BYTES,
       perMessageDeflate: false,
-      handshakeTimeout: 15_000,
+      handshakeTimeout: entry?.handshakeTimeoutMs ?? 15_000,
     });
     // Do not switch while completed responses are still buffered for the relay.
     const unregisterOutput = maintenance?.registerProcesses(() => socket.bufferedAmount);
@@ -550,14 +600,19 @@ export async function serveConnection(
     };
     let migrationStartedAt = 0;
     const ownInflight = () => { let count = 0; for (const item of inflight.values()) if (item.socket === socket) count++; return count; };
-    const migrate = () => {
+    const migrate = (targetKey?: string) => {
       if (migration) return;
       migrationStartedAt = Date.now();
       let ready: () => void = () => undefined;
       const started = new Promise<void>((resolve) => { ready = resolve; });
       migration = (async () => {
-        const next = await migrateGrant();
-        await serveConnection(next.websocketUrl, next.accessToken, deviceId, session, lease, signal, log, report, maintenance, reported, carry, migrateGrant, true, ready);
+        const next = await migrateGrant(targetKey);
+        await serveConnection(next.websocketUrl, next.accessToken, deviceId, session, lease, signal, log, report, maintenance, reported, carry, migrateGrant, true, ready, {
+          ...(next.key !== undefined ? { key: next.key } : {}),
+          ...(next.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: next.handshakeTimeoutMs } : {}),
+          ...(entry?.switch ? { switch: entry.switch } : {}),
+          ...(entry?.onMigrateFailed ? { onMigrateFailed: entry.onMigrateFailed } : {}),
+        });
       })();
       const current = migration;
       void started.then(() => {
@@ -572,6 +627,7 @@ export async function serveConnection(
         if (migrationReady) { finish(error); return; }
         // The replacement never came up: keep serving here; the old relay closes with 1012 later and the usual retry applies.
         diagnostic(log, "relay.migrate_failed", { durationMs: Date.now() - migrationStartedAt }, error);
+        if (targetKey !== undefined) entry?.onMigrateFailed?.(targetKey);
         if (migration === current) migration = undefined;
       });
     };
@@ -601,6 +657,7 @@ export async function serveConnection(
       clearInterval(capabilityTimer);
       if (drainTimer) clearInterval(drainTimer);
       if (capTimer) clearTimeout(capTimer);
+      unsubscribeSwitch?.();
       if (carry.socket === socket) carry.socket = undefined;
       // MCP commands keep running when only the connection dropped (same lease, not stopping); their results go out on the next one.
       const keepMcp = !signal.aborted && session !== null && lease !== null && !lease.controller.signal.aborted;
@@ -630,7 +687,11 @@ export async function serveConnection(
     // The relay learns at once why this computer stopped, instead of at the next periodic report.
     const onLeaseAbort = () => { report({ type: "mcp_disabled" }); void sendCapabilities(socket, capabilities); };
     lease?.controller.signal.addEventListener("abort", onLeaseAbort, { once: true });
+    // The loop asks for a move (an entry that was down is back): only a connection that is up, not already moving, and not on that entry acts.
+    let active = false;
+    const unsubscribeSwitch = entry?.switch?.subscribe((key) => { if (active && !finished && !migration && key !== entry.key) migrate(key); });
     const opened = () => {
+      active = true;
       carry.socket = socket;
       flushOutbox(carry, socket, log);
       diagnostic(log, "relay.connected");

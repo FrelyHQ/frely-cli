@@ -159,9 +159,11 @@ export async function connectionGrant(binding?: DeviceBinding, mcp?: { authoriza
 }
 
 
-function parseConnectionTransports(record: Record<string, unknown>): readonly DeviceTransportGrant[] {
+export function parseConnectionTransports(record: Record<string, unknown>): readonly DeviceTransportGrant[] {
   const topLevelExpiresAt = optionalExpiry(record.expiresAt);
   const raw = record.transports;
+  const entries = parseEntries(record, topLevelExpiresAt);
+  if (raw === undefined && entries) return entries;
   if (raw !== undefined) {
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > 8) throw new Error("Frely Relay returned invalid Device transports.");
     const transports: DeviceTransportGrant[] = [];
@@ -187,6 +189,30 @@ function parseConnectionTransports(record: Record<string, unknown>): readonly De
     accessToken: requiredString(record, "accessToken", 8192),
     expiresAt: requiredExpiry(record.expiresAt),
   }];
+}
+
+/**
+ * The relay's ordered public entries (`entries`, same access token on each). Each is one try in the order given; the relay puts its own
+ * direct address last. An entry with an unusable URL is skipped, and a list with nothing usable is ignored so the top-level address still works.
+ */
+function parseEntries(record: Record<string, unknown>, topLevelExpiresAt: string | undefined): readonly DeviceTransportGrant[] | undefined {
+  const raw = record.entries;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 4) return undefined;
+  const accessToken = requiredString(record, "accessToken", 8192);
+  const expiresAt = requiredExpiry(record.expiresAt, topLevelExpiresAt);
+  const seen = new Set<string>();
+  const list: DeviceTransportGrant[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const candidate = value as Record<string, unknown>;
+    const id = candidate.id;
+    if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,31}$/u.test(id) || seen.has(id)) continue;
+    let websocketUrl: string;
+    try { websocketUrl = validateWebSocketUrl(requiredString(candidate, "websocketUrl", 4096)); } catch { continue; }
+    seen.add(id);
+    list.push({ kind: "relay", entry: id, websocketUrl, accessToken, expiresAt });
+  }
+  return list.length > 0 ? list : undefined;
 }
 
 function optionalExpiry(value: unknown): string | undefined {
