@@ -45,6 +45,13 @@ test("arguments: a port, hours up to 24, and the flags", () => {
   for (const bad of [[], ["0"], ["70000"], ["abc"], ["3000", "4000"], ["3000", "--ttl", "25"], ["3000", "--unknown"], ["3000", "--yes"]]) assert.throws(() => parseShareArguments(bad));
 });
 
+test("arguments: --visibility chooses who may open a web share, and anything else is refused", () => {
+  assert.deepEqual(parseShareArguments(["3000", "--visibility", "team"]), { port: 3000, folderVisibility: "team", rewriteHost: false, json: false });
+  assert.deepEqual(parseShareArguments(["3000", "--visibility=link"]), { port: 3000, folderVisibility: "link", rewriteHost: false, json: false });
+  assert.throws(() => parseShareArguments(["3000", "--visibility", "everyone"]), /--visibility must be/u);
+  assert.throws(() => parseShareArguments(["3000", "--visibility"]), /--visibility must be/u);
+});
+
 test("nothing listening is an error before anything is created", async () => {
   const closed = fixture({ probe: false });
   await assert.rejects(runShare({ port: 3000 }, closed.deps), /Nothing is listening on 127\.0\.0\.1:3000/u);

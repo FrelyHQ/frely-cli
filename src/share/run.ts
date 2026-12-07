@@ -82,6 +82,7 @@ export interface ShareDeps {
   readonly readyMs?: number;
 }
 
+const VISIBILITY_ERROR = "--visibility must be self (only you), team (your Teams) or link (anyone, no sign-in; works only if the platform allows public shares).";
 const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_FAILURES = 3;
 const MIB = 1024 * 1024;
@@ -101,7 +102,7 @@ export function parseFolderShareArguments(args: readonly string[]): ShareOptions
     } else if (arg === "--visibility" || arg.startsWith("--visibility=")) {
       const value = (arg === "--visibility" ? args[++i] : arg.slice("--visibility=".length)) ?? "";
       const found = FOLDER_VISIBILITIES.find((candidate) => candidate === value);
-      if (!found) throw new Error("--visibility must be self (only you), team (your Teams) or link (anyone with the address).");
+      if (!found) throw new Error(VISIBILITY_ERROR);
       folderVisibility = found;
     } else if (arg === "--json") json = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.\n${folderShareUsage()}`);
@@ -117,7 +118,7 @@ export function folderShareUsage(): string {
 }
 
 export function parseShareArguments(args: readonly string[]): ShareOptions {
-  let port: number | undefined, ttlHours: number | undefined;
+  let port: number | undefined, ttlHours: number | undefined, folderVisibility: FolderVisibility | undefined;
   let rewriteHost = false, json = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -125,6 +126,11 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
       const value = arg === "--ttl" ? args[++i] : arg.slice("--ttl=".length);
       ttlHours = Number(value);
       if (!value || !Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24) throw new Error("--ttl must be a number of hours from 0.02 to 24.");
+    } else if (arg === "--visibility" || arg.startsWith("--visibility=")) {
+      const value = (arg === "--visibility" ? args[++i] : arg.slice("--visibility=".length)) ?? "";
+      const found = FOLDER_VISIBILITIES.find((candidate) => candidate === value);
+      if (!found) throw new Error(VISIBILITY_ERROR);
+      folderVisibility = found;
     } else if (arg === "--rewrite-host") rewriteHost = true;
     else if (arg === "--json") json = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.\n${shareUsage()}`);
@@ -134,11 +140,11 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
     } else throw new Error(`Usage: ${shareUsage()}`);
   }
   if (port === undefined) throw new Error(`Usage: ${shareUsage()}`);
-  return { port, ...(ttlHours !== undefined ? { ttlHours } : {}), rewriteHost, json };
+  return { port, ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), rewriteHost, json };
 }
 
 export function shareUsage(): string {
-  return "frely service share --type http --port <n> [--ttl <hours>] [--rewrite-host] [--json]";
+  return "frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--json]";
 }
 
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
@@ -154,7 +160,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder", folderPath: folderServer!.root } : {}), ...(options.folderVisibility !== undefined ? { folderVisibility: options.folderVisibility } : {}) });
+    grant = await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder", folderPath: folderServer!.root } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
   } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
   interface Tunnel { grant: ShareGrant; gateway: Awaited<ReturnType<typeof startGateway>>; frpc: FrpcProcess; directory: string; configTimer: ReturnType<typeof setTimeout> }
   let current: Tunnel | undefined;
@@ -227,8 +233,9 @@ function announce(grant: ShareGrant, options: ShareOptions, write: (text: string
   if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.folder?.expiresAt ?? grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
   write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.url}\n`);
   write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.folder?.expiresAt ?? grant.expiresAt}.\n`);
-  const who: Record<string, string> = { self: "Only you", team: "Members of your Teams", link: "Anyone who has the address" };
-  write(grant.folder ? `${who[grant.folder.visibility] ?? who.self} can open it, and only while this command keeps running and the computer is online. Press Ctrl+C to stop.\n` : "Anyone with the link can open it. Press Ctrl+C to stop.\n");
+  const who: Record<string, string> = { self: "Only you", team: "Members of your Teams", users: "The users named for it", link: "Anyone who has the address" };
+  const visibility = grant.folder?.visibility ?? grant.share?.visibility ?? "self";
+  write(`${who[visibility] ?? who.self} can open it${visibility === "link" ? "" : ", after signing in to Frely"}, and only while this command keeps running and the computer is online. Press Ctrl+C to stop.\n`);
 }
 
 export function probeLoopback(port: number): Promise<boolean> {

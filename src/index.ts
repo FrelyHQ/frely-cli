@@ -857,7 +857,7 @@ async function main(): Promise<void> {
       if (share) await unshareTask(share.name);
     }
     if (action === undefined || action === "help" || action === "--help") {
-      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--rewrite-host] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
+      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
       return;
     }
     const controller = new AbortController();
