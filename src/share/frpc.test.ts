@@ -74,6 +74,8 @@ test("the frpc config has one http proxy on loopback, TLS, the session token and
 });
 
 test("a malformed or hostile share session is refused before anything is written", () => {
+  assert.deepEqual(parseShareGrant({ ...grantValue(), share: { code: "x", url: "https://a.b/", visibility: "team" } }).share, { visibility: "team" });
+  assert.equal(parseShareGrant(grantValue()).share, undefined);
   const bad = (change: (value: ReturnType<typeof grantValue>) => void) => { const value = grantValue(); change(value); assert.throws(() => parseShareGrant(value), /invalid share session/u); };
   bad((v) => { v.frpc.serverAddr = "evil.example\nlocalIP = \"10.0.0.1\""; });
   bad((v) => { v.frpc.token = "frs_\"\nplugin"; });

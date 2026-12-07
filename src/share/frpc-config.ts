@@ -7,6 +7,8 @@ export interface ShareGrant {
   readonly bandwidthBytesPerSecond: number;
   readonly remainingBytes: number;
   /** Set for a folder share: the `/f/<code>` link people open it through. The raw share address is not a way in. */
+  /** Set for a web-page share: who may open it (after signing in to Frely). */
+  readonly share?: { readonly visibility: string };
   readonly folder?: { readonly code: string; readonly url: string; readonly visibility: string; /** When the link itself ends; later than `expiresAt` for a link that lasts days. */ readonly expiresAt?: string };
   readonly frpc: {
     readonly serverAddr: string;
@@ -44,7 +46,9 @@ export function parseShareGrant(value: unknown): ShareGrant {
     try { if (new URL(f.url).protocol !== "https:") return fail(); } catch { return fail(); }
     folder = { code: f.code, url: f.url, visibility: f.visibility, ...(typeof f.expiresAt === "string" && !Number.isNaN(Date.parse(f.expiresAt)) ? { expiresAt: f.expiresAt } : {}) };
   }
-  return { id: grant.id, url: grant.url, expiresAt: grant.expiresAt, node: grant.node, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes, ...(folder ? { folder } : {}), frpc: { serverAddr, serverPort, user, token, proxyName, subdomain } };
+  const shareInfo = grant.share as Record<string, unknown> | null | undefined;
+  const share = shareInfo && typeof shareInfo.visibility === "string" ? { visibility: shareInfo.visibility } : undefined;
+  return { id: grant.id, url: grant.url, expiresAt: grant.expiresAt, node: grant.node, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes, ...(folder ? { folder } : {}), ...(share ? { share } : {}), frpc: { serverAddr, serverPort, user, token, proxyName, subdomain } };
 }
 
 /**
