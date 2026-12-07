@@ -220,9 +220,13 @@ jobs:
             [[ "$target" == windows-* ]] && suffix=".exe"
             name="frely-${target}${suffix}"
             gzip -9 -n -c "artifacts/${name}" > "github-assets/${name}.gz"
+            # xz is about a fifth smaller than gzip; install.sh uses it where xz exists and older installers keep reading the gzip.
+            xz -T0 -6 -c "artifacts/${name}" > "github-assets/${name}.xz"
             expected="$(awk 'NR == 1 { print $1 }' "artifacts/${name}.sha256")"
-            actual="$(gunzip -c "github-assets/${name}.gz" | sha256sum | awk '{print $1}')"
-            test "$expected" = "$actual" || { echo "${name}.gz does not decompress to the checksummed executable" >&2; exit 1; }
+            for extension in gz xz; do
+              actual="$(case "$extension" in gz) gunzip -c "github-assets/${name}.gz" ;; xz) xz -dc "github-assets/${name}.xz" ;; esac | sha256sum | awk '{print $1}')"
+              test "$expected" = "$actual" || { echo "${name}.${extension} does not decompress to the checksummed executable" >&2; exit 1; }
+            done
             cp "artifacts/${name}.sha256" "github-assets/"
             if [[ -f "artifacts/${name}.sha256.sig" ]]; then cp "artifacts/${name}.sha256.sig" "github-assets/"; fi
           done
@@ -233,7 +237,7 @@ jobs:
           cp artifacts/frely-app.js.sha256 artifacts/frely-app.js.sha256.sig artifacts/app-manifest.json github-assets/
           cp install.sh install.ps1 start.sh start.ps1 github-assets/
           find github-assets -maxdepth 1 -type f -print | sort
-          if find github-assets -maxdepth 1 -type f -name 'frely-*' ! -name '*.gz' ! -name '*.sha256' ! -name '*.sig' | grep .; then
+          if find github-assets -maxdepth 1 -type f -name 'frely-*' ! -name '*.gz' ! -name '*.xz' ! -name '*.sha256' ! -name '*.sig' | grep .; then
             echo "A raw executable must not be uploaded to the GitHub Release." >&2; exit 1
           fi
 

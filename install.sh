@@ -67,13 +67,20 @@ verify() {
   else fail "A system SHA-256 verifier is required."; fi
   [ "$actual" = "$expected" ]
 }
-# GitHub carries each executable gzip-compressed (<asset>.gz); the .sha256 beside it is the checksum of the decompressed file.
+# GitHub carries each executable compressed, and the .sha256 beside it is the checksum of the decompressed file. <asset>.xz is about a
+# fifth smaller than <asset>.gz and is used when this computer has xz; if it is missing, unreadable or fails the checksum, the .gz is used.
 # Releases published before gzip assets existed have only the plain executable, so a missing .gz falls back to it.
+have_xz() { [ -z "${FRELY_INSTALL_NO_XZ:-}" ] && command -v xz >/dev/null 2>&1; }
 from_github() {
   if [ "$version" = latest ]; then base="$github/latest/download"; else base="$github/download/v${version#v}"; fi
   fetch "$base/$asset.sha256" "$stage/$asset.sha256" || return 1
+  # Cap the decompressed size (200 MB); a truncated file fails the checksum below.
+  if have_xz && fetch "$base/$asset.xz" "$stage/$asset.xz"; then
+    xz -dc "$stage/$asset.xz" 2>/dev/null | head -c 209715200 > "$stage/$asset"; rm -f "$stage/$asset.xz"
+    verify "$stage/$asset" "$stage/$asset.sha256" && return 0
+    rm -f "$stage/$asset"
+  fi
   if fetch "$base/$asset.gz" "$stage/$asset.gz"; then
-    # Cap the decompressed size (200 MB); a truncated file fails the checksum below.
     gzip -dc "$stage/$asset.gz" | head -c 209715200 > "$stage/$asset"; rm -f "$stage/$asset.gz"
   else
     fetch "$base/$asset" "$stage/$asset" || return 1
@@ -107,7 +114,8 @@ probe_speed() { # probe_speed "<bytes> <speed>" -> integer speed, 0 when nothing
 }
 probe_github() {
   if [ "$version" = latest ]; then base="$github/latest/download"; else base="$github/download/v${version#v}"; fi
-  probe_speed "$(probe_one "$base/$asset.gz")" > "$stage/probe.github"
+  if have_xz; then compressed=xz; else compressed=gz; fi
+  probe_speed "$(probe_one "$base/$asset.$compressed")" > "$stage/probe.github"
 }
 probe_npmmirror() {
   registry=https://registry.npmmirror.com wanted="${version#v}" started="$(date +%s)"
@@ -139,7 +147,7 @@ for source in $sources; do
     *) fail "Unknown install source: $source (use github, npmmirror, npmjs)." ;;
   esac
   [ -z "$downloaded" ] || break
-  rm -rf "$stage/$asset" "$stage/$asset.gz" "$stage/$asset.sha256" "$stage/npm" "$stage/package.tgz" "$stage/meta.json"
+  rm -rf "$stage/$asset" "$stage/$asset.gz" "$stage/$asset.xz" "$stage/$asset.sha256" "$stage/npm" "$stage/package.tgz" "$stage/meta.json"
   note 'Frely: %s unavailable or failed verification; trying the next source.\n' "$source"
 done
 [ -n "$downloaded" ] || fail "No source supplied a verified release (checksum mismatch or no connection); installation was not changed."
