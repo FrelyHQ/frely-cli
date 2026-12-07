@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createServer, type Socket } from "node:net";
 import { WebSocketServer } from "ws";
 import type WebSocket from "ws";
-import { parseConnectionTransports } from "./control.js";
+import { parseConnectionTransports, parseEntryAddress } from "./control.js";
+import { createServer as createHttpServer } from "node:http";
 import { ENTRY_HANDSHAKE_MS, ENTRY_RECOVERY_PROBES, EntryRecovery, EntrySwitch, EntryTracker, handshakeTimeoutFor, probeEntry } from "./entries.js";
 import { nextDeviceTransportKey, selectDeviceTransport, transportKey, type DeviceTransportGrant } from "./transport.js";
 import { DEVICE_RELAY_PROTOCOL } from "./protocol.js";
@@ -163,4 +164,47 @@ test("if the entry that came back cannot be opened, the old connection keeps ser
     assert.deepEqual(failed, ["relay:dmit-la"]);
     assert.equal(direct.peers[0]!.closed, undefined);
   } finally { abort.abort(); await done.catch(() => undefined); await direct.close(); }
+});
+
+test("an entry address is parsed; a malformed one drops that entry only", () => {
+  const parsed = parseConnectionTransports({
+    websocketUrl: "wss://direct.example.invalid/device-relay/ws", accessToken: "tok", expiresAt: "2099-01-01T00:00:00.000Z",
+    entries: [
+      { id: "dmit-la", websocketUrl: "wss://direct.example.invalid/device-relay/ws", address: "203.0.113.7:8443" },
+      { id: "broken", websocketUrl: "wss://direct.example.invalid/device-relay/ws", address: "203.0.113.7" },
+      { id: "ctb-eu", websocketUrl: "wss://direct.example.invalid/device-relay/ws" },
+    ],
+  });
+  assert.deepEqual(parsed.map((transport) => [transportKey(transport), transport.address]), [["relay:dmit-la", "203.0.113.7:8443"], ["relay:ctb-eu", undefined]]);
+  assert.equal(parseEntryAddress("[2001:db8::1]:443"), "[2001:db8::1]:443");
+  assert.equal(parseEntryAddress("host:0"), null);
+  assert.equal(parseEntryAddress("host:99999"), null);
+});
+
+test("with an address the connection goes there while the URL's host stays the Host header (a plain TCP forwarder needs no name of its own)", async () => {
+  const server = new WebSocketServer({ port: 0, handleProtocols: () => DEVICE_RELAY_PROTOCOL });
+  await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const hosts: Array<string | undefined> = [];
+  server.on("connection", (_peer, request) => { hosts.push(request.headers.host); });
+  const abort = new AbortController();
+  const events: string[] = [];
+  const done = serveConnection("ws://relay.example.invalid/device-relay/ws", "tok", `drd_${"a".repeat(32)}`, null, null, abort.signal, () => undefined, (event) => events.push(event.type),
+    undefined, undefined, undefined, undefined, false, undefined, { key: "relay:dmit-la", address: `127.0.0.1:${port}` });
+  try {
+    await until(() => events.includes("connected"));
+    assert.deepEqual(hosts, ["relay.example.invalid"]);
+  } finally { abort.abort(); await done.catch(() => undefined); for (const client of server.clients) client.terminate(); await new Promise<void>((resolve) => server.close(() => resolve())); }
+});
+
+test("the probe goes through the address too and still asks for the relay's own host", async () => {
+  const hosts: Array<string | undefined> = [];
+  const server = createHttpServer((request, response) => { hosts.push(request.headers.host); response.writeHead(request.url === "/device-relay/connect" ? 405 : 404); response.end(); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    assert.equal(await probeEntry("ws://relay.example.invalid/device-relay/ws", fetch, 2000, `127.0.0.1:${port}`), true);
+    assert.equal(hosts[0], "relay.example.invalid");
+    assert.equal(await probeEntry("ws://relay.example.invalid/device-relay/ws", fetch, 500, "127.0.0.1:1"), false);
+  } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
 });

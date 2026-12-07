@@ -7,6 +7,11 @@ export interface DeviceTransportGrant {
   expiresAt: string;
   /** Which public entry this address is (for example "dmit-la" or "direct"); absent for the single-address grants of older relays. */
   entry?: string;
+  /**
+   * Where to open the TCP connection ("host:port", e.g. an edge's IP and forwarding port). The URL's host stays the TLS name and the Host header,
+   * so an edge that only forwards TCP needs no certificate or DNS name of its own. Absent means connect to the URL's host.
+   */
+  address?: string;
 }
 
 /** What tells two grants of one list apart: the entry when there is one, else the kind. */
