@@ -12,6 +12,7 @@ function deps(over: Partial<Record<keyof UpgradeDependencies, unknown>> = {}, ca
     inspectInstallation: async () => installation,
     latestRelease: async () => ({ version: "2.0.0", sources: [] }),
     installedVersion: async () => "2.0.0",
+    prepareAppUpdate: async () => undefined,
     prepareStandalone: async (...args: unknown[]) => { calls.push(`signing ${JSON.stringify(args[5])}`); return { apply: async () => { calls.push("apply"); }, restore: async () => { calls.push("restore"); }, cleanup: async () => { calls.push("cleanup"); } }; },
     lockInstallation: async () => async () => { calls.push("unlock"); },
     removeStaleWindowsExecutables: async () => { calls.push("stale"); },

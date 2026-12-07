@@ -53,9 +53,9 @@ export async function installOverlay(executable: string, bundle: Buffer, pointer
   return full;
 }
 
-/** Removes overlay versions other than `keep` (all of them when omitted). */
-export async function pruneOverlay(executable: string, keep?: string): Promise<void> {
+/** Removes overlay versions other than the ones named (all of them, and the pointer, when none is named). */
+export async function pruneOverlay(executable: string, ...keep: (string | undefined)[]): Promise<void> {
   const root = overlayRoot(executable);
-  for (const name of await readdir(root).catch(() => [] as string[])) if (name !== keep && name !== "current.json") await rm(join(root, name), { recursive: true, force: true }).catch(() => {});
-  if (!keep) await rm(join(root, "current.json"), { force: true }).catch(() => {});
+  for (const name of await readdir(root).catch(() => [] as string[])) if (!keep.includes(name) && name !== "current.json") await rm(join(root, name), { recursive: true, force: true }).catch(() => {});
+  if (keep.every((name) => name === undefined)) await rm(join(root, "current.json"), { force: true }).catch(() => {});
 }
