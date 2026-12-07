@@ -287,6 +287,7 @@ echo "=== npmmirror sync (best effort)"
 for target in "${TARGETS[@]}"; do
   curl -fsS -X PUT "https://registry-direct.npmmirror.com/-/package/@frelyhq/cli-${target}/syncs" >/dev/null 2>&1 || true
 done
+curl -fsS -X PUT "https://registry-direct.npmmirror.com/-/package/@frelyhq/cli-app/syncs" >/dev/null 2>&1 || true
 
 echo "=== GitHub Release $tag"
 if gh release view "$tag" >/dev/null 2>&1; then

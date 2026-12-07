@@ -210,7 +210,7 @@ export function runWindowsUpdate(command: string, pid = process.pid): void {
 
 /** Only the application bundle, when the installed runtime can run it; undefined means a full download is needed. */
 export function prepareApplication(installation: Installation, release: Release, signing?: { keys?: readonly string[]; required?: boolean }): Promise<PreparedUpdate | undefined> {
-  return prepareAppUpdate(installation, release, { fetchFile: download, gunzip: gunzipLimited, probe: probeBundle, ...(signing ? { signing } : {}) });
+  return prepareAppUpdate(installation, release, { fetchFile: download, gunzip: gunzipLimited, unpack: systemUnpack, probe: probeBundle, rank: process.env.FRELY_INSTALL_SOURCES ? null : rankSources, ...(signing ? { signing } : {}) });
 }
 
 const defaults = { runWindowsUpdate, interactive: () => Boolean(process.stdin.isTTY && process.stderr.isTTY), assertLoginUsable, serviceWatchesInstallation, inspectInstallation, latestRelease, installedVersion, serviceStatus, serviceCommand, stopMcpService, startMcpService,
