@@ -209,10 +209,21 @@ function parseEntries(record: Record<string, unknown>, topLevelExpiresAt: string
     if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,31}$/u.test(id) || seen.has(id)) continue;
     let websocketUrl: string;
     try { websocketUrl = validateWebSocketUrl(requiredString(candidate, "websocketUrl", 4096)); } catch { continue; }
+    const address = candidate.address === undefined ? undefined : parseEntryAddress(candidate.address);
+    if (address === null) continue;
     seen.add(id);
-    list.push({ kind: "relay", entry: id, websocketUrl, accessToken, expiresAt });
+    list.push({ kind: "relay", entry: id, websocketUrl, accessToken, expiresAt, ...(address ? { address } : {}) });
   }
   return list.length > 0 ? list : undefined;
+}
+
+/** "host:port" with a hostname or IPv4 address (IPv6 as "[addr]:port"); null when malformed. */
+export function parseEntryAddress(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 300) return null;
+  const match = /^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):(\d{1,5})$/u.exec(value);
+  if (!match) return null;
+  const port = Number(match[2]);
+  return port >= 1 && port <= 65535 ? value : null;
 }
 
 function optionalExpiry(value: unknown): string | undefined {

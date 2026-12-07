@@ -12,7 +12,7 @@ import WebSocket, { type RawData } from "ws";
 import { observeApprovals, setObserveIdentity } from "../trust/observe.js";
 import { connectionGrant, directConnectionGrant, ensureDevice, refreshAccountTrust, storedDevice, type ConnectionGrant } from "./control.js";
 import { nextDeviceTransportKey, selectDeviceTransport, transportKey, type DeviceTransportGrant } from "./transport.js";
-import { ENTRY_FAST_FAIL_MS, EntryRecovery, EntrySwitch, EntryTracker, handshakeTimeoutFor, probeEntry } from "./entries.js";
+import { ENTRY_FAST_FAIL_MS, EntryRecovery, EntrySwitch, EntryTracker, connectVia, handshakeTimeoutFor, probeEntry } from "./entries.js";
 import { connectionReporter, type ConnectionEvent } from "./connection-status.js";
 import { randomBytes } from "node:crypto";
 import {
@@ -325,7 +325,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
               if (pendingKey !== undefined) { liveKey = pendingKey; pendingKey = undefined; }
               recovery?.stop();
               recovery = liveKey !== undefined ? new EntryRecovery({
-                transports, currentKey: liveKey, tracker: entryTracker, probe: (url) => probeEntry(url),
+                transports, currentKey: liveKey, tracker: entryTracker, probe: (transport) => probeEntry(transport.websocketUrl, fetch, undefined, transport.address),
                 onRecovered: (key) => { diagnostic(log, `relay.entry_recovered.${key}`); entrySwitch.request(key); },
               }) : undefined;
               recovery?.start();
@@ -343,12 +343,13 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
             const key = transportKey(transport);
             pendingKey = key;
             const handshakeTimeoutMs = handshakeTimeoutFor(next.transports, key);
-            return { websocketUrl: transport.websocketUrl, accessToken: transport.accessToken, key, ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}) };
+            return { websocketUrl: transport.websocketUrl, accessToken: transport.accessToken, key, ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}), ...(transport.address ? { address: transport.address } : {}) };
           },
           false,
           undefined,
           {
             key: selectedKey,
+            ...(selectedTransport.address ? { address: selectedTransport.address } : {}),
             ...(handshakeTimeoutFor(transports, selectedKey) !== undefined ? { handshakeTimeoutMs: handshakeTimeoutFor(transports, selectedKey)! } : {}),
             switch: entrySwitch,
             onMigrateFailed: (key) => { pendingKey = undefined; entryTracker.markDown(key); diagnostic(log, `relay.entry_move_failed.${key}`); recovery?.start(); },
@@ -506,6 +507,8 @@ export function nextReconnectDelay(
 export interface ServeEntry {
   /** The {@link transportKey} of the address this connection opened. */
   key?: string;
+  /** Where to open the TCP connection (an edge that forwards to the relay); TLS still names the URL's host. */
+  address?: string;
   /** Handshake limit for this address; short while another entry is behind it. */
   handshakeTimeoutMs?: number;
   /** A request here moves a live connection to that entry with the same zero-drop migration a relay restart uses. */
@@ -527,7 +530,7 @@ export async function serveConnection(
   capabilities?: () => Record<string, unknown> | Promise<Record<string, unknown>> | undefined,
   carry: RelayCarry = createRelayCarry(),
   /** Credentials for the connection a `migrate` frame asks for; defaults to the ones this connection used. */
-  migrateGrant: (targetKey?: string) => Promise<{ websocketUrl: string; accessToken: string; key?: string; handshakeTimeoutMs?: number }> = async () => ({ websocketUrl, accessToken }),
+  migrateGrant: (targetKey?: string) => Promise<{ websocketUrl: string; accessToken: string; key?: string; handshakeTimeoutMs?: number; address?: string }> = async () => ({ websocketUrl, accessToken }),
   /** Internal: this connection is the replacement of a migrating one; it takes over once its capability report is out. */
   migrating = false,
   onReady?: () => void,
@@ -550,6 +553,7 @@ export async function serveConnection(
       maxPayload: DEVICE_RELAY_MAX_FRAME_BYTES,
       perMessageDeflate: false,
       handshakeTimeout: entry?.handshakeTimeoutMs ?? 15_000,
+      ...(entry?.address ? { createConnection: connectVia(entry.address, websocketUrl.startsWith("wss:")) as never } : {}),
     });
     // Do not switch while completed responses are still buffered for the relay.
     const unregisterOutput = maintenance?.registerProcesses(() => socket.bufferedAmount);
@@ -610,6 +614,7 @@ export async function serveConnection(
         await serveConnection(next.websocketUrl, next.accessToken, deviceId, session, lease, signal, log, report, maintenance, reported, carry, migrateGrant, true, ready, {
           ...(next.key !== undefined ? { key: next.key } : {}),
           ...(next.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: next.handshakeTimeoutMs } : {}),
+          ...(next.address !== undefined ? { address: next.address } : {}),
           ...(entry?.switch ? { switch: entry.switch } : {}),
           ...(entry?.onMigrateFailed ? { onMigrateFailed: entry.onMigrateFailed } : {}),
         });
