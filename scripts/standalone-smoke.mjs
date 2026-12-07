@@ -46,4 +46,4 @@ try {
   const size = (await stat(executable)).size;
   if (process.env.GITHUB_ACTIONS && basename(executable) === "frely-linux-x64") assert.ok(size < 120 * 1024 * 1024, `frely-linux-x64 is ${size} bytes`);
   console.log(`Standalone smoke passed (${process.platform}/${process.arch}): no Node/npm/Bun on PATH, no keyring, no config autoload.`);
-} finally { await rm(directory, { recursive: true, force: true }); }
+} finally { await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); } // Windows: the antivirus scan of the freshly copied executable can hold it for a moment
