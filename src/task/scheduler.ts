@@ -36,7 +36,10 @@ export async function tickSchedules(now = Date.now(), deps: ManagerDeps = defaul
   for (const definition of definitions) {
     const schedule = definition.schedule!;
     let slot: number | undefined;
-    try { slot = nextCronTime(parseCron(schedule.cron), schedule.timezone, Date.parse(state.lastFired[definition.name] ?? schedule.since)); } catch (error) { log(`Task ${definition.name}: ${error instanceof Error ? error.message : String(error)}`); continue; }
+    const since = Math.max(Date.parse(schedule.since), Date.parse(state.lastFired[definition.name] ?? schedule.since));
+    // A scheduled tick normally happens at any second in its cron minute. With skip, do not replay earlier minutes.
+    const after = schedule.catchUp === "skip" ? Math.max(since, Math.floor(now / 60_000) * 60_000 - 1) : since;
+    try { slot = nextCronTime(parseCron(schedule.cron), schedule.timezone, after); } catch (error) { log(`Task ${definition.name}: ${error instanceof Error ? error.message : String(error)}`); continue; }
     if (slot === undefined || slot > now) continue;
     state.lastFired[definition.name] = new Date(now).toISOString();
     changed = true;

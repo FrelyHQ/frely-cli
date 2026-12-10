@@ -6,6 +6,9 @@ import { after, before, beforeEach, test } from "node:test";
 import { runTaskCommand, taskRunRecordCommand } from "./command.js";
 import { buildDefinition, buildSchedule, getDefinition, listDefinitions, saveDefinition, taskHash } from "./definition.js";
 import { cancelTaskRun, describeRun, startTask, TaskError, waitForTaskRun, type ManagerDeps } from "./manager.js";
+import { localUserApprovalKey } from "./local-user.js";
+import { controlLocalTask } from "./report.js";
+import { shareRefusal } from "./share.js";
 import { effectiveTaskStatus, listTaskRuns, readTaskRun, writeTaskRun } from "./run-store.js";
 import { tickSchedules } from "./scheduler.js";
 import { executeTaskRun } from "./worker.js";
@@ -204,4 +207,73 @@ test("task local refuses to run inside the command sandbox instead of saving int
   try { assert.equal(await runTaskCommand(["add", "x", "--cwd", cwd, "--", "true"], io), 1); } finally { if (previous === undefined) delete process.env.SANDBOX_RUNTIME; else process.env.SANDBOX_RUNTIME = previous; }
   assert.equal(await getDefinition("x"), undefined);
   assert.match(lines.join(""), /FrelyMCP/u);
+});
+
+test("catch-up skip ignores earlier cron minutes, including after missing several slots, but still runs inside the current one", async () => {
+  const definition = await define("skip-missed", "true");
+  await saveDefinition({ ...definition, schedule: buildSchedule("0 * * * *", "UTC", new Date("2026-11-03T00:00:00Z"), "skip") });
+  const deps: ManagerDeps = { spawnWorker: () => undefined };
+  assert.deepEqual((await tickSchedules(Date.parse("2026-11-03T03:00:59Z"), deps)).started, ["skip-missed"]);
+  assert.equal((await listTaskRuns())[0]?.scheduledFor, "2026-11-03T03:00:00.000Z");
+  assert.deepEqual((await tickSchedules(Date.parse("2026-11-03T05:01:00Z"), deps)).started, []);
+  assert.equal((await listTaskRuns()).length, 1);
+});
+
+test("CLI accepts explicit catch-up opt-out, keeps it on edits, rejects invalid values and supports reverting", async () => {
+  const io = { out: () => undefined, err: () => undefined, interactive: false };
+  assert.equal(await runTaskCommand(["add", "policy", "--cwd", cwd, "--cron", "0 5 * * *", "--catch-up", "skip", "--", "true"], io), 0);
+  assert.equal((await getDefinition("policy"))?.schedule?.catchUp, "skip");
+  assert.equal(await runTaskCommand(["schedule", "policy", "--cron", "0 6 * * *"], io), 0);
+  assert.equal((await getDefinition("policy"))?.schedule?.catchUp, "skip");
+  assert.equal(await runTaskCommand(["schedule", "policy", "--cron", "0 6 * * *", "--catch-up", "invalid"], io), 1);
+  assert.equal(await runTaskCommand(["schedule", "policy", "--cron", "0 6 * * *", "--catch-up"], io), 1);
+  assert.equal(await runTaskCommand(["schedule", "policy", "--cron", "0 6 * * *", "--catch-up", "once"], io), 0);
+  assert.equal((await getDefinition("policy"))?.schedule?.catchUp, undefined);
+});
+
+const localUserUnsupported = process.platform === "win32" || process.getuid?.() === 0;
+
+test("local-user execution needs approval, runs on cron with a restricted environment, and is never shared or remote", { skip: localUserUnsupported }, async () => {
+  const definition = buildDefinition({ name: "host-job", command: 'test "$(id -u)" -ne 0 && test -z "${FRELY_UNRELATED_TEST_KEY+x}" && pwd && /bin/ps -p $$ >/dev/null', cwd, localUser: true });
+  const schedule = buildSchedule("0 * * * *", "UTC", new Date("2026-11-03T00:00:00Z"), "skip");
+  const task = { ...definition, schedule };
+  await saveDefinition(task);
+  const deps = inProcess();
+  const io = { out: () => undefined, err: () => undefined, interactive: false };
+  const scheduledFor = "2026-11-03T01:00:00.000Z";
+  assert.equal(await runTaskCommand(["approve", task.name, "--local-user"], io), 1);
+  await assert.rejects(startTask(task.name, { trigger: "schedule", scheduledFor }, deps), /need local approval/u);
+  const approval = localUserApprovalKey(task);
+  assert.ok(approval);
+  await saveDefinition({ ...task, localUserApproval: approval });
+  await assert.rejects(startTask(task.name, {}, deps), /only from their local cron/u);
+  await assert.rejects(startTask(task.name, { trigger: "remote" }, deps), /only from their local cron/u);
+  await assert.rejects(startTask(task.name, { trigger: "schedule", scheduledFor, input: "x" }, deps), /without caller input/u);
+  await assert.rejects(startTask(task.name, { trigger: "schedule", scheduledFor, credentials: [] }, deps), /without caller input/u);
+  await assert.rejects(controlLocalTask({ action: "resume", name: task.name }, deps), /local-user schedule/u);
+  assert.match((await shareRefusal(task, { chargeMyCredit: false, workspace: "none" })) ?? "", /cannot be shared/u);
+  const previous = process.env.FRELY_UNRELATED_TEST_KEY;
+  process.env.FRELY_UNRELATED_TEST_KEY = "should-not-be-inherited";
+  try {
+    assert.deepEqual((await tickSchedules(Date.parse("2026-11-03T01:00:10Z"), deps)).started, [task.name]);
+    await Promise.all(deps.jobs);
+    const [run] = await listTaskRuns();
+    assert.equal(run?.status, "completed");
+    assert.match((await readFile(join(rootConfigDir(), "frely", "tasks", "runs", `${run?.runId}.log`), "utf8")), /outside the sandbox/u);
+  } finally { if (previous === undefined) delete process.env.FRELY_UNRELATED_TEST_KEY; else process.env.FRELY_UNRELATED_TEST_KEY = previous; }
+});
+
+function rootConfigDir(): string { return process.env.XDG_CONFIG_HOME!; }
+
+test("local-user worker fails closed after a queued definition or schedule is changed", { skip: localUserUnsupported }, async () => {
+  const definition = buildDefinition({ name: "host-job", command: "touch should-not-run", cwd, localUser: true });
+  const task = { ...definition, schedule: buildSchedule("0 * * * *", "UTC", new Date("2026-11-03T00:00:00Z")) };
+  await saveDefinition({ ...task, localUserApproval: localUserApprovalKey(task)! });
+  const run = await startTask(task.name, { trigger: "schedule", scheduledFor: "2026-11-03T01:00:00.000Z" }, { spawnWorker: () => undefined });
+  const io = { out: () => undefined, err: () => undefined, interactive: false };
+  assert.equal(await runTaskCommand(["schedule", task.name, "--cron", "12 * * * *"], io), 0);
+  assert.equal((await getDefinition(task.name))?.localUserApproval, undefined);
+  await executeTaskRun(run.runId);
+  assert.equal((await readTaskRun(run.runId))?.status, "failed");
+  await assert.rejects(readFile(join(cwd, "should-not-run")));
 });

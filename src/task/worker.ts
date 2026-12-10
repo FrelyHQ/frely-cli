@@ -9,6 +9,7 @@ import { createAgentRunner } from "../agents/runner.js";
 import { launchAdapter } from "../agents/launch.js";
 import { runnableAgents } from "../agents/registry.js";
 import { scriptRunner, type Runner, type RunnerContext } from "./runner.js";
+import { localUserRun } from "./local-user.js";
 import { runRootTask, type RootRunOptions } from "./root.js";
 
 /** A resident service's log file is closed and rotated at this size. */
@@ -58,6 +59,29 @@ export async function executeTaskRun(runId: string, signal: AbortSignal = new Ab
   let closeModel: (() => Promise<void>) | undefined;
   let modelStats: (() => ModelStats) | undefined;
   try {
+    if (record.snapshot.localUser === true) {
+      const plan = await localUserRun(record);
+      note(`${record.snapshot.name} started (owner-approved local user, outside the sandbox).`);
+      if (signal.aborted) throw new Error("The run was cancelled before it started.");
+      const child = spawn("/bin/sh", ["-c", plan.command], { cwd: plan.cwd, env: plan.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      child.stdout?.on("data", (data: Buffer) => write(data.toString("utf8")));
+      child.stderr?.on("data", (data: Buffer) => write(data.toString("utf8")));
+      let timedOut = false;
+      const stop = (): void => { void terminateProcessTree(child); };
+      signal.addEventListener("abort", stop, { once: true });
+      if (signal.aborted) stop();
+      const timer = setTimeout(() => { timedOut = true; stop(); }, plan.timeoutSec * 1000);
+      const code = await new Promise<number | null>((done) => {
+        child.once("error", (error) => { note(`Could not start: ${error.message}`); done(1); });
+        child.once("close", (exit) => done(exit));
+      });
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      await new Promise<void>((done) => logStream.end(done));
+      const status = signal.aborted ? "cancelled" : timedOut ? "timeout" : code === 0 ? "completed" : "failed";
+      await save({ status, exitCode: code, endedAt: new Date().toISOString(), ...(status === "failed" ? { error: { code: "exit", message: `The program exited with code ${code ?? "unknown"}.` } } : {}) });
+      return;
+    }
     if (record.snapshot.root === true) {
       // A root task skips the sandbox: it runs its pinned, root-owned copy through sudo (root.ts). Not through a runner, so no task input, env or model can reach it.
       const outcome = await runRootTask(record.snapshot, { write, note, signal, ...(deps.root ?? {}) });

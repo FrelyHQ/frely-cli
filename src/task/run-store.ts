@@ -41,6 +41,7 @@ export interface TaskRunSnapshot {
   readonly keepAlive?: true;
   /** Runs as root through its pinned copy (root.ts), not in the sandbox; `hash` names the copy. */
   readonly root?: true;
+  readonly localUser?: true;
 }
 /** `session`: a buyer's own copy (`sessionDir`), kept between turns; the agent continues its earlier conversation (`resume`). */
 export type TaskWorkspace = "none" | "read" | "worktree" | "session";
@@ -97,6 +98,7 @@ export function snapshotOf(definition: TaskDefinition, sites: readonly string[],
     ...(definition.worktree === true ? { worktree: true } : {}),
     ...(definition.keepAlive ? { keepAlive: true as const } : {}),
     ...(definition.root === true ? { root: true as const } : {}),
+    ...(definition.localUser === true ? { localUser: true as const } : {}),
   };
 }
 

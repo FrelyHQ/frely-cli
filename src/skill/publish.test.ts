@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -52,6 +52,14 @@ test("the zip is a real archive any unzip tool reads", async () => {
     const zip = buildZip((await packageSkillFolder(folder)).files);
     const file = join(folder, "..", "out.zip");
     await writeFile(file, zip);
+    if (process.platform === "win32") {
+      // The Windows runner ships bsdtar but does not always put unzip on PATH.
+      const extract = join(folder, "..", "extracted");
+      await mkdir(extract);
+      execFileSync("tar.exe", ["-xf", file, "-C", extract]);
+      assert.equal(await readFile(join(extract, "references", "a.md"), "utf8"), "alpha");
+      return;
+    }
     const listing = execFileSync("unzip", ["-t", file], { encoding: "utf8" });
     assert.match(listing, /No errors detected/u);
     assert.equal(execFileSync("unzip", ["-p", file, "references/a.md"], { encoding: "utf8" }), "alpha");
