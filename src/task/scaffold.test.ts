@@ -90,11 +90,11 @@ test("task local add --agent without --cwd creates ~/Frely/tasks/<name> and regi
 
 test("task local add --acp / --launch registers an agent task with its launch data", () => isolated(async () => {
   const { io: ioa, out } = io();
-  assert.equal(await runTaskCommand(["add", "wb", "--acp", "codebuddy --acp"], ioa), 0, out.join(""));
+  assert.equal(await runTaskCommand(["add", "wb", "--acp", "frely-test-missing-acp-fixture --acp"], ioa), 0, out.join(""));
   const definition = (await getDefinition("wb"))!;
   assert.equal(definition.runner, "agent");
-  assert.deepEqual(definition.launch, { kind: "acp", command: "codebuddy --acp" });
-  assert.match(out.join(""), /program: codebuddy was not found/u);
+  assert.deepEqual(definition.launch, { kind: "acp", command: "frely-test-missing-acp-fixture --acp" });
+  assert.match(out.join(""), /program: frely-test-missing-acp-fixture was not found/u);
   assert.ok((await readdir(definition.cwd)).includes("AGENTS.md"));
   const second = io();
   assert.equal(await runTaskCommand(["add", "bot", "--launch", "mybot -p", "--resume-args=--session {session}"], second.io), 0, second.out.join(""));
