@@ -1,5 +1,5 @@
 import type { ShareLocalProviderInput, ShareLocalProviderResult } from "../provider/share.js";
-import { LocalModelAuthError, type LocalEndpointProbe } from "../provider/local.js";
+import type { LocalEndpointProbe } from "../provider/local.js";
 import { isLanBaseUrl, normalizeLocalOpenAiBaseUrl } from "../provider/state.js";
 
 export interface ModelShareOptions {
@@ -9,19 +9,18 @@ export interface ModelShareOptions {
   readonly name?: string;
   readonly slot?: string;
   readonly creator: boolean;
-  readonly keyStdin: boolean;
   /** A driver word was typed, so the default ports are not probed. */
   readonly explicitDriver?: boolean;
   readonly maxConcurrent?: number;
   readonly json: boolean;
 }
 
-export const MODEL_SHARE_USAGE = "frely service share model [ollama|openai-compatible] [--url <http://host:port/v1>] [--models <a,b>] [--name <text>] [--slot <slot-id> | --creator] [--key-stdin] [--max-concurrent <n>] [--json]";
+export const MODEL_SHARE_USAGE = "frely service share model [ollama|openai-compatible] [--url <http://host:port/v1>] [--models <a,b>] [--name <text>] [--slot <slot-id> | --creator] [--max-concurrent <n>] [--json]";
 
 /** `frely service share model ...` (also `--type model`); `args` are what follows `share`, with the type word already removed. */
 export function parseModelShareArguments(args: readonly string[]): ModelShareOptions {
   let driver: string | undefined, url: string | undefined, models: string[] | undefined, name: string | undefined, slot: string | undefined, maxConcurrent: number | undefined;
-  let creator = false, keyStdin = false, json = false;
+  let creator = false, json = false;
   const take = (i: number, arg: string, flag: string): string => {
     const inline = arg.startsWith(`${flag}=`) ? arg.slice(flag.length + 1) : args[i + 1];
     if (inline === undefined || inline === "" || (!arg.includes("=") && inline.startsWith("-"))) throw new Error(`${flag} needs a value.\n${MODEL_SHARE_USAGE}`);
@@ -41,7 +40,6 @@ export function parseModelShareArguments(args: readonly string[]): ModelShareOpt
       if (!/^\d+$/u.test(text) || maxConcurrent < 1 || maxConcurrent > 64) throw new Error("--max-concurrent must be 1 to 64.");
     }
     else if (arg === "--creator") creator = true;
-    else if (arg === "--key-stdin") keyStdin = true;
     else if (arg === "--json") json = true;
     else if (!arg.startsWith("-") && driver === undefined) driver = arg;
     else throw new Error(`${arg.startsWith("-") ? "Unknown option" : "Unexpected argument"} ${arg}.\n${MODEL_SHARE_USAGE}`);
@@ -51,7 +49,7 @@ export function parseModelShareArguments(args: readonly string[]): ModelShareOpt
   return {
     driver: driver === "openai-compatible" ? "openai-compatible" : "ollama",
     ...(url === undefined ? {} : { url }), ...(models?.length ? { models } : {}), ...(name === undefined ? {} : { name }), ...(slot === undefined ? {} : { slot }),
-    creator, keyStdin, ...(maxConcurrent === undefined ? {} : { maxConcurrent }), json,
+    creator, ...(maxConcurrent === undefined ? {} : { maxConcurrent }), json,
     ...(driver === undefined ? {} : { explicitDriver: true }),
   };
 }
@@ -73,15 +71,12 @@ export interface ModelShareDeps {
   share(input: ShareLocalProviderInput, log: (text: string) => void): Promise<ShareLocalProviderResult>;
   /** The owner confirms a network address in a terminal; throws when they do not. */
   confirmLan(baseUrl: string): Promise<void>;
-  readSecret(): Promise<string>;
   /** Looks for model servers on this computer's usual ports. */
   probe?(): Promise<readonly LocalEndpointProbe[]>;
   /** A person is at the terminal and can be asked. */
   interactive?: boolean;
   /** Asks a question at the terminal and returns the answer. */
   ask?(question: string): Promise<string>;
-  /** Asks for a secret at the terminal without echoing it. */
-  askSecret?(question: string): Promise<string>;
 }
 
 /** Picks the endpoint to share when `--url` was not given: the one that answers, or the person's choice among several. `undefined` keeps the driver's default URL. */
@@ -99,7 +94,7 @@ async function chooseEndpoint(options: ModelShareOptions, io: ModelShareIo, deps
   return picked.url;
 }
 
-/** Shares models from this computer and returns the AccessPoints they are sold and planned through. */
+/** Shares models from this computer: the Provider is prepared on Frely and this device is connected to the Device Relay. */
 export async function shareModel(options: ModelShareOptions, io: ModelShareIo, deps: ModelShareDeps): Promise<number> {
   const log = (text: string) => { if (!options.json) io.write(text); };
   let lan = false;
@@ -108,33 +103,23 @@ export async function shareModel(options: ModelShareOptions, io: ModelShareIo, d
     const normalized = normalizeLocalOpenAiBaseUrl(url);
     if (isLanBaseUrl(normalized)) { await deps.confirmLan(normalized); lan = true; }
   }
-  let key = options.keyStdin ? await deps.readSecret() : undefined;
-  const run = () => deps.share({
+  const result = await deps.share({
     driver: options.driver,
     ...(url === undefined ? {} : { url }), ...(options.models ? { models: [...options.models] } : {}), ...(options.name === undefined ? {} : { name: options.name }),
-    ...(options.slot === undefined ? {} : { slot: options.slot }), creator: options.creator, accessPoints: true,
-    ...(lan ? { lan: true } : {}), ...(key ? { key } : {}), ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }),
+    ...(options.slot === undefined ? {} : { slot: options.slot }), creator: options.creator,
+    ...(lan ? { lan: true } : {}), ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }),
   }, log);
-  let result: ShareLocalProviderResult;
-  try { result = await run(); } catch (error) {
-    if (!(error instanceof LocalModelAuthError) || key !== undefined) throw error;
-    // The server wants a key: ask for it here, hidden, so it never passes through a command line, a log or an AI.
-    if (!deps.interactive || !deps.askSecret || options.json) throw new Error(`${url ?? "The model server"} needs an API key. Run again with --key-stdin (pipe the key in), or in a terminal to be asked.`);
-    key = await deps.askSecret(`${url ?? "This model server"} needs an API key. Paste it (nothing is shown): `);
-    if (!key) throw new Error("Not shared: no key was given.");
-    result = await run();
-  }
   if (options.json) {
-    io.write(`${JSON.stringify({ share: result.provider.providerId, models: result.provider.models, slot: result.slot, resumed: result.resumed, accessPoints: result.accessPoints, ...(result.accessPointNote ? { note: result.accessPointNote } : {}) })}\n`);
+    io.write(`${JSON.stringify({ share: result.provider.providerId, models: result.provider.models, slot: result.slot, resumed: result.resumed, configureUrl: result.configureUrl, ...(result.needsKey ? { needsKey: true } : {}) })}\n`);
     return 0;
   }
-  io.write(`Models: ${result.provider.models.join(", ")}\n`);
-  if (result.accessPoints.length > 0) {
-    for (const item of result.accessPoints) io.write(`AccessPoint: ${item.name}  (${item.model})\n`);
-    io.write("Each AccessPoint is priced 0 and callable by you right now. Set a price and put it in a Plan in Frely > Access Points to sell it. This computer must stay online while others use it.\n");
+  if (result.provider.models.length > 0) {
+    io.write(`Models: ${result.provider.models.join(", ")}\n`);
+    // Every Provider starts disabled; the owner switches it on in Frely, after which the models answer under the owner's call names.
+    io.write(`Enable it in Frely to call the models under your own call names (<your username>/<model>): ${result.configureUrl}\n`);
   } else {
-    io.write("No AccessPoint was made for these models. They are still callable by you under your own call names (<your username>/<model>).\n");
+    io.write("Models: none yet. Frely reads them from the endpoint once its API key is set.\n");
+    io.write(`Set its API key in Frely to enable it: ${result.configureUrl}\n`);
   }
-  if (result.accessPointNote) io.write(`${result.accessPointNote}\n`);
   return 0;
 }

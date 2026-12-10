@@ -11,9 +11,8 @@ function fakes(result: Partial<ShareLocalProviderResult> = {}) {
   const calls: ShareLocalProviderInput[] = [];
   const confirmed: string[] = [];
   const deps: ModelShareDeps = {
-    share: async (input): Promise<ShareLocalProviderResult> => { calls.push(input); return { provider: { ...provider }, slot: "personal", resumed: false, accessPoints: [{ id: "ap_1", name: "alice/glm-5.3-flash", model: "glm-5.3-flash" }], ...result }; },
+    share: async (input): Promise<ShareLocalProviderResult> => { calls.push(input); return { provider: { ...provider }, slot: "personal", resumed: false, configureUrl: "https://x.test/user/create/providers?provider=prv_aaaaaaaaaaaaaaaaaaaaaaaa", ...result }; },
     confirmLan: async (url) => { confirmed.push(url); },
-    readSecret: async () => "sk-from-stdin",
   };
   return { calls, confirmed, deps };
 }
@@ -26,8 +25,9 @@ test("`share model` and `--type model` both ask for a model share", () => {
 });
 
 test("model share arguments", () => {
-  const options = parseModelShareArguments(["openai-compatible", "--url", "http://192.168.1.2:3000/v1", "--models", "a, b", "--name=NewAPI", "--creator", "--key-stdin", "--max-concurrent", "4", "--json"]);
-  assert.deepEqual(options, { driver: "openai-compatible", url: "http://192.168.1.2:3000/v1", models: ["a", "b"], name: "NewAPI", creator: true, keyStdin: true, maxConcurrent: 4, json: true, explicitDriver: true });
+  const options = parseModelShareArguments(["openai-compatible", "--url", "http://192.168.1.2:3000/v1", "--models", "a, b", "--name=NewAPI", "--creator", "--max-concurrent", "4", "--json"]);
+  assert.deepEqual(options, { driver: "openai-compatible", url: "http://192.168.1.2:3000/v1", models: ["a", "b"], name: "NewAPI", creator: true, maxConcurrent: 4, json: true, explicitDriver: true });
+  assert.throws(() => parseModelShareArguments(["--key-stdin"]), /Unknown option --key-stdin/);
   assert.equal(parseModelShareArguments([]).driver, "ollama");
   assert.throws(() => parseModelShareArguments(["vllm"]), /ollama or openai-compatible/);
   assert.throws(() => parseModelShareArguments(["--creator", "--slot", "s"]), /either --slot or --creator/);
@@ -35,16 +35,43 @@ test("model share arguments", () => {
   assert.throws(() => parseModelShareArguments(["--max-concurrent", "0"]), /1 to 64/);
 });
 
-test("sharing returns the AccessPoint; a network address is confirmed first and the key comes from stdin", async () => {
+test("a network address is confirmed first, and no key ever travels through the command", async () => {
   const { calls, confirmed, deps } = fakes();
   let out = "";
-  assert.equal(await shareModel(parseModelShareArguments(["openai-compatible", "--url", "http://192.168.201.98:3000/v1", "--key-stdin"]), { write: (text) => { out += text; } }, deps), 0);
+  assert.equal(await shareModel(parseModelShareArguments(["openai-compatible", "--url", "http://192.168.201.98:3000/v1"]), { write: (text) => { out += text; } }, deps), 0);
   assert.deepEqual(confirmed, ["http://192.168.201.98:3000/v1"]);
   assert.equal(calls[0]?.lan, true);
-  assert.equal(calls[0]?.key, "sk-from-stdin");
-  assert.equal(calls[0]?.accessPoints, true);
-  assert.match(out, /AccessPoint: alice\/glm-5\.3-flash/);
-  assert.ok(!out.includes("sk-from-stdin"));
+  assert.equal("key" in (calls[0] ?? {}), false);
+  assert.match(out, /Models: glm-5\.3-flash/);
+  // Every Provider starts disabled: the owner switches it on in Frely, then the call names answer.
+  assert.match(out, /Enable it in Frely to call the models under your own call names \(<your username>\/<model>\): https:\/\/x\.test\/user\/create\/providers\?provider=prv_a+/);
+});
+
+test("--json names the Provider page and says needsKey only when the models wait for the key", async () => {
+  const enabled = fakes();
+  let json = "";
+  await shareModel(parseModelShareArguments(["--json"]), { write: (text) => { json += text; } }, enabled.deps);
+  const known = JSON.parse(json) as { configureUrl: string; needsKey?: boolean };
+  assert.equal(known.configureUrl, "https://x.test/user/create/providers?provider=prv_aaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal("needsKey" in known, false);
+  const waiting = fakes({ provider: { ...provider, models: [] }, needsKey: true });
+  json = "";
+  await shareModel(parseModelShareArguments(["--json"]), { write: (text) => { json += text; } }, waiting.deps);
+  assert.equal((JSON.parse(json) as { needsKey?: boolean }).needsKey, true);
+});
+
+test("a server that needs its key is shared without models and the answer points at Frely's Providers page", async () => {
+  const { calls, deps } = fakes({ provider: { ...provider, models: [] }, needsKey: true });
+  let out = "";
+  assert.equal(await shareModel(parseModelShareArguments(["--url", "http://127.0.0.1:8001/v1"]), { write: (text) => { out += text; } }, deps), 0);
+  assert.match(out, /Models: none yet/);
+  assert.match(out, /Set its API key in Frely to enable it: https:\/\/x\.test\/user\/create\/providers\?provider=prv_a+/);
+  let json = "";
+  await shareModel(parseModelShareArguments(["--url", "http://127.0.0.1:8001/v1", "--json"]), { write: (text) => { json += text; } }, deps);
+  const parsed = JSON.parse(json) as { models: unknown[]; needsKey?: boolean; configureUrl?: string };
+  assert.deepEqual(parsed.models, []);
+  assert.equal(parsed.needsKey, true);
+  assert.equal(parsed.configureUrl, "https://x.test/user/create/providers?provider=prv_aaaaaaaaaaaaaaaaaaaaaaaa");
 });
 
 test("a loopback address needs no confirmation and is not marked as a network address", async () => {
@@ -52,18 +79,6 @@ test("a loopback address needs no confirmation and is not marked as a network ad
   await shareModel(parseModelShareArguments(["--url", "http://127.0.0.1:11434/v1", "--json"]), { write: () => undefined }, deps);
   assert.deepEqual(confirmed, []);
   assert.equal(calls[0]?.lan, undefined);
-});
-
-test("without the right to create AccessPoints the share still succeeds and says why", async () => {
-  const { deps } = fakes({ accessPoints: [], accessPointNote: "Your plan cannot create AccessPoints" });
-  let out = "";
-  assert.equal(await shareModel(parseModelShareArguments([]), { write: (text) => { out += text; } }, deps), 0);
-  assert.match(out, /No AccessPoint was made/);
-  assert.match(out, /Your plan cannot create AccessPoints/);
-  let json = "";
-  await shareModel(parseModelShareArguments(["--json"]), { write: (text) => { json += text; } }, deps);
-  assert.deepEqual(JSON.parse(json).accessPoints, []);
-  assert.equal(JSON.parse(json).note, "Your plan cannot create AccessPoints");
 });
 
 test("`frely service share model` runs through the service command and the usage lists it", async () => {
@@ -75,8 +90,9 @@ test("`frely service share model` runs through the service command and the usage
   });
   assert.equal(code, 0);
   assert.equal(calls.length, 1);
-  assert.match(out, /AccessPoint:/);
+  assert.match(out, /Models:/);
   assert.match(serviceUsage(), /frely service share model/);
+  assert.ok(!serviceUsage().includes("--key-stdin"));
 });
 
 test("`frely provider share` is gone: it is an unknown command and help no longer lists it", async () => {
@@ -111,25 +127,4 @@ test("without --url the usual ports are probed: one answer is used, several are 
   let probed = false;
   await shareModel(parseModelShareArguments(["openai-compatible"]), { write: () => undefined }, { ...typed.deps, probe: async () => { probed = true; return []; } });
   assert.equal(probed, false);
-});
-
-test("a server that wants a key is asked for it hidden at the terminal and retried once; elsewhere the error says how", async () => {
-  const { LocalModelAuthError } = await import("../provider/local.js");
-  const keys: Array<string | undefined> = [];
-  const share: ModelShareDeps["share"] = async (input) => {
-    keys.push(input.key);
-    if (!input.key) throw new LocalModelAuthError(401);
-    return { provider: { ...provider }, slot: "personal", resumed: false, accessPoints: [] };
-  };
-  const asked: string[] = [];
-  let out = "";
-  await shareModel(parseModelShareArguments(["--url", "http://127.0.0.1:8001/v1"]), { write: (text) => { out += text; } }, {
-    ...fakes().deps, share, interactive: true, askSecret: async (question) => { asked.push(question); return "sk-typed"; },
-  });
-  assert.deepEqual(keys, [undefined, "sk-typed"]);
-  assert.match(asked[0] ?? "", /needs an API key/);
-  assert.ok(!out.includes("sk-typed"));
-
-  await assert.rejects(shareModel(parseModelShareArguments(["--url", "http://127.0.0.1:8001/v1"]), { write: () => undefined }, { ...fakes().deps, share }), /--key-stdin/);
-  await assert.rejects(shareModel(parseModelShareArguments(["--url", "http://127.0.0.1:8001/v1", "--json"]), { write: () => undefined }, { ...fakes().deps, share, interactive: true, askSecret: async () => "x" }), /--key-stdin/);
 });

@@ -91,6 +91,15 @@ function gatewayRoute(origin: string, key: string): ProxyRoute {
 }
 
 /**
+ * A model this computer serves directly: a registration kept on this computer, or a shared Provider from before keys moved to Frely (its key is
+ * still in the credential store). A shared Provider without a local key is called through Frely: the gateway takes it to the Device Relay and back
+ * to this device with the key Frely holds, so the call stays under the account's limits and statistics.
+ */
+function isDirectProvider(provider: LocalProviderBinding): boolean {
+  return provider.localOnly === true || provider.hasKey === true;
+}
+
+/**
  * Starts the model proxy for one run and picks the model: the first of the task's model and its fallbacks that can be started.
  * A model that a local Provider on this computer offers is called directly (no relay, no Credit, works without Frely); any other model
  * goes to the Frely gateway with the account's API key. The program only ever sees a placeholder key.
@@ -99,7 +108,7 @@ export async function openTaskModel(record: TaskRunRecord, log: (text: string) =
   const requested = record.snapshot.model;
   if (requested === undefined) return undefined;
   const fetchFn = deps.fetchFn ?? fetch;
-  const providers = (await (deps.providers ?? listLocalProviders)()).filter((provider) => !provider.pending);
+  const providers = (await (deps.providers ?? listLocalProviders)()).filter((provider) => !provider.pending && isDirectProvider(provider));
   const ownerOf = (model: string): LocalProviderBinding | undefined => providers.find((provider) => provider.models.includes(model));
   const gateway = await (deps.gateway ?? defaultGateway)();
   const failures: string[] = [];

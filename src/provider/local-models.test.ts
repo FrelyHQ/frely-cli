@@ -113,7 +113,7 @@ test("local_models is listed only when the daemon injects a hub, and its actions
   }
 });
 
-test("an endpoint that wants a key is reported with the terminal command, not passed a key through the tool", async () => {
+test("an endpoint that wants a key is reported with the web page to set it on, and a key never passes through the tool", async () => {
   const server = createServer((_request, response) => { response.writeHead(401).end(); });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   try {
@@ -123,8 +123,8 @@ test("an endpoint that wants a key is reported with the terminal command, not pa
     const hub = createLocalModelsHub({ share: async () => { throw new LocalModelAuthError(401); } });
     const listed = await hub.list(url, new AbortController().signal) as { servers: Array<{ url: string; authRequired?: boolean; hint?: string }> };
     assert.equal(listed.servers[0]?.authRequired, true);
-    assert.match(listed.servers[0]?.hint ?? "", /frely service share model --url .*never goes through this tool/u);
-    await assert.rejects(() => hub.share({ url }, new AbortController().signal), /needs an API key.*frely service share model/u);
+    assert.match(listed.servers[0]?.hint ?? "", /needs an API key.*Frely.s Providers page; it never goes through this tool/u);
+    await assert.rejects(() => hub.share({ url }, new AbortController().signal), /Local Provider model discovery failed with HTTP 401/u);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

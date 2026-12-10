@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
+import { saveProviderKey } from "../provider/key.js";
 import { registerLocalOnlyProvider } from "../provider/register.js";
 import type { LocalProviderBinding } from "../provider/state.js";
 import { buildDefinition, saveDefinition } from "./definition.js";
@@ -128,12 +129,29 @@ test("a path outside the model calls is refused by the proxy", async () => {
 });
 
 test("providers that are only prepared are not used, and a LAN provider is probed at its own address", async () => {
-  const providers: LocalProviderBinding[] = [{ providerId: `prv_${"b".repeat(24)}`, name: "p", driver: "openai-compatible", baseUrl: "http://192.168.201.98:3000/v1", providerBaseUrl: "https://x.test/local-provider/v1", models: ["m"], createdAt: new Date().toISOString(), pending: true }];
+  // A shared Provider from before keys moved to Frely still holds its key here, so it is probed directly; `pending` ones are never used.
+  const providers: LocalProviderBinding[] = [{ providerId: `prv_${"b".repeat(24)}`, name: "p", driver: "openai-compatible", baseUrl: "http://192.168.201.98:3000/v1", providerBaseUrl: "https://x.test/local-provider/v1", models: ["m"], createdAt: new Date().toISOString(), pending: true, hasKey: true }];
   const record = await createTaskRun({ trigger: "manual", snapshot: snapshotOf(buildDefinition({ name: "pend", command: "true", cwd, model: "m" }), []) });
   await assert.rejects(openTaskModel(record, () => undefined, { providers: async () => providers, gateway: noLogin }), /not signed in/u);
   const urls: string[] = [];
   const fetchFn = (async (url: string) => { urls.push(String(url)); return new Response(JSON.stringify({ data: [{ id: "m" }] }), { status: 200 }); }) as unknown as typeof fetch;
+  await saveProviderKey(providers[0]!.providerId, "sk-legacy");
   const opened = await openTaskModel(record, () => undefined, { providers: async () => [{ ...providers[0]!, pending: false }], gateway: noLogin, fetchFn });
   assert.deepEqual(urls, ["http://192.168.201.98:3000/v1/models"]);
   await opened!.close();
+});
+
+test("a shared Provider whose key lives on Frely is called through the gateway, not probed on this computer without a key", async () => {
+  const shared: LocalProviderBinding = { providerId: `prv_${"c".repeat(24)}`, name: "p", driver: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", providerBaseUrl: "https://x.test/local-provider/v1", models: ["m"], createdAt: new Date().toISOString(), slot: "personal" };
+  const record = await createTaskRun({ trigger: "manual", snapshot: snapshotOf(buildDefinition({ name: "gw", command: "true", cwd, model: "m" }), []) });
+  const urls: string[] = [];
+  const fetchFn = (async (url: string) => { urls.push(String(url)); return new Response(JSON.stringify({ data: [{ id: "m" }] }), { status: 200 }); }) as unknown as typeof fetch;
+  // Without a gateway the model is Frely's, not this computer's: nothing is probed on loopback.
+  await assert.rejects(openTaskModel(record, () => undefined, { providers: async () => [shared], gateway: noLogin, fetchFn }), /not signed in/u);
+  assert.deepEqual(urls, []);
+  // A registration kept on this computer (its key is here) is still called directly.
+  const direct = await openTaskModel(record, () => undefined, { providers: async () => [{ ...shared, localOnly: true, providerBaseUrl: "" }], gateway: noLogin, fetchFn });
+  assert.equal(direct!.name, "m");
+  assert.deepEqual(urls, ["http://127.0.0.1:9/v1/models"]);
+  await direct!.close();
 });

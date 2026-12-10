@@ -12,7 +12,7 @@ export interface LocalProviderBinding {
   createdAt: string;
   /** Where the Provider counts: a personal Provider slot or the Creator Plan Provider limit. Absent on bindings saved by older versions. */
   slot?: "personal" | "creator";
-  /** Prepared on the server but not finalized yet; `frely service share model` resumes it. */
+  /** Written only by older CLI versions: prepared on the server, never finalized. A share for the same address resumes it once and clears this. */
   pending?: boolean;
   /** Registered on this computer only: nothing on Frely's servers, so nobody else can reach it and it takes no Provider slot. The id is `lcl_…`. */
   localOnly?: boolean;
@@ -164,7 +164,9 @@ function validateProvider(provider: LocalProviderBinding): void {
   if (!provider.name || provider.name.length > 128) throw new Error("Frely local Provider name is invalid.");
   normalizeLocalOpenAiBaseUrl(provider.baseUrl);
   if (provider.maxConcurrent !== undefined && (!Number.isInteger(provider.maxConcurrent) || provider.maxConcurrent < 1 || provider.maxConcurrent > 64)) throw new Error("Frely local Provider concurrency limit is invalid.");
-  if (provider.models.length < 1 || provider.models.length > 256 || provider.models.some((model) => !isSupportedLocalModelName(model))) throw new Error("Frely local Provider models are invalid.");
+  // A Provider shared without models waits for its key on Frely (the models are filled in there); a local-only registration always names its models.
+  if (provider.models.length > 256 || (provider.models.length < 1 && provider.localOnly)) throw new Error("Frely local Provider models are invalid.");
+  if (provider.models.some((model) => !isSupportedLocalModelName(model))) throw new Error("Frely local Provider models are invalid.");
   if (!Number.isFinite(Date.parse(provider.createdAt))) throw new Error("Frely local Provider creation time is invalid.");
 }
 

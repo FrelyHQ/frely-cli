@@ -78,6 +78,9 @@ export async function openLocalProviderRequest(payload: unknown, signal?: AbortS
   const method = request.method === "GET" || request.method === "POST" ? request.method : null;
   const path = typeof request.path === "string" ? request.path : "";
   if (!method || !ALLOWED_PATHS.has(path) || (path === "/v1/models" ? method !== "GET" : method !== "POST")) throw new Error("Local Provider relay request is not allowed.");
+  // Key-path authorization: the relay resolved the caller's upstream key to this Provider and carries it back, so the cloud's
+  // credential pool (rotation, multiple keys) stays the source of truth. Only the legacy token path falls back to a local key.
+  const relayAuthorization = typeof request.authorization === "string" && request.authorization.length >= 8 && request.authorization.length <= 4096 ? request.authorization : undefined;
   const provider = await getLocalProvider(providerId);
   if (!provider) throw new Error("Local Provider is not configured on this device.");
   // A registration that stays on this computer is for this computer's tasks; remote callers never reach it.
@@ -90,8 +93,8 @@ export async function openLocalProviderRequest(payload: unknown, signal?: AbortS
     return { status: 429, contentType: "application/json", response: new Response(JSON.stringify({ error: { message: "This model endpoint is busy. Try again shortly.", type: "endpoint_busy" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "5" } }) };
   }
   try {
-    const key = provider.hasKey ? await readProviderKey(provider.providerId) : undefined;
-    if (provider.hasKey && !key) throw new Error("The upstream key of this Provider is missing on this computer.");
+    const key = relayAuthorization ?? (provider.hasKey ? await readProviderKey(provider.providerId) : undefined);
+    if (!relayAuthorization && provider.hasKey && !key) throw new Error("The upstream key of this Provider is missing on this computer.");
     const response = await fetch(target, {
       method,
       headers: {
