@@ -23,6 +23,8 @@ export interface TaskSchedule {
   readonly cron: string;
   readonly timezone: string;
   readonly enabled: boolean;
+  /** Omitted for existing schedules: run a missed slot once. */
+  readonly catchUp?: "once" | "skip";
   /** When the schedule was last saved: missed runs are counted from here. */
   readonly since: string;
 }
@@ -53,6 +55,9 @@ export interface TaskDefinition {
   readonly worktree?: boolean;
   /** Runs as root, outside the sandbox, as the exact command the owner approved with `frely task local approve <name> --root` (see root.ts). Part of the hash only when true. */
   readonly root?: true;
+  /** Only the local schedule may start this owner-approved, non-root command. */
+  readonly localUser?: true;
+  readonly localUserApproval?: string;
   readonly schedule?: TaskSchedule;
   /** A resident service: restarted when it exits, no run timeout, never with a schedule (see keep-alive.ts). `stopped` is the owner's stop, kept across restarts and not part of the hash. */
   readonly keepAlive?: { readonly healthUrl?: string; readonly stopped?: boolean };
@@ -78,6 +83,7 @@ export interface TaskDefinitionInput {
   readonly fallbackModels?: readonly string[];
   readonly worktree?: boolean;
   readonly root?: boolean;
+  readonly localUser?: boolean;
   readonly keepAlive?: { readonly healthUrl?: string };
 }
 
@@ -91,7 +97,7 @@ export function isLoopbackUrl(text: string): boolean {
   try { const url = new URL(text); return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]") && url.username === "" && url.password === ""; } catch { return false; }
 }
 
-export function taskHash(definition: Pick<TaskDefinition, "launch" | "runner" | "command" | "cwd" | "network" | "env" | "timeoutSec" | "model" | "fallbackModels" | "worktree"> & { keepAlive?: { healthUrl?: string }; root?: boolean }): string {
+export function taskHash(definition: Pick<TaskDefinition, "launch" | "runner" | "command" | "cwd" | "network" | "env" | "timeoutSec" | "model" | "fallbackModels" | "worktree"> & { keepAlive?: { healthUrl?: string }; root?: boolean; localUser?: boolean }): string {
   const canonical = JSON.stringify({
     runner: definition.runner, ...(definition.launch ? { launch: { kind: definition.launch.kind, command: definition.launch.command, resumeArgs: definition.launch.resumeArgs ?? null } } : {}), command: definition.command, cwd: definition.cwd, network: [...definition.network].sort(),
     env: Object.fromEntries(Object.entries(definition.env).sort(([a], [b]) => a.localeCompare(b))), timeoutSec: definition.timeoutSec,
@@ -99,6 +105,7 @@ export function taskHash(definition: Pick<TaskDefinition, "launch" | "runner" | 
     ...(definition.keepAlive ? { keepAlive: { healthUrl: definition.keepAlive.healthUrl ?? null } } : {}),
     // Only when true, so the hash of every task that is not a root task stays what it was.
     ...(definition.root ? { root: true } : {}),
+    ...(definition.localUser ? { localUser: true } : {}),
   });
   return createHash("sha256").update(canonical).digest("hex");
 }
@@ -130,6 +137,12 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
     if (input.keepAlive) throw new Error("--root cannot be combined with --keep-alive.");
     if (input.worktree === true) throw new Error("--root cannot be combined with a worktree.");
   }
+  if (input.localUser === true) {
+    if (runner !== "script" || input.root || input.keepAlive || input.worktree || network.length || Object.keys(env).length || input.model !== undefined || input.fallbackModels?.length) {
+      throw new Error("--local-user is only for a scheduled plain command, without root, a worktree, keep-alive, a model, sites or custom environment.");
+    }
+    if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("--local-user is not supported on this system (macOS and Linux only).");
+  }
   const timeoutSec = input.keepAlive ? MAX_TIMEOUT_SEC : (input.timeoutSec ?? DEFAULT_TIMEOUT_SEC);
   if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC) throw new Error(`The timeout must be 1 to ${MAX_TIMEOUT_SEC} seconds.`);
   const stamp = now.toISOString();
@@ -140,6 +153,7 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
     ...(input.worktree === true ? { worktree: true } : {}),
     ...(input.keepAlive ? { keepAlive: { ...(input.keepAlive.healthUrl === undefined ? {} : { healthUrl: input.keepAlive.healthUrl }) } } : {}),
     ...(input.root === true ? { root: true as const } : {}),
+    ...(input.localUser === true ? { localUser: true as const } : {}),
   };
   const hash = taskHash(core);
   // Approvals follow the sites: a site that stays keeps its approval.
@@ -150,12 +164,13 @@ export function buildDefinition(input: TaskDefinitionInput, previous?: TaskDefin
   };
 }
 
-export function buildSchedule(cron: string, timezone: string | undefined, now = new Date()): TaskSchedule {
+export function buildSchedule(cron: string, timezone: string | undefined, now = new Date(), catchUp: string = "once"): TaskSchedule {
+  if (catchUp !== "once" && catchUp !== "skip") throw new Error("--catch-up must be once or skip.");
   const zone = timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC";
   if (!isValidTimezone(zone)) throw new Error(`Unknown time zone ${JSON.stringify(zone)}. Use an IANA name such as Asia/Shanghai or UTC.`);
   const spec = parseCron(cron);
   if (nextCronTime(spec, zone, now.getTime()) === undefined) throw new Error("This schedule never runs.");
-  return { cron: cron.trim().replace(/\s+/gu, " "), timezone: zone, enabled: true, since: now.toISOString() };
+  return { cron: cron.trim().replace(/\s+/gu, " "), timezone: zone, enabled: true, since: now.toISOString(), ...(catchUp === "skip" ? { catchUp } : {}) };
 }
 
 export function approvedSites(definition: Pick<TaskDefinition, "network" | "approvals">, now = Date.now()): string[] {

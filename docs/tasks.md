@@ -1,13 +1,14 @@
 # Tasks on this computer
 
-`frely task` defines commands that run on this computer, by hand or on a cron schedule, inside the Frely command sandbox.
+`frely task` defines commands that run on this computer, by hand or on a cron schedule. The Frely command sandbox is the default.
 
 ```
-frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--cron "<m h dom mon dow>" [--tz <zone>]] [--replace] [--root] (-- <command...> | --command-file <path>)
+frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--cron "<m h dom mon dow>" [--tz <zone>] [--catch-up once|skip]] [--replace] [--root | --local-user] (-- <command...> | --command-file <path>)
 frely task local list | show <name> | remove <name>
-frely task local schedule <name> (--cron "<m h dom mon dow>" [--tz <zone>] | --pause | --resume | --clear)
+frely task local schedule <name> (--cron "<m h dom mon dow>" [--tz <zone>] [--catch-up once|skip] | --pause | --resume | --clear)
 frely task local approve <name>
 frely task local approve <name> --root [--revoke]
+frely task local approve <name> --local-user [--revoke]
 frely task local start <name> [--wait [--wait-sec <n>]]
 frely result list [<name>]                 # task runs and item calls share runs, result and cancel
 frely result [<runId>|--last] [--wait [--wait-sec <n>]]
@@ -18,14 +19,27 @@ frely result cancel [<runId>|--last]
 ## How a run works
 
 - **Its own worker.** `start` (and the schedule) creates a run record and starts a detached worker process. The run keeps going when the terminal closes, the command that started it is cut off, or the device's connection to Frely drops and reconnects. A run whose worker died (reboot, kill) is reported as `interrupted`.
-- **Sandbox.** The command can write its folder (`--cwd`) and the temp folder, cannot read credential folders, and can reach only the sites given with `--net`, each approved by the owner through an approval link (`frely task local approve`; a schedule uses only the sites approved when it fires). A computer that cannot sandbox (Windows, Linux without bubblewrap) refuses to run tasks.
-- **A fixed copy.** A run uses the definition as it was when it started. Definitions, run records and logs live under `~/.config/frely/tasks`, outside every task's folder, so a task cannot edit its own definition.
+- **Sandbox.** The command can write its folder (`--cwd`) and the temp folder, cannot read credential folders, and can reach only the sites given with `--net`, each approved by the owner through an approval link (`frely task local approve`; a schedule uses only the sites approved when it fires). A computer that cannot sandbox (Windows, Linux without bubblewrap) refuses to run sandboxed tasks.
+- **A fixed copy.** A sandboxed run uses the definition as it was when it started. Definitions, run records and logs live under `~/.config/frely/tasks`, outside the sandboxed task folder. An approved local-user task checks the current definition again before launching.
 - **Result.** Status, exit code and the end of the log. `result --wait` waits at most 100 seconds; call it again if the run is still going.
 - **Limits.** At most 8 runs at the same time on a computer (`FRELY_TASK_MAX_CONCURRENT` lowers or raises it, 1 to 64). Runs and logs are kept for 14 days; a log is capped at 8 MiB.
 
 ## Schedules
 
-Five cron fields in an IANA time zone (default: this computer's). When both day-of-month and day-of-week are restricted, either matching is enough. The background service (`frely link on`) holds the clock. A slot missed while the computer was off or asleep runs once when the service is back, if it is at most a day old. A task still running from the last slot is skipped (a `skipped` run is recorded), not doubled.
+Five cron fields in an IANA time zone (default: this computer's). When both day-of-month and day-of-week are restricted, either matching is enough. The background service (`frely link on`) holds the clock. A slot missed while the computer was off or asleep runs once when the service is back, if it is at most a day old. A task still running from the last slot is skipped (a `skipped` run is recorded), not doubled. Use `--catch-up skip` to start only in the scheduled minute; use `--catch-up once` for the original behavior, which remains the default. Changing the cron without that flag preserves the existing choice.
+
+## Local-user schedules (macOS and Linux)
+
+For a plain local maintenance command that needs the current user's access to the computer but does not need root:
+
+```sh
+frely task local add my-maintenance --cwd /absolute/task/folder --cron "30 9 * * *" --catch-up skip --local-user -- /absolute/path/to/maintenance
+frely task local approve my-maintenance --local-user
+```
+
+Review and approve the displayed command, working directory, timeout and schedule at your own terminal. This is a separate mode, off by default. Frely runs only from its local schedule, as your account, outside the sandbox, with a fixed environment. It supplies no remote inputs, credentials, models, or custom environment; it refuses sharing, manual starts and remote control. It does not use sudo. The operating system does not confine approved code to the task folder or approved network sites, so trust the code and all files it calls, including future changes.
+
+Adding or replacing a task or changing the cron, time zone or catch-up policy requires approval of the new definition. Pause/resume without editing keeps approval. To stop future starts, pause the task or run `frely task local approve my-maintenance --local-user --revoke`; stop an in-flight run with `frely result cancel <runId>`.
 
 ## Models
 

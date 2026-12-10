@@ -46,6 +46,7 @@ export function freeLoopbackPort(): Promise<number> {
 
 /** Why a definition may not be shared as it is (T3); undefined when it may. */
 export async function shareRefusal(definition: TaskDefinition, options: Pick<ShareOptions, "chargeMyCredit" | "workspace">, providers = listLocalProviders): Promise<string | undefined> {
+  if (definition.localUser === true) return `${definition.name} can only run from the device owner’s local schedule and cannot be shared.`;
   if (definition.root === true) return `${definition.name} runs as root and cannot be shared: callers supply its input, and nothing a caller sends may reach a root run.`;
   if (definition.model !== undefined && !options.chargeMyCredit) {
     const local = (await providers()).some((provider) => !provider.pending && provider.models.includes(definition.model!));

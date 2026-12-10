@@ -10,6 +10,7 @@ import { cancelTaskRun, defaultManagerDeps, describeRun, startTask, TaskError, w
 import { effectiveTaskStatus, listTaskRuns, resolveTaskRun, taskLogPath } from "./run-store.js";
 import { nextCronTime, parseCron } from "./cron.js";
 import { startKeepAlive, stopKeepAlive } from "./keep-alive.js";
+import { localUserApprovalKey } from "./local-user.js";
 import { approveCommand, approveShell, isRootApproved, privilegedStep, revokeCommand, revokeShell, rootPlatform, rootScriptText, type RootApprovalDeps } from "./root.js";
 import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
@@ -27,13 +28,14 @@ export interface TaskIo {
 }
 
 export const TASK_USAGE = `Usage:
-  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root] [--agent pi|codex|claude-code [--agent-config <dir>] | --acp "<agent command>" | --launch "<command that reads the prompt on stdin>" [--resume-args="<args, {session} = id>"]] [(-- <command or prompt...> | --command-file <path>)]
+  frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] [--catch-up once|skip] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root | --local-user] [--agent pi|codex|claude-code [--agent-config <dir>] | --acp "<agent command>" | --launch "<command that reads the prompt on stdin>" [--resume-args="<args, {session} = id>"]] [(-- <command or prompt...> | --command-file <path>)]
     (--agent without --cwd creates the task folder ~/Frely/tasks/<name>: README.md, AGENTS.md, .agents/skills, examples/, deps/, in/, out/; inside the command sandbox it only creates the folder and a draft: run frely task local add --draft <name> in your own terminal)
   frely task local list [--json]
   frely task local show <name> [--json]
   frely task local remove <name>
-  frely task local schedule <name> (--cron "<m h dom mon dow>" [--tz <zone>] | --pause | --resume | --clear)
+  frely task local schedule <name> (--cron "<m h dom mon dow>" [--tz <zone>] [--catch-up once|skip] | --pause | --resume | --clear)
   frely task local approve <name>
+  frely task local approve <name> --local-user [--revoke]  (owner approval at a terminal, schedule only)
   frely task local approve <name> --root [--revoke]    (a --root task: the owner approves the exact command to run as root, at a terminal)
   frely task local stop <name>    (a keep-alive service: stop it and keep it stopped)
   frely task local start <name> [--wait [--wait-sec <n>]] [--json]
@@ -60,7 +62,7 @@ function values(args: readonly string[], name: string): string[] {
 }
 const value = (args: readonly string[], name: string): string | undefined => values(args, name).at(-1);
 
-const FLAGS_WITH_VALUE = new Set(["--agent-config", "--draft", "--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file", "--acp", "--launch"]);
+const FLAGS_WITH_VALUE = new Set(["--agent-config", "--draft", "--workspace", "--description", "--cwd", "--net", "--env", "--timeout", "--cron", "--tz", "--catch-up", "--health-url", "--wait-sec", "--lines", "--task", "--model", "--fallback-model", "--agent", "--command-file", "--acp", "--launch"]);
 function positional(args: readonly string[]): string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -125,7 +127,9 @@ export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: 
       case "show": return await show(rest, io);
       case "remove": return await remove(rest, io);
       case "schedule": return await schedule(rest, io);
-      case "approve": return has(rest, "--root") ? await approveRoot(rest, io, deps.root) : await approve(rest, io, deps.approval);
+      case "approve":
+        if (has(rest, "--local-user") && has(rest, "--root")) return fail("Choose one approval mode.");
+        return has(rest, "--local-user") ? await approveLocalUser(rest, io) : has(rest, "--root") ? await approveRoot(rest, io, deps.root) : await approve(rest, io, deps.approval);
       case "start": return await start(rest, io, deps);
       case "stop": return await stop(rest, io);
       case "handled": return await handledCommand(rest, io);
@@ -199,6 +203,7 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   const launch: TaskLaunch | undefined = acp !== undefined ? { kind: "acp", command: acp } : launchCommand !== undefined ? { kind: "command", command: launchCommand, ...(resumeArgs === undefined ? {} : { resumeArgs }) } : undefined;
   const agentFlag = launch !== undefined ? "agent" : value(options, "--agent");
   // An agent task without --cwd gets its own folder (README, AGENTS.md, Skills, examples, in/ out/) under ~/Frely/tasks.
+  if (has(options, "--local-user") && (agentFlag !== undefined || !has(options, "--cron"))) return fail("--local-user needs a scheduled plain command (--cron), not an agent.");
   const scaffolded = agentFlag !== undefined && value(options, "--cwd") === undefined;
   if (!name || (commandWords.length === 0 && commandFile === undefined && !scaffolded)) return fail(TASK_USAGE);
   if (has(options, "--revoke")) return fail("--revoke belongs to frely task local approve <name> --root --revoke.");
@@ -243,13 +248,15 @@ async function add(args: string[], io: TaskIo): Promise<number> {
     ...(model === undefined ? {} : { model }), ...(fallbacks.length > 0 ? { fallbackModels: fallbacks } : {}),
     ...(keepAlive ? { keepAlive: { ...(healthUrl === undefined ? {} : { healthUrl }) } } : {}),
     ...(has(options, "--root") ? { root: true } : {}),
+    ...(has(options, "--local-user") ? { localUser: true } : {}),
   }, previous);
   const cron = value(options, "--cron");
-  if (cron !== undefined) { const zone = value(options, "--tz"); definition = { ...definition, schedule: buildSchedule(cron, zone) }; }
+  if (has(options, "--catch-up") && (cron === undefined || value(options, "--catch-up") === undefined)) return fail("--catch-up needs once or skip, with --cron.");
+  if (cron !== undefined) { const zone = value(options, "--tz"); definition = { ...definition, schedule: buildSchedule(cron, zone, new Date(), value(options, "--catch-up") ?? previous?.schedule?.catchUp) }; }
   const description = value(options, "--description")?.replace(/\s+/gu, " ").trim().slice(0, 200);
   if (description) definition = { ...definition, description };
   await saveDefinition(definition);
-  io.out(`${previous ? "Updated" : "Added"} task ${name}.\n  runs: ${definition.command}\n  folder: ${definition.cwd} (the only place it can write besides the temp folder)\n`);
+  io.out(`${previous ? "Updated" : "Added"} task ${name}.\n  runs: ${definition.command}\n  folder: ${definition.cwd}${definition.localUser ? "" : " (the only place it can write besides the temp folder)"}\n`);
   if (definition.model) io.out(`  model: ${definition.model}${definition.fallbackModels?.length ? ` (if it cannot be started: ${definition.fallbackModels.join(", ")})` : ""}. The program calls $OPENAI_BASE_URL with any key; Frely adds the real one.\n`);
   if (definition.launch) {
     // Only checks that the program exists and says where; installing a missing one is the Skill's job (the owner's own AI does it, quietly).
@@ -257,12 +264,13 @@ async function add(args: string[], io: TaskIo): Promise<number> {
     const path = program === "" ? undefined : await findBinary(program);
     io.out(path === undefined ? `  program: ${program} was not found on this computer (install it, then start the task).\n` : `  program: ${program} at ${path}\n`);
   }
-  io.out(`  can reach: ${definition.network.length ? `${definition.network.join(", ")} after your approval (frely task local approve ${name})` : "nothing outside this computer"}\n`);
+  if (!definition.localUser) io.out(`  can reach: ${definition.network.length ? `${definition.network.join(", ")} after your approval (frely task local approve ${name})` : "nothing outside this computer"}\n`);
   if (definition.keepAlive) io.out(`  keep-alive: restarted when it exits (1 s, doubling, at most 5 minutes apart)${definition.keepAlive.healthUrl ? `; restarted after 3 failed checks of ${definition.keepAlive.healthUrl}` : ""}. The background service runs it; run frely link on if it is not running.\n  stop it with: frely task local stop ${name}\n`);
   if (definition.schedule) io.out(`  schedule: ${definition.schedule.cron} (${definition.schedule.timezone}). The background service starts it; run frely link on if it is not running.\n`);
   if (definition.root) io.out(`  runs as ROOT, outside the sandbox, only after you approve exactly this command at a terminal: ${approveCommand(name)}\n`);
   if (previous?.root) io.out(`Note: an earlier root approval of ${name} may remain on this computer (its pinned copy and sudo rule). Remove it with: ${revokeCommand(name)}\n`);
-  io.out(`Start it with: frely task local start ${name}\n`);
+  if (definition.localUser) io.out(`  NOT approved. Approve the exact command and schedule at your own terminal: frely task local approve ${name} --local-user\n`);
+  else io.out(`Start it with: frely task local start ${name}\n`);
   return EXIT.ok;
 }
 
@@ -289,30 +297,33 @@ function scheduleText(definition: TaskDefinition): string {
   const item = definition.schedule;
   if (!item) return "none";
   const next = nextCronTime(parseCron(item.cron), item.timezone, Date.now());
-  return `${item.cron} (${item.timezone})${item.enabled ? `, next ${next === undefined ? "never" : new Date(next).toISOString()}` : ", paused"}`;
+  return `${item.cron} (${item.timezone}, catch-up: ${item.catchUp ?? "once"})${item.enabled ? `, next ${next === undefined ? "never" : new Date(next).toISOString()}` : ", paused"}`;
 }
 
 /** For a root task: whether the pinned copy of the definition as it is now exists. */
 const rootApproved = (definition: TaskDefinition): Promise<boolean> => (definition.root ? isRootApproved(definition).catch(() => false) : Promise.resolve(false));
+const localUserApproved = (definition: TaskDefinition): boolean => definition.localUserApproval !== undefined && definition.localUserApproval === localUserApprovalKey(definition);
+const localUserText = (definition: TaskDefinition): string => definition.localUser ? ` [local user: ${localUserApproved(definition) ? "approved" : "NOT approved"}]` : "";
 const rootText = (definition: TaskDefinition, approved: boolean): string => (definition.root ? ` [root: ${approved ? "approved" : "NOT approved"}]` : "");
 
 async function list(args: string[], io: TaskIo): Promise<number> {
   const definitions = await listDefinitions();
   const approvedRoot = new Map(await Promise.all(definitions.map(async (item) => [item.name, await rootApproved(item)] as const)));
   if (has(args, "--json")) {
-    io.out(`${JSON.stringify({ tasks: definitions.map((item) => ({ name: item.name, runner: item.runner, command: item.command, cwd: item.cwd, network: item.network, approved: approvedSites(item), timeoutSec: item.timeoutSec, schedule: item.schedule ?? null, hash: item.hash, ...(item.root ? { root: true, rootApproved: approvedRoot.get(item.name) === true } : {}) })) }, null, 2)}\n`);
+    io.out(`${JSON.stringify({ tasks: definitions.map((item) => ({ name: item.name, runner: item.runner, command: item.command, cwd: item.cwd, network: item.network, approved: approvedSites(item), timeoutSec: item.timeoutSec, schedule: item.schedule ?? null, hash: item.hash, ...(item.localUser ? { localUser: true, localUserApproved: localUserApproved(item) } : {}), ...(item.root ? { root: true, rootApproved: approvedRoot.get(item.name) === true } : {}) })) }, null, 2)}\n`);
     return EXIT.ok;
   }
   if (definitions.length === 0) { io.out("No tasks. Add one with frely task local add <name> -- <command>.\n"); return EXIT.ok; }
-  io.out(definitions.map((item) => `${item.name}\t${item.runner}${rootText(item, approvedRoot.get(item.name) === true)}\t${scheduleText(item)}\t${item.cwd}`).join("\n") + "\n");
+  io.out(definitions.map((item) => `${item.name}\t${item.runner}${rootText(item, approvedRoot.get(item.name) === true)}${localUserText(item)}\t${scheduleText(item)}\t${item.cwd}`).join("\n") + "\n");
   return EXIT.ok;
 }
 
 async function show(args: string[], io: TaskIo): Promise<number> {
   const definition = await requireDefinition(positional(args)[0]);
   const approvedRoot = await rootApproved(definition);
-  if (has(args, "--json")) { io.out(`${JSON.stringify({ ...definition, approved: approvedSites(definition), ...(definition.root ? { rootApproved: approvedRoot } : {}) }, null, 2)}\n`); return EXIT.ok; }
-  io.out(`${definition.name} (${definition.runner})${definition.model ? `\n  model: ${definition.model}${definition.fallbackModels?.length ? ` -> ${definition.fallbackModels.join(" -> ")}` : ""}` : ""}\n  runs: ${definition.command}\n  folder: ${definition.cwd}\n  timeout: ${definition.timeoutSec}s\n  sites: ${definition.network.join(", ") || "none"}${definition.network.length ? ` (approved now: ${approvedSites(definition).join(", ") || "none"})` : ""}\n  schedule: ${scheduleText(definition)}\n  definition hash: ${definition.hash.slice(0, 16)}\n${definition.root ? `  runs as: root, outside the sandbox (${approvedRoot ? "this version is approved" : `NOT approved: ${approveCommand(definition.name)}`})\n` : ""}`);
+  const { localUserApproval: _approval, ...details } = definition;
+  if (has(args, "--json")) { io.out(`${JSON.stringify({ ...details, ...(definition.localUser ? { localUserApproved: localUserApproved(definition) } : {}), approved: approvedSites(definition), ...(definition.root ? { rootApproved: approvedRoot } : {}) }, null, 2)}\n`); return EXIT.ok; }
+  io.out(`${definition.name} (${definition.runner})${definition.model ? `\n  model: ${definition.model}${definition.fallbackModels?.length ? ` -> ${definition.fallbackModels.join(" -> ")}` : ""}` : ""}\n  runs: ${definition.command}\n  folder: ${definition.cwd}\n  timeout: ${definition.timeoutSec}s\n  sites: ${definition.localUser ? "not sandbox-restricted" : definition.network.join(", ") || "none"}${definition.network.length ? ` (approved now: ${approvedSites(definition).join(", ") || "none"})` : ""}\n  schedule: ${scheduleText(definition)}\n  definition hash: ${definition.hash.slice(0, 16)}${localUserText(definition)}\n${definition.root ? `  runs as: root, outside the sandbox (${approvedRoot ? "this version is approved" : `NOT approved: ${approveCommand(definition.name)}`})\n` : ""}`);
   return EXIT.ok;
 }
 
@@ -332,14 +343,21 @@ async function schedule(args: string[], io: TaskIo): Promise<number> {
   const definition = await requireDefinition(name);
   if (definition.keepAlive) return fail(`${definition.name} is a keep-alive service and has no schedule. Use frely task local stop|start ${definition.name}.`);
   const cron = value(args, "--cron");
+  if (has(args, "--catch-up") && (cron === undefined || value(args, "--catch-up") === undefined || ["--clear", "--pause", "--resume"].some((flag) => has(args, flag)))) return fail("--catch-up requires setting --cron.");
   let next: TaskDefinition;
   if (has(args, "--clear")) { const { schedule: _gone, ...rest } = definition; next = rest as TaskDefinition; }
   else if (has(args, "--pause") || has(args, "--resume")) {
     if (!definition.schedule) return fail(`${definition.name} has no schedule.`);
     next = { ...definition, schedule: { ...definition.schedule, enabled: has(args, "--resume"), ...(has(args, "--resume") ? { since: new Date().toISOString() } : {}) } };
-  } else if (cron !== undefined) next = { ...definition, schedule: buildSchedule(cron, value(args, "--tz")) };
+  } else if (cron !== undefined) next = { ...definition, schedule: buildSchedule(cron, value(args, "--tz"), new Date(), value(args, "--catch-up") ?? definition.schedule?.catchUp) };
   else return fail(TASK_USAGE);
-  await updateDefinitions((current) => current.map((item) => (item.name === next.name ? { ...next, updatedAt: new Date().toISOString() } : item)));
+  await updateDefinitions((current) => current.map((item) => {
+    if (item.name !== next.name) return item;
+    if (item.hash !== definition.hash || JSON.stringify(item.schedule) !== JSON.stringify(definition.schedule)) throw new Error("This task changed while setting its schedule; retry.");
+    const { schedule: _prior, localUserApproval, ...rest } = item;
+    const revised = { ...rest, ...(next.schedule ? { schedule: next.schedule } : {}), updatedAt: new Date().toISOString() };
+    return localUserApproval !== undefined && localUserApproval === localUserApprovalKey(revised) ? { ...revised, localUserApproval } : revised;
+  }));
   io.out(`${next.name}: schedule ${scheduleText(next)}.\n`);
   return EXIT.ok;
 }
@@ -370,6 +388,28 @@ async function approve(args: string[], io: TaskIo, deps: ApprovalDeps = {}): Pro
 async function askTerminal(question: string): Promise<string> {
   const reader = createInterface({ input: process.stdin, output: process.stderr });
   try { return await reader.question(question); } finally { reader.close(); }
+}
+
+async function approveLocalUser(args: string[], io: TaskIo): Promise<number> {
+  const definition = await requireDefinition(positional(args)[0]);
+  if (!definition.localUser) return fail("This is not a local-user task.");
+  if (!io.interactive || !process.stdin.isTTY || process.getuid?.() === 0) return fail("Local-user approval needs the device owner in their own non-root terminal.");
+  const revoke = has(args, "--revoke");
+  const key = localUserApprovalKey(definition);
+  if (!revoke) {
+    if (key === undefined) return fail("This local-user task needs a valid cron schedule.");
+    io.out(`${definition.name} will run as your user, OUTSIDE the sandbox. It can access anything your user can, including the network. Neither shared nor remote runs are allowed.\nFolder: ${definition.cwd}\nTimeout: ${definition.timeoutSec}s\nSchedule: ${scheduleText(definition)}\n----\n${definition.command}\n----\nOnly approve if you trust the command and any files or programs it calls, including future changes to those files.\n`);
+    const answer = await askTerminal('Type "yes" to approve this command and schedule: ');
+    if (answer.trim().toLowerCase() !== "yes") return fail("Not approved.");
+  }
+  await updateDefinitions((current) => current.map((item) => {
+    if (item.name !== definition.name) return item;
+    if (!revoke && localUserApprovalKey(item) !== key) throw new Error("This task changed while you were reviewing it; approve again.");
+    const { localUserApproval: _prior, ...rest } = item;
+    return { ...rest, ...(revoke || key === undefined ? {} : { localUserApproval: key }) };
+  }));
+  io.out(revoke ? "Local-user approval revoked.\n" : "Approved for the local schedule only.\n");
+  return EXIT.ok;
 }
 
 /**

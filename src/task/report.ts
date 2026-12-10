@@ -66,6 +66,7 @@ export async function controlLocalTask(args: Record<string, unknown>, deps: Mana
   const name = typeof args.name === "string" ? args.name : "";
   const definition: TaskDefinition | undefined = name ? await getDefinition(name) : undefined;
   if (!definition) throw new Error("No task with that name on this computer.");
+  if (definition.localUser === true) throw new Error("This task uses the device owner’s local-user schedule. Manage it at a terminal on this computer.");
   if (action === "stop" || action === "start" || action === "restart" || (action === "run" && definition.keepAlive)) {
     if (!definition.keepAlive) throw new Error(`${name} is not a keep-alive service.`);
     if (action === "stop") { await stopKeepAlive(name); return { status: "stopped" }; }
@@ -82,11 +83,16 @@ export async function controlLocalTask(args: Record<string, unknown>, deps: Mana
   let next: TaskDefinition;
   if (action === "schedule") {
     if (typeof args.cron !== "string") throw new Error("cron is required.");
-    next = { ...definition, schedule: buildSchedule(args.cron, typeof args.timezone === "string" && args.timezone ? args.timezone : undefined, now) };
+    next = { ...definition, schedule: buildSchedule(args.cron, typeof args.timezone === "string" && args.timezone ? args.timezone : undefined, now, definition.schedule?.catchUp) };
   } else {
     if (!definition.schedule) throw new Error(`${name} has no schedule.`);
     next = { ...definition, schedule: { ...definition.schedule, enabled: action === "resume", ...(action === "resume" ? { since: now.toISOString() } : {}) } };
   }
-  await updateDefinitions((current) => current.map((item) => (item.name === name ? { ...next, updatedAt: now.toISOString() } : item)));
+  await updateDefinitions((current) => current.map((item) => {
+    if (item.name !== name) return item;
+    if (item.localUser || item.hash !== definition.hash || JSON.stringify(item.schedule) !== JSON.stringify(definition.schedule)) throw new Error("The task changed; retry with its current definition.");
+    const { schedule: _prior, ...rest } = item;
+    return { ...rest, ...(next.schedule ? { schedule: next.schedule } : {}), updatedAt: now.toISOString() };
+  }));
   return { status: "updated" };
 }
