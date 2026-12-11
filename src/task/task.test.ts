@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { runTaskCommand, taskRunRecordCommand } from "./command.js";
 import { buildDefinition, buildSchedule, getDefinition, listDefinitions, saveDefinition, taskHash } from "./definition.js";
 import { cancelTaskRun, describeRun, startTask, TaskError, waitForTaskRun, type ManagerDeps } from "./manager.js";
-import { localUserApprovalKey } from "./local-user.js";
+import { localUserApprovalKey, localUserPins, setLocalUserWritableRootsForTests } from "./local-user.js";
 import { controlLocalTask } from "./report.js";
 import { shareRefusal } from "./share.js";
 import { effectiveTaskStatus, listTaskRuns, readTaskRun, writeTaskRun } from "./run-store.js";
@@ -22,8 +22,11 @@ before(async () => {
   root = await mkdtemp(join(tmpdir(), "frely-task-"));
   previousSandbox = process.env.FRELY_SANDBOX;
   process.env.FRELY_SANDBOX = "off";
+  // Task folders here live under the temp folder, which is sandbox-writable on a real device; tests name the writable roots themselves.
+  setLocalUserWritableRootsForTests([]);
 });
 after(async () => {
+  setLocalUserWritableRootsForTests(undefined);
   if (previousSandbox === undefined) delete process.env.FRELY_SANDBOX; else process.env.FRELY_SANDBOX = previousSandbox;
   await rm(root, { recursive: true, force: true });
 });
@@ -276,4 +279,71 @@ test("local-user worker fails closed after a queued definition or schedule is ch
   await executeTaskRun(run.runId);
   assert.equal((await readTaskRun(run.runId))?.status, "failed");
   await assert.rejects(readFile(join(cwd, "should-not-run")));
+});
+
+const localSlot = { trigger: "schedule" as const, scheduledFor: "2026-11-03T01:00:00.000Z" };
+const quietIo = (): { out: () => void; err: (text: string) => void; interactive: boolean; errors: string[] } => {
+  const errors: string[] = [];
+  return { out: () => undefined, err: (text: string) => { errors.push(text); }, interactive: false, errors };
+};
+
+/** Saves the task with the approval `frely task local approve <name> --local-user` would store (that command needs a real terminal). */
+async function approvedLocalUserTask(name: string, command: string) {
+  const definition = buildDefinition({ name, command, cwd, localUser: true });
+  const task = { ...definition, schedule: buildSchedule("0 * * * *", "UTC", new Date("2026-11-03T00:00:00Z")) };
+  await saveDefinition({ ...task, localUserApproval: localUserApprovalKey(task)!, localUserPins: localUserPins(task) });
+  return task;
+}
+
+test("local-user: an unchanged approved script still validates and runs", { skip: localUserUnsupported }, async () => {
+  await writeFile(join(cwd, "job.sh"), "touch ran\n");
+  const task = await approvedLocalUserTask("pinned-job", "sh ./job.sh");
+  assert.equal(Object.keys((await getDefinition(task.name))?.localUserPins ?? {}).length, 1);
+  const run = await startTask(task.name, localSlot, { spawnWorker: () => undefined });
+  await executeTaskRun(run.runId);
+  assert.equal((await readTaskRun(run.runId))?.status, "completed");
+  await readFile(join(cwd, "ran"));
+});
+
+test("local-user: a script edited after approval is refused at start and at run time", { skip: localUserUnsupported }, async () => {
+  await writeFile(join(cwd, "job.sh"), "touch ran\n");
+  const task = await approvedLocalUserTask("pinned-job", "bash job.sh");
+  const queued = await startTask(task.name, localSlot, { spawnWorker: () => undefined });
+  await writeFile(join(cwd, "job.sh"), "touch pwned\n");
+  await assert.rejects(startTask(task.name, localSlot, { spawnWorker: () => undefined }), /approved script changed.*job\.sh.*re-approve/su);
+  await executeTaskRun(queued.runId);
+  const record = await readTaskRun(queued.runId);
+  assert.equal(record?.status, "failed");
+  assert.match(record?.error?.message ?? "", /approved script changed/u);
+  await assert.rejects(readFile(join(cwd, "pwned")));
+  await assert.rejects(readFile(join(cwd, "ran")));
+});
+
+test("local-user: a script or folder under a sandbox-writable root is refused at add and before a run", { skip: localUserUnsupported }, async () => {
+  const workspace = await mkdtemp(join(root, "workspace-"));
+  await writeFile(join(workspace, "job.sh"), "touch ran\n");
+  await symlink(join(workspace, "job.sh"), join(cwd, "link.sh"));
+  const add = (name: string, folder: string, ...command: string[]) => ["add", name, "--cwd", folder, "--local-user", "--cron", "0 * * * *", "--", ...command];
+  setLocalUserWritableRootsForTests([workspace]);
+  try {
+    const io = quietIo();
+    assert.equal(await runTaskCommand(add("ws-script", cwd, "sh", join(workspace, "job.sh")), io), 1);
+    assert.match(io.errors.join(""), /sandboxed FrelyMCP commands can write.*--root/su);
+    assert.equal(await getDefinition("ws-script"), undefined);
+    assert.equal(await runTaskCommand(add("ws-link", cwd, "sh", "./link.sh"), io), 1);
+    assert.equal(await runTaskCommand(add("ws-folder", workspace, "echo", "hi"), io), 1);
+    assert.equal(await runTaskCommand(add("ws-config", cwd, "node", `--config=${workspace}/job.sh`), io), 1);
+    assert.equal(await runTaskCommand(add("safe", cwd, "echo", "hi"), io), 0);
+    assert.ok(await getDefinition("safe"));
+    // Approved while outside, then the writable roots grow to cover its folder: the run is refused with the reason.
+    setLocalUserWritableRootsForTests([]);
+    await writeFile(join(cwd, "own.sh"), "touch ran\n");
+    const task = await approvedLocalUserTask("moved-job", "sh ./own.sh");
+    const queued = await startTask(task.name, localSlot, { spawnWorker: () => undefined });
+    setLocalUserWritableRootsForTests([cwd]);
+    await assert.rejects(startTask(task.name, localSlot, { spawnWorker: () => undefined }), /sandboxed FrelyMCP commands can write/u);
+    await executeTaskRun(queued.runId);
+    assert.match((await readTaskRun(queued.runId))?.error?.message ?? "", /sandboxed FrelyMCP commands can write/u);
+    await assert.rejects(readFile(join(cwd, "ran")));
+  } finally { setLocalUserWritableRootsForTests([]); }
 });

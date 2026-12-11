@@ -58,6 +58,8 @@ export interface TaskDefinition {
   /** Only the local schedule may start this owner-approved, non-root command. */
   readonly localUser?: true;
   readonly localUserApproval?: string;
+  /** Real path -> sha256 of each existing file the command names, as approved (local-user.ts). A changed file stops the task. */
+  readonly localUserPins?: Readonly<Record<string, string>>;
   readonly schedule?: TaskSchedule;
   /** A resident service: restarted when it exits, no run timeout, never with a schedule (see keep-alive.ts). `stopped` is the owner's stop, kept across restarts and not part of the hash. */
   readonly keepAlive?: { readonly healthUrl?: string; readonly stopped?: boolean };
