@@ -1,3 +1,4 @@
+import { checkTeamWorkshopEndpoint, readWorkshopWorkerKey, runTeamWorkshopWorker } from "./team-workshop-worker.js";
 import { readFile, rm, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { findBinary } from "../agents/detect.js";
@@ -28,6 +29,7 @@ export interface TaskIo {
 }
 
 export const TASK_USAGE = `Usage:
+  frely task local workshop connect <https-workshop-endpoint> (macOS, owner terminal)
   frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] [--catch-up once|skip] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root | --local-user] [--agent pi|codex|claude-code [--agent-config <dir>] | --acp "<agent command>" | --launch "<command that reads the prompt on stdin>" [--resume-args="<args, {session} = id>"]] [(-- <command or prompt...> | --command-file <path>)]
     (--agent without --cwd creates the task folder ~/Frely/tasks/<name>: README.md, AGENTS.md, .agents/skills, examples/, deps/, in/, out/; inside the command sandbox it only creates the folder and a draft: run frely task local add --draft <name> in your own terminal)
   frely task local list [--json]
@@ -121,6 +123,17 @@ export async function runTaskCommand(args: readonly string[], io: TaskIo, deps: 
     const [action, ...rest] = args;
     const inSandbox = sandboxedTaskCommand(action, process.env, rest);
     if (inSandbox) { io.err(`${inSandbox}\n`); return EXIT.cli; }
+    if (action === "workshop") {
+      if (rest.length !== 2 || rest[0] !== "connect" || !rest[1]) return fail("Usage: frely task local workshop connect <https-workshop-endpoint>");
+      const endpoint = checkTeamWorkshopEndpoint(rest[1]);
+      const key = await readWorkshopWorkerKey();
+      const abort = new AbortController();
+      const stop = () => abort.abort();
+      process.once("SIGINT", stop); process.once("SIGTERM", stop);
+      try { await runTeamWorkshopWorker(endpoint,key,io.out,abort.signal); }
+      finally { process.off("SIGINT",stop); process.off("SIGTERM",stop); }
+      return EXIT.ok;
+    }
     switch (action) {
       case "add": return await add(rest, io);
       case "list": return await list(rest, io);
