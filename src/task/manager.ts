@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { cliLaunchArguments } from "../cli-launch.js";
 import { isSandboxDisabled, sandboxUnavailableReason } from "../runtime/sandbox.js";
-import { localUserRefusal } from "./local-user.js";
+import { localUserRefusal, localUserWritableRefusal } from "./local-user.js";
 import { approvedSites, getDefinition, type TaskDefinition } from "./definition.js";
 import {
   createTaskRun, effectiveTaskStatus, isActive, listTaskRuns, logTail, processAlive, readTaskRun, resolveTaskRun, snapshotOf, writeTaskRun,
@@ -47,7 +47,7 @@ export async function startTask(name: string, options: { trigger?: TaskTrigger; 
   // A root task runs through its pinned copy, not the sandbox, so the sandbox checks do not apply to it; callers' input never reaches root.
   if (definition.root === true && options.input !== undefined) throw new TaskError("invalid", `${name} runs as root and takes no input.`);
   if (definition.localUser === true) {
-    const refusal = localUserRefusal(definition, trigger, options);
+    const refusal = localUserRefusal(definition, trigger, options) ?? await localUserWritableRefusal(definition);
     if (refusal) throw new TaskError("invalid", refusal);
   }
   if (definition.root !== true && definition.localUser !== true && !isSandboxDisabled()) {

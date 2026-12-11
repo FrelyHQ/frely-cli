@@ -10,7 +10,7 @@ import { cancelTaskRun, defaultManagerDeps, describeRun, startTask, TaskError, w
 import { effectiveTaskStatus, listTaskRuns, resolveTaskRun, taskLogPath } from "./run-store.js";
 import { nextCronTime, parseCron } from "./cron.js";
 import { startKeepAlive, stopKeepAlive } from "./keep-alive.js";
-import { localUserApprovalKey } from "./local-user.js";
+import { localUserApprovalKey, localUserPins, localUserWritableRefusal } from "./local-user.js";
 import { approveCommand, approveShell, isRootApproved, privilegedStep, revokeCommand, revokeShell, rootPlatform, rootScriptText, type RootApprovalDeps } from "./root.js";
 import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
@@ -255,6 +255,7 @@ async function add(args: string[], io: TaskIo): Promise<number> {
   if (cron !== undefined) { const zone = value(options, "--tz"); definition = { ...definition, schedule: buildSchedule(cron, zone, new Date(), value(options, "--catch-up") ?? previous?.schedule?.catchUp) }; }
   const description = value(options, "--description")?.replace(/\s+/gu, " ").trim().slice(0, 200);
   if (description) definition = { ...definition, description };
+  if (definition.localUser) { const refusal = await localUserWritableRefusal(definition); if (refusal) return fail(refusal); }
   await saveDefinition(definition);
   io.out(`${previous ? "Updated" : "Added"} task ${name}.\n  runs: ${definition.command}\n  folder: ${definition.cwd}${definition.localUser ? "" : " (the only place it can write besides the temp folder)"}\n`);
   if (definition.model) io.out(`  model: ${definition.model}${definition.fallbackModels?.length ? ` (if it cannot be started: ${definition.fallbackModels.join(", ")})` : ""}. The program calls $OPENAI_BASE_URL with any key; Frely adds the real one.\n`);
@@ -354,9 +355,9 @@ async function schedule(args: string[], io: TaskIo): Promise<number> {
   await updateDefinitions((current) => current.map((item) => {
     if (item.name !== next.name) return item;
     if (item.hash !== definition.hash || JSON.stringify(item.schedule) !== JSON.stringify(definition.schedule)) throw new Error("This task changed while setting its schedule; retry.");
-    const { schedule: _prior, localUserApproval, ...rest } = item;
+    const { schedule: _prior, localUserApproval, localUserPins: pins, ...rest } = item;
     const revised = { ...rest, ...(next.schedule ? { schedule: next.schedule } : {}), updatedAt: new Date().toISOString() };
-    return localUserApproval !== undefined && localUserApproval === localUserApprovalKey(revised) ? { ...revised, localUserApproval } : revised;
+    return localUserApproval !== undefined && localUserApproval === localUserApprovalKey(revised) ? { ...revised, localUserApproval, ...(pins === undefined ? {} : { localUserPins: pins }) } : revised;
   }));
   io.out(`${next.name}: schedule ${scheduleText(next)}.\n`);
   return EXIT.ok;
@@ -395,18 +396,22 @@ async function approveLocalUser(args: string[], io: TaskIo): Promise<number> {
   if (!definition.localUser) return fail("This is not a local-user task.");
   if (!io.interactive || !process.stdin.isTTY || process.getuid?.() === 0) return fail("Local-user approval needs the device owner in their own non-root terminal.");
   const revoke = has(args, "--revoke");
-  const key = localUserApprovalKey(definition);
+  const pins = localUserPins(definition);
+  const key = localUserApprovalKey(definition, pins);
   if (!revoke) {
     if (key === undefined) return fail("This local-user task needs a valid cron schedule.");
-    io.out(`${definition.name} will run as your user, OUTSIDE the sandbox. It can access anything your user can, including the network. Neither shared nor remote runs are allowed.\nFolder: ${definition.cwd}\nTimeout: ${definition.timeoutSec}s\nSchedule: ${scheduleText(definition)}\n----\n${definition.command}\n----\nOnly approve if you trust the command and any files or programs it calls, including future changes to those files.\n`);
+    const refusal = await localUserWritableRefusal(definition);
+    if (refusal) return fail(refusal);
+    const pinned = Object.keys(pins);
+    io.out(`${definition.name} will run as your user, OUTSIDE the sandbox. It can access anything your user can, including the network. Neither shared nor remote runs are allowed.\nFolder: ${definition.cwd}\nTimeout: ${definition.timeoutSec}s\nSchedule: ${scheduleText(definition)}\n----\n${definition.command}\n----\n${pinned.length ? `Pinned files (a change to any of them stops the task until you approve again):\n${pinned.map((path) => `  ${path}`).join("\n")}\n` : ""}Only approve if you trust the command and any files or programs it calls. Files it reaches indirectly (sourced or imported by a script) are not pinned.\n`);
     const answer = await askTerminal('Type "yes" to approve this command and schedule: ');
     if (answer.trim().toLowerCase() !== "yes") return fail("Not approved.");
   }
   await updateDefinitions((current) => current.map((item) => {
     if (item.name !== definition.name) return item;
-    if (!revoke && localUserApprovalKey(item) !== key) throw new Error("This task changed while you were reviewing it; approve again.");
-    const { localUserApproval: _prior, ...rest } = item;
-    return { ...rest, ...(revoke || key === undefined ? {} : { localUserApproval: key }) };
+    if (!revoke && localUserApprovalKey(item) !== key) throw new Error("This task or a file it runs changed while you were reviewing it; approve again.");
+    const { localUserApproval: _prior, localUserPins: _priorPins, ...rest } = item;
+    return { ...rest, ...(revoke || key === undefined ? {} : { localUserApproval: key, localUserPins: pins }) };
   }));
   io.out(revoke ? "Local-user approval revoked.\n" : "Approved for the local schedule only.\n");
   return EXIT.ok;

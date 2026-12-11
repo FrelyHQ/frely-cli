@@ -41,6 +41,8 @@ Review and approve the displayed command, working directory, timeout and schedul
 
 Adding or replacing a task or changing the cron, time zone or catch-up policy requires approval of the new definition. Pause/resume without editing keeps approval. To stop future starts, pause the task or run `frely task local approve my-maintenance --local-user --revoke`; stop an in-flight run with `frely result cancel <runId>`.
 
+The task folder and every existing file or folder the command names (such as `./job.sh`, `bash scripts/x.sh`, `node run.js`) must be outside the folders sandboxed FrelyMCP commands and tasks can write: the registered workspaces, the temp folders, the build-cache folders, `~/Frely/tasks`, the run work area and other tasks' folders. Frely refuses such a task when it is added, approved and before every run (the reason is in the service log and the run record). The approval also pins the sha256 of each file the command names; if one changes, the task stops with "An approved script changed since approval" until you review and approve it again. Files a script reaches indirectly (sourced or imported) are not pinned. A system program named by absolute path (for example `/bin/bash`) is pinned too, so an operating system update can require re-approval.
+
 ## Models
 
 `--model <name>` gives the program a model through a local proxy: `OPENAI_BASE_URL`, `OPENAI_API_KEY` (a placeholder) and `FRELY_MODEL`. The program never holds a real key.
