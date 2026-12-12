@@ -44,7 +44,7 @@ export const CONTROLLER_USAGE = `Control your Frely devices from this computer.
   frely device permission request <device> --resource <name> --reason <text> --command <text> [--cwd <dir>] [--mode once|window|authorization]
   frely device permission confirm <code> [A|B|C]        Finish an approval by authenticator or emailed code
   frely device permission wait <short code> [--then '<command>'] [--timeout <s>]
-  frely file put <local file | device:path> [--json]  Share a file or image as a link (https://frely.cloud/f/<code>); prints the link first
+  frely file put <local file | device:path>... [--json]  Share one file or 2–20 files as one link; prints the link first
   frely file drop [<file>] [--shell sh|powershell]   Get a one-time command for a machine without Frely to upload a file to you (valid 30 minutes)
   frely file get <id> [<local path> | <device>:<path>] [--overwrite]   Fetch a shared file to this computer or a device
   frely file list                                    List shared files (id, name, size, visibility, expiry, link)
@@ -318,36 +318,82 @@ function transferFailure(error: unknown, exitCode: number): ControllerError {
   return new ControllerError(message.replace(/https?:\/\/\S+/gu, "<address>"), exitCode);
 }
 
-async function putCommand(args: string[], io: Output): Promise<number> {
-  const parsed = parseArgs(args, { flags: COMMON_FLAGS, values: COMMON_VALUES });
-  if (parsed.positionals.length !== 1) throw new ControllerError("Usage: frely file put <local file | device:path> [--json]", EXIT.cli);
-  const target = parseTarget(parsed.positionals[0]!);
-  return withController(io, async (controller) => {
-    let data: Record<string, unknown>;
-    if (target.device !== null) {
-      const step = await transferStep(controller, { action: "put", device: target.device, path: target.path }, parsed, io);
-      if ("code" in step) return step.code;
-      data = step.data;
-    } else {
-      let local: LocalUpload;
-      try { local = await transferIo.prepare(target.path); } catch (error) { throw transferFailure(error, EXIT.cli); }
-      const prepared = local;
-      const link = await transferStep(controller, { action: "upload_link", name: prepared.name, bytes: prepared.bytes, sha256: prepared.sha256 }, parsed, io);
-      if ("code" in link) return link.code;
-      const id = asText(link.data.id) || asText((link.data.transfer as { id?: unknown } | undefined)?.id);
-      if (!id) throw new ControllerError("The transfer service gave no file id.", EXIT.tool);
-      const upload = presigned(link.data, "upload");
-      if (upload.method !== undefined && upload.method.toUpperCase() !== "PUT") throw new ControllerError("The transfer service asked for an upload method this CLI does not use.", EXIT.tool);
-      try { await local.send({ url: upload.url, ...(upload.headers ? { headers: upload.headers } : {}) }, new AbortController().signal); }
-      catch (error) { throw transferFailure(error, EXIT.tool); }
-      const done = await transferStep(controller, { action: "complete", id }, parsed, io);
-      if ("code" in done) return done.code;
-      data = done.data;
-    }
-    return emit(showView(viewOf(data)), { exitCode: EXIT.ok }, parsed, io);
-  });
+const PUT_USAGE = "Usage: frely file put <local file | device:path>... [--json] (1–20 files)";
+
+async function uploadLocal(
+  controller: Controller, local: LocalUpload, parsed: ParsedArgs, io: Output,
+  rememberId?: (id: string) => void,
+): Promise<{ data: Record<string, unknown> } | { code: number }> {
+  const link = await transferStep(controller, { action: "upload_link", name: local.name, bytes: local.bytes, sha256: local.sha256 }, parsed, io);
+  if ("code" in link) return link;
+  const id = asText(link.data.id) || asText((link.data.transfer as { id?: unknown } | undefined)?.id);
+  if (!id) throw new ControllerError("The transfer service gave no file id.", EXIT.tool);
+  rememberId?.(id);
+  const upload = presigned(link.data, "upload");
+  if (upload.method !== undefined && upload.method.toUpperCase() !== "PUT") throw new ControllerError("The transfer service asked for an upload method this CLI does not use.", EXIT.tool);
+  try { await local.send({ url: upload.url, ...(upload.headers ? { headers: upload.headers } : {}) }, new AbortController().signal); }
+  catch (error) { throw transferFailure(error, EXIT.tool); }
+  return transferStep(controller, { action: "complete", id }, parsed, io);
 }
 
+async function putCommand(args: string[], io: Output): Promise<number> {
+  const parsed = parseArgs(args, { flags: COMMON_FLAGS, values: COMMON_VALUES });
+  if (parsed.positionals.length < 1 || parsed.positionals.length > 20) throw new ControllerError(PUT_USAGE, EXIT.cli);
+  const targets = parsed.positionals.map(parseTarget);
+  if (new Set(targets.map(({ device, path }) => JSON.stringify([device, path]))).size !== targets.length) {
+    throw new ControllerError("Choose different file paths for a collection.", EXIT.cli);
+  }
+  return withController(io, async (controller) => {
+    const local: Array<LocalUpload | null> = [];
+    try {
+      for (const target of targets) local.push(target.device === null ? await transferIo.prepare(target.path) : null);
+    } catch (error) { throw transferFailure(error, EXIT.cli); }
+
+    if (targets.length === 1) {
+      const target = targets[0]!;
+      const step = local[0]
+        ? await uploadLocal(controller, local[0], parsed, io)
+        : await transferStep(controller, { action: "put", device: target.device, path: target.path }, parsed, io);
+      if ("code" in step) return step.code;
+      return emit(showView(viewOf(step.data)), { exitCode: EXIT.ok }, parsed, io);
+    }
+
+    const created = new Set<string>();
+    const ids: string[] = [];
+    let committed = false;
+    try {
+      let gallery;
+      const device = targets[0]!.device;
+      if (device !== null && targets.every((target) => target.device === device)) {
+        gallery = await transferStep(controller, { action: "put_collection", device, paths: targets.map((target) => target.path) }, parsed, io);
+      } else {
+        for (const [index, target] of targets.entries()) {
+          const prepared = local[index];
+          const step = prepared
+            ? await uploadLocal(controller, prepared, parsed, io, (id) => { created.add(id); })
+            : await transferStep(controller, { action: "put", device: target.device, path: target.path }, parsed, io);
+          if ("code" in step) return step.code;
+          const id = asText(viewOf(step.data).id);
+          if (!id) throw new ControllerError("The transfer service gave no file id.", EXIT.tool);
+          ids.push(id);
+          created.add(id);
+        }
+        // A lost response may still mean the gallery was created; never remove its members after dispatch.
+        committed = true;
+        gallery = await transferStep(controller, { action: "create_collection", ids }, parsed, io);
+      }
+      if ("code" in gallery) return gallery.code;
+      const { url, code, count, expiresAt } = gallery.data;
+      if (!asText(url) || !asText(code) || count !== targets.length) {
+        throw new ControllerError("The transfer service gave an incomplete collection result.", EXIT.tool);
+      }
+      return emit({ text: [asText(url), "files: " + count, "expires: " + (asText(expiresAt) || "-")].join("\n"),
+        result: { url, code, count, expiresAt } as ToolResult }, { exitCode: EXIT.ok }, parsed, io);
+    } finally {
+      if (!committed) await Promise.allSettled([...created].map((id) => controller.call("transfer", { action: "delete", id })));
+    }
+  });
+}
 function shellQuote(value: string): string { return `'${value.replace(/'/gu, "'\\''")}'`; }
 
 function dropScript(file: string, claimUrl: string, completeUrl: string): string {

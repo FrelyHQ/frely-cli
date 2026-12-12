@@ -70,6 +70,10 @@ An agent task can take orders from other people through Frely. Each buyer gets t
 - The same command installs a published Agent (`frely item install <username/name> --host <your host>`); then use `frely item call`. When an Agent needs the user's project files, add `--read` (optionally `--read <dir>`): the Agent can then read files of that directory through read-only tools that run on this computer, only the files it asks for; `.git`, `.env*`, key files and git-ignored files are never sent, and the result lists the files read. Tell the user before you add it.
 - Use a marketplace MCP without configuring it in your client: `frely item install <username/mcp-name>` installs a Skill that calls it through `frely item tools|call <username/mcp-name>`. Each call is billed or needs a pass as in any MCP client. `frely item config <username/mcp-name>` prints the `mcpServers` JSON for clients that should connect to that one MCP directly.
 
+## File sharing
+
+Run `frely file put <path>...`. One file returns its own link; 2–20 give one private gallery link, not a ZIP. Forward the short link only, never presigned URLs or raw file bytes.
+
 ## Confirmation
 
 Ask the user before any call that spends Credit, buys something or changes credentials. Only proceed on a clear affirmative reply ("yes", "确认", "go ahead"); treat anything else — silence, a new topic, a partial answer — as non-confirmation and re-ask. Some actions also need a one-time approval on the Frely website; give the user the link from the error and wait for them to approve.

@@ -100,6 +100,8 @@ frely agent setup
 全部命令和参数见[命令参考](https://cli.frely.cloud/docs/help/commands/)。`frely help --agent --json` 输出完整的机器可读契约。
 
 
+用 `frely file put 图片一.png 图片二.png 说明.txt` 一次分享多个文件。一个文件仍返回单文件链接；2–20 个文件返回一个仅本人可见的合集链接。
+
 ## 安全
 
 文件工具只在共享的工作区内工作，凭据和 Shell 启动文件受保护。命令以你的系统用户身份在系统沙箱中运行，无法沙箱时直接拒绝。客户端持有 OAuth 令牌，CLI 的密钥保存在系统凭据库中。[安全吗？](https://cli.frely.cloud/docs/help/is-it-safe/) · [沙箱与权限](https://cli.frely.cloud/docs/help/sandbox-and-permissions/) · [凭据存储](docs/credential-storage.md)
