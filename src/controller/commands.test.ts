@@ -164,6 +164,54 @@ test("put uploads a local file, completes it and prints the short link without t
   } finally { restore(); }
 });
 
+
+test("put creates one private gallery for multiple local files in argument order", async () => {
+  const sent: string[] = [];
+  const restore = useTransferIo({ prepare: async (path) => ({ name: path, bytes: 5, sha256: sha("hello"), send: async () => { sent.push(path); } }) });
+  try {
+    const gallery = { url: "https://frely.cloud/f/gallery", code: "gallery", count: 2, expiresAt: view.expiresAt };
+    const reply = (_name: string, input: Record<string, unknown>) => {
+      if (input.action === "upload_link") return text({ id: "tr_" + input.name, upload: { url: PRESIGNED } });
+      if (input.action === "complete") return text({ ...view, id: input.id });
+      return text(gallery);
+    };
+    const result = await run(["put", "a.png", "b.png", "--json"], reply);
+    assert.equal(result.code, EXIT.ok);
+    assert.deepEqual(JSON.parse(result.out), gallery);
+    assert.deepEqual(sent, ["a.png", "b.png"]);
+    assert.deepEqual(result.calls.map(({ input }) => input.action), ["upload_link", "complete", "upload_link", "complete", "create_collection"]);
+    assert.deepEqual(result.calls.at(-1)!.input.ids, ["tr_a.png", "tr_b.png"]);
+    assert.doesNotMatch(result.out, /SECRET/u);
+  } finally { restore(); }
+});
+
+test("put accepts multiple paths on one remote device as one relay action", async () => {
+  const result = await run(["put", "mbp:a.png", "mbp:b.png"], () => text({ url: "https://frely.cloud/f/gallery", code: "gallery", count: 2 }));
+  assert.equal(result.code, EXIT.ok);
+  assert.equal(result.out.split("\n")[0], "https://frely.cloud/f/gallery");
+  assert.deepEqual(result.calls.map(({ input }) => input), [{ action: "put_collection", device: "mbp", paths: ["a.png", "b.png"] }]);
+});
+
+test("put rejects repeated or oversized collections before transfer", async () => {
+  assert.equal((await run(["put", "same.png", "same.png"], () => text(view))).code, EXIT.cli);
+  assert.equal((await run(["put", ...Array.from({length: 21}, (_, index) => "pic-" + index)], () => text(view))).code, EXIT.cli);
+});
+
+test("put drops just newly staged transfers if a later upload fails", async () => {
+  const restore = useTransferIo({ prepare: async (path) => ({ name: path, bytes: 5, sha256: sha("hello"), send: async () => {
+    if (path === "b.png") throw new Error("Write failed: " + PRESIGNED);
+  } }) });
+  try {
+    const result = await run(["put", "a.png", "b.png"], (_name, input) => input.action === "upload_link"
+      ? text({ id: "tr_" + input.name, upload: { url: PRESIGNED } })
+      : text({ ...view, id: input.id }));
+    assert.equal(result.code, EXIT.tool);
+    assert.deepEqual(result.calls.filter(({input}) => input.action === "delete").map(({input}) => input.id), ["tr_a.png", "tr_b.png"]);
+    assert.ok(!result.calls.some(({input}) => input.action === "create_collection"));
+    assert.doesNotMatch(result.err, /SECRET/u);
+  } finally { restore(); }
+});
+
 test("drop asks for a drop code, returns the script in --json and refuses unsafe file hints", async () => {
   const claimUrl = "https://frely.test/api/drop/abc";
   const reply = () => text({ code: "abc", expiresAt: "2026-12-01T00:00:00Z", claimUrl, completeUrl: `${claimUrl}/complete` });
