@@ -27,7 +27,7 @@ test("`share model` and `--type model` both ask for a model share", () => {
 test("model share arguments", () => {
   const options = parseModelShareArguments(["openai-compatible", "--url", "http://192.168.1.2:3000/v1", "--models", "a, b", "--name=NewAPI", "--creator", "--max-concurrent", "4", "--json"]);
   assert.deepEqual(options, { driver: "openai-compatible", url: "http://192.168.1.2:3000/v1", models: ["a", "b"], name: "NewAPI", creator: true, maxConcurrent: 4, json: true, explicitDriver: true });
-  assert.throws(() => parseModelShareArguments(["--key-stdin"]), /Unknown option --key-stdin/);
+  assert.throws(() => parseModelShareArguments(["--key-stdin"]), /--key-stdin is no longer accepted by `frely service share model`: set the key on Frely's Provider page \(configureUrl in the share result\), or use `frely provider add --key-stdin`/);
   assert.equal(parseModelShareArguments([]).driver, "ollama");
   assert.throws(() => parseModelShareArguments(["vllm"]), /ollama or openai-compatible/);
   assert.throws(() => parseModelShareArguments(["--creator", "--slot", "s"]), /either --slot or --creator/);

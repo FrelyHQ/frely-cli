@@ -41,6 +41,8 @@ export function parseModelShareArguments(args: readonly string[]): ModelShareOpt
     }
     else if (arg === "--creator") creator = true;
     else if (arg === "--json") json = true;
+    // Removed in v0.56.0: a shared model's key lives on Frely's Provider page, not on this computer.
+    else if (flag === "--key-stdin") throw new Error("--key-stdin is no longer accepted by `frely service share model`: set the key on Frely's Provider page (configureUrl in the share result), or use `frely provider add --key-stdin` for local-only use.");
     else if (!arg.startsWith("-") && driver === undefined) driver = arg;
     else throw new Error(`${arg.startsWith("-") ? "Unknown option" : "Unexpected argument"} ${arg}.\n${MODEL_SHARE_USAGE}`);
   }
