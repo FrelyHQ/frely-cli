@@ -46,7 +46,7 @@ export type TakeoverPublisher = (lease: {
   /** Recheck the local exclusive tab and epoch immediately before sending, never from a message. */
   readonly isCurrent: () => boolean;
 }, jpeg: Uint8Array) => boolean;
-type OnTakeoverPublisher = (publish: TakeoverPublisher) => void;
+type OnTakeoverPublisher = (publish: TakeoverPublisher, connection: AbortSignal) => void;
 
 export interface RelayServeOptions {
   workspace?: string;
@@ -628,6 +628,7 @@ export async function serveConnection(
     };
     let migrationStartedAt = 0;
     const ownInflight = () => { let count = 0; for (const item of inflight.values()) if (item.socket === socket) count++; return count; };
+    const takeoverConnection = new AbortController();
     const migrate = (targetKey?: string) => {
       if (migration) return;
       migrationStartedAt = Date.now();
@@ -647,6 +648,7 @@ export async function serveConnection(
       void started.then(() => {
         if (finished || migration !== current) return;
         migrationReady = true;
+        takeoverConnection.abort();
         drainTimer = setInterval(() => { if (ownInflight() === 0) closeMigrated("drained"); }, RELAY_MIGRATE_DRAIN_CHECK_MS);
         drainTimer.unref?.();
         capTimer = setTimeout(() => closeMigrated("drain_cap"), RELAY_MIGRATE_DRAIN_CAP_MS);
@@ -664,6 +666,7 @@ export async function serveConnection(
     const finish = (error?: unknown) => {
       if (finished) return;
       finished = true;
+      takeoverConnection.abort();
       if (!error) diagnostic(log, "relay.closed", { durationMs: Date.now() - connectedAt });
       else if (!signal.aborted) {
         const at = Date.now();
@@ -714,14 +717,14 @@ export async function serveConnection(
     signal.addEventListener("abort", onAbort, { once: true });
 
     // The relay learns at once why this computer stopped, instead of at the next periodic report.
-    const onLeaseAbort = () => { report({ type: "mcp_disabled" }); void sendCapabilities(socket, capabilities); };
+    const onLeaseAbort = () => { takeoverConnection.abort(); report({ type: "mcp_disabled" }); void sendCapabilities(socket, capabilities); };
     lease?.controller.signal.addEventListener("abort", onLeaseAbort, { once: true });
     // The loop asks for a move (an entry that was down is back): only a connection that is up, not already moving, and not on that entry acts.
     let active = false;
     const unsubscribeSwitch = entry?.switch?.subscribe((key) => { if (active && !finished && !migration && key !== entry.key) migrate(key); });
     // Frames never enter the response outbox or move to a replacement socket.
     const publishTakeover: TakeoverPublisher = (tab, jpeg) => {
-      if (!lease || !active || finished || signal.aborted || tab.signal.aborted || carry.socket !== socket ||
+      if (!lease || !active || finished || signal.aborted || takeoverConnection.signal.aborted || tab.signal.aborted || carry.socket !== socket ||
           socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 || !isTakeoverJpeg(jpeg)) return false;
       const now = Date.now();
       if (!Number.isFinite(tab.expiresAt) || tab.expiresAt <= now || tab.expiresAt - now > 300_000) return false;
@@ -743,7 +746,7 @@ export async function serveConnection(
       ping();
       onReady?.();
       if (!migrating && lease?.state().active) {
-        try { entry?.onTakeoverPublisher?.(publishTakeover); } catch { /* An optional coordinator cannot interrupt the device connection. */ }
+        try { entry?.onTakeoverPublisher?.(publishTakeover, takeoverConnection.signal); } catch { /* An optional coordinator cannot interrupt the device connection. */ }
       }
     };
     socket.once("open", () => {

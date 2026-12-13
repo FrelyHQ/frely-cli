@@ -360,24 +360,28 @@ test("an approved local tab publishes one bounded frame on its active Device Rel
         });
       });
     });
-    let ready!: (send: import("./relay-client.js").TakeoverPublisher) => void;
-    const publisher = new Promise<import("./relay-client.js").TakeoverPublisher>((resolve) => { ready = resolve; });
+    type Ready = [import("./relay-client.js").TakeoverPublisher, AbortSignal];
+    let ready!: (value: Ready) => void;
+    const publisher = new Promise<Ready>((resolve) => { ready = resolve; });
     runtime = serveConnection("ws://127.0.0.1:" + address.port, "synthetic-test-token", "drd_" + "a".repeat(32),
       null, lease, stop.signal, () => {}, undefined, undefined, undefined, undefined, undefined, false, undefined,
-      { onTakeoverPublisher: ready });
+      { onTakeoverPublisher: (send, signal) => ready([send, signal]) });
     void runtime.catch(() => {});
-    const publish = await publisher;
+    const [publish, connection] = await publisher;
     const jpeg = Uint8Array.of(255, 216, 255, 217);
     const tab = { id: "takeover_test_abc123", expiresAt: Date.now() + 30_000, signal: tabStop.signal, isCurrent: () => true };
     assert.equal(publish({ ...tab, isCurrent: () => false }, jpeg), false);
     assert.equal(publish({ ...tab, expiresAt: Date.now() - 1 }, jpeg), false);
     assert.equal(publish(tab, Uint8Array.of(0, 0, 0, 0)), false);
     assert.equal(publish(tab, new Uint8Array(512 * 1024 + 1)), false);
-    assert.equal(publish(tab, jpeg), true);
+    const { EgoTakeoverCapture } = await import("./ego-takeover-capture.js");
+    const capture = new EgoTakeoverCapture(publish, connection, async () => tabStop.abort());
+    await capture.run({ ...tab, page: { cdp: async () => ({ data: Buffer.from(jpeg).toString("base64") }) } });
     assert.deepEqual(await received, { protocol: DEVICE_RELAY_PROTOCOL, type: "browser_takeover_frame", id: tab.id, data: Buffer.from(jpeg).toString("base64url") });
     tabStop.abort();
     assert.equal(publish(tab, jpeg), false);
     lease.close();
+    assert.equal(connection.aborted, true);
     assert.equal(publish({ ...tab, signal: new AbortController().signal }, jpeg), false);
     stop.abort();
     await runtime;
