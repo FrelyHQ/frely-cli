@@ -23,6 +23,7 @@ import {
   DEVICE_RELAY_PROTOCOL,
   decodeDeviceRelayEnvelope,
   encodeDeviceRelayEnvelope,
+  isTakeoverJpeg,
   type DeviceRelayEnvelope,
   type DeviceRelayRequest,
   type DeviceRelayResponse,
@@ -36,6 +37,16 @@ import type { RelaySession } from "../runtime/relay-session.js";
 import { openLocalProviderRequest, readLocalProviderBody } from "../provider/local.js";
 import { relayReachable, startStuckWatchdog } from "./stuck-watchdog.js";
 import { forwardCoalesced } from "./stream-coalesce.js";
+
+/** A trusted local coordinator supplies the approved tab lease. A publisher cannot start capture. */
+export type TakeoverPublisher = (lease: {
+  readonly id: string;
+  readonly expiresAt: number;
+  readonly signal: AbortSignal;
+  /** Recheck the local exclusive tab and epoch immediately before sending, never from a message. */
+  readonly isCurrent: () => boolean;
+}, jpeg: Uint8Array) => boolean;
+type OnTakeoverPublisher = (publish: TakeoverPublisher) => void;
 
 export interface RelayServeOptions {
   workspace?: string;
@@ -61,6 +72,8 @@ export interface RelayServeOptions {
   localModels?: LocalModelsHub;
   /** Lets the web page share an endpoint this device can reach (the relay-made port_share tool). */
   portShare?: PortShareHub;
+  /** Default off: installed only by the local takeover coordinator. */
+  onTakeoverPublisher?: OnTakeoverPublisher;
 }
 
 interface InflightRequest {
@@ -361,6 +374,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
             ...(selectedTransport.address ? { address: selectedTransport.address } : {}),
             ...(handshakeTimeoutFor(transports, selectedKey) !== undefined ? { handshakeTimeoutMs: handshakeTimeoutFor(transports, selectedKey)! } : {}),
             switch: entrySwitch,
+            ...(options.onTakeoverPublisher ? { onTakeoverPublisher: options.onTakeoverPublisher } : {}),
             onMigrateFailed: (key) => { pendingKey = undefined; entryTracker.markDown(key); diagnostic(log, `relay.entry_move_failed.${key}`); recovery?.start(); },
           },
         );
@@ -514,6 +528,7 @@ export function nextReconnectDelay(
 }
 
 export interface ServeEntry {
+  onTakeoverPublisher?: OnTakeoverPublisher;
   /** The {@link transportKey} of the address this connection opened. */
   key?: string;
   /** Where to open the TCP connection (an edge that forwards to the relay); TLS still names the URL's host. */
@@ -704,6 +719,19 @@ export async function serveConnection(
     // The loop asks for a move (an entry that was down is back): only a connection that is up, not already moving, and not on that entry acts.
     let active = false;
     const unsubscribeSwitch = entry?.switch?.subscribe((key) => { if (active && !finished && !migration && key !== entry.key) migrate(key); });
+    // Frames never enter the response outbox or move to a replacement socket.
+    const publishTakeover: TakeoverPublisher = (tab, jpeg) => {
+      if (!lease || !active || finished || signal.aborted || tab.signal.aborted || carry.socket !== socket ||
+          socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 || !isTakeoverJpeg(jpeg)) return false;
+      const now = Date.now();
+      if (!Number.isFinite(tab.expiresAt) || tab.expiresAt <= now || tab.expiresAt - now > 300_000) return false;
+      try {
+        lease.assert();
+        if (!tab.isCurrent() || tab.signal.aborted) return false;
+        socket.send(encodeDeviceRelayEnvelope({ protocol: DEVICE_RELAY_PROTOCOL, type: "browser_takeover_frame", id: tab.id, data: Buffer.from(jpeg).toString("base64url") }));
+        return true;
+      } catch { return false; } // No logs, retry or queue for screenshots.
+    };
     const opened = () => {
       active = true;
       carry.socket = socket;
@@ -714,6 +742,9 @@ export async function serveConnection(
       if (!migrating) void sendCapabilities(socket, capabilities);
       ping();
       onReady?.();
+      if (!migrating && lease?.state().active) {
+        try { entry?.onTakeoverPublisher?.(publishTakeover); } catch { /* An optional coordinator cannot interrupt the device connection. */ }
+      }
     };
     socket.once("open", () => {
       // A replacement announces itself before it takes any traffic from the old connection.

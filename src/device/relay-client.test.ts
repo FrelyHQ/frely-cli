@@ -339,3 +339,53 @@ test("waiting for a new login ends with the connection, and stops when the autho
     fingerprint: async () => "fresh", check: async () => { throw new Error("MCP authorization changed. Run frely link on --days 90 to renew."); }, reconnect: () => { reconnects += 1; } });
   assert.equal(reconnects, 0);
 });
+
+test("an approved local tab publishes one bounded frame on its active Device Relay socket", { timeout: 5000 }, async () => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0, handleProtocols: () => DEVICE_RELAY_PROTOCOL });
+  const stop = new AbortController();
+  const tabStop = new AbortController();
+  const lease = new McpLease("mca_" + "a".repeat(32), Date.now() + 60_000);
+  let runtime: Promise<void> | undefined;
+  try {
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const received = new Promise<DeviceRelayEnvelope>((resolve, reject) => {
+      server.once("connection", (peer, request) => {
+        try { assert.equal(request.headers.authorization, "Bearer synthetic-test-token"); }
+        catch (error) { reject(error); return; }
+        peer.on("message", (data) => {
+          const frame = decodeDeviceRelayEnvelope(Buffer.from(data as Buffer));
+          if (frame.type === "browser_takeover_frame") resolve(frame);
+        });
+      });
+    });
+    let ready!: (send: import("./relay-client.js").TakeoverPublisher) => void;
+    const publisher = new Promise<import("./relay-client.js").TakeoverPublisher>((resolve) => { ready = resolve; });
+    runtime = serveConnection("ws://127.0.0.1:" + address.port, "synthetic-test-token", "drd_" + "a".repeat(32),
+      null, lease, stop.signal, () => {}, undefined, undefined, undefined, undefined, undefined, false, undefined,
+      { onTakeoverPublisher: ready });
+    void runtime.catch(() => {});
+    const publish = await publisher;
+    const jpeg = Uint8Array.of(255, 216, 255, 217);
+    const tab = { id: "takeover_test_abc123", expiresAt: Date.now() + 30_000, signal: tabStop.signal, isCurrent: () => true };
+    assert.equal(publish({ ...tab, isCurrent: () => false }, jpeg), false);
+    assert.equal(publish({ ...tab, expiresAt: Date.now() - 1 }, jpeg), false);
+    assert.equal(publish(tab, Uint8Array.of(0, 0, 0, 0)), false);
+    assert.equal(publish(tab, new Uint8Array(512 * 1024 + 1)), false);
+    assert.equal(publish(tab, jpeg), true);
+    assert.deepEqual(await received, { protocol: DEVICE_RELAY_PROTOCOL, type: "browser_takeover_frame", id: tab.id, data: Buffer.from(jpeg).toString("base64url") });
+    tabStop.abort();
+    assert.equal(publish(tab, jpeg), false);
+    lease.close();
+    assert.equal(publish({ ...tab, signal: new AbortController().signal }, jpeg), false);
+    stop.abort();
+    await runtime;
+    assert.equal(publish({ ...tab, signal: new AbortController().signal }, jpeg), false);
+  } finally {
+    lease.close();
+    stop.abort();
+    await runtime?.catch(() => {});
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
