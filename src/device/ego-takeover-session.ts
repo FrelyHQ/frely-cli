@@ -1,0 +1,344 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { statSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES, isTakeoverJpeg } from "./protocol.js";
+
+/**
+ * Browser takeover on the device: one fixed ego lite script per session drives one tab of one task space.
+ * The script talks to this process only over a Unix socket in a private 0700 directory; it inherits no environment of ours.
+ * Only spaces the user owns, or that an agent handed to the user, can be taken over, and control goes back the way it came.
+ */
+const EGO = "ego-browser";
+export const TAKEOVER_MAX_WIDTH = 720;
+export const TAKEOVER_FRAME_MS = 250;
+/** An unchanged picture is repeated this often so the viewer knows it is current; the viewer stops sending taps on a picture older than 12 s. */
+export const TAKEOVER_KEEPALIVE_MS = 10_000;
+const LINE_LIMIT = Math.ceil(DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES / 3) * 4 + 256;
+
+export const TAKEOVER_KEYS = ["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] as const;
+export type TakeoverKey = (typeof TAKEOVER_KEYS)[number];
+export type TakeoverInput =
+  | { type: "click"; x: number; y: number }
+  | { type: "scroll"; dx: number; dy: number }
+  | { type: "text"; text: string }
+  | { type: "key"; key: TakeoverKey };
+
+export interface TakeoverSpace { id: number; name: string; ownership: string; controllable: boolean; title?: string }
+export const CONTROLLABLE_OWNERSHIP = ["user", "agentDelegatedToUser"] as const;
+
+const int = (value: unknown, limit: number, min = -limit): value is number => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= limit;
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+/** The only inputs the script will act on; anything else is dropped before it reaches the browser. */
+export function parseTakeoverInput(value: unknown): TakeoverInput | undefined {
+  if (!value || typeof value !== "object") return;
+  const input = value as Record<string, unknown>;
+  const keys = Object.keys(input).sort().join(",");
+  if (input.type === "click" && keys === "type,x,y" && int(input.x, 8192, 0) && int(input.y, 8192, 0)) return { type: "click", x: input.x, y: input.y };
+  if (input.type === "scroll" && keys === "dx,dy,type" && int(input.dx, 4096) && int(input.dy, 4096)) return { type: "scroll", dx: input.dx, dy: input.dy };
+  if (input.type === "text" && keys === "text,type" && typeof input.text === "string" && input.text.length >= 1 && input.text.length <= 1024 && !CONTROL.test(input.text)) {
+    return input.text === "\n" || input.text === "\r" || input.text === "\r\n" ? { type: "key", key: "Enter" } : { type: "text", text: input.text };
+  }
+  if (input.type === "key" && keys === "key,type" && (TAKEOVER_KEYS as readonly unknown[]).includes(input.key)) return { type: "key", key: input.key as TakeoverKey };
+}
+
+export function takeoverAvailable(platform = process.platform, path = process.env.PATH ?? ""): boolean {
+  if (platform !== "darwin") return false;
+  return path.split(":").some((dir) => dir && spawnable(join(dir, EGO)));
+}
+function spawnable(file: string): boolean {
+  try { return statSync(file).isFile(); } catch { return false; }
+}
+
+/** Lists the spaces as one JSON line; names and the first recent tab title only. */
+export function buildSpacesScript(): string {
+  return `const CONTROLLABLE = ${JSON.stringify(CONTROLLABLE_OWNERSHIP)};
+const spaces = await listTaskSpaces();
+console.log(JSON.stringify(spaces.map((space) => ({
+  id: space.id,
+  name: typeof space.name === "string" ? space.name.slice(0, 120) : "",
+  ownership: String(space.ownership),
+  controllable: CONTROLLABLE.includes(space.ownership),
+  ...(Array.isArray(space.recentTabTitles) && typeof space.recentTabTitles[0] === "string" ? { title: space.recentTabTitles[0].slice(0, 120) } : {}),
+}))));
+`;
+}
+
+/**
+ * The session script. Only the socket path, the space id and fixed numbers are embedded, each as JSON; nothing from the relay or a page is
+ * ever spliced into code. Inputs arrive as JSON lines and are re-checked here; frames leave as JSON lines with base64 JPEG.
+ */
+export function buildSessionScript(input: { socketPath: string; spaceId: number; maxWidth?: number; frameMs?: number }): string {
+  return `const net = await import("node:net");
+const SOCKET = ${JSON.stringify(input.socketPath)};
+const SPACE = ${JSON.stringify(input.spaceId)};
+const MAX_WIDTH = ${JSON.stringify(input.maxWidth ?? TAKEOVER_MAX_WIDTH)};
+const FRAME_MS = ${JSON.stringify(input.frameMs ?? TAKEOVER_FRAME_MS)};
+const KEEPALIVE_MS = ${JSON.stringify(TAKEOVER_KEEPALIVE_MS)};
+const KEYS = {
+  Enter: { code: "Enter", vk: 13, text: "\\r" }, Backspace: { code: "Backspace", vk: 8 }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
+  ArrowUp: { code: "ArrowUp", vk: 38 }, ArrowDown: { code: "ArrowDown", vk: 40 }, ArrowLeft: { code: "ArrowLeft", vk: 37 }, ArrowRight: { code: "ArrowRight", vk: 39 },
+};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const socket = net.connect(SOCKET);
+await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
+const send = (message) => { if (!socket.destroyed) socket.write(JSON.stringify(message) + "\\n"); };
+let stopped = false;
+let endReason = "stopped";
+const stop = (reason) => { if (!stopped) { stopped = true; endReason = reason; } };
+const queue = [];
+let buffer = "";
+socket.setEncoding("utf8");
+socket.on("data", (chunk) => {
+  buffer += chunk;
+  if (buffer.length > 65536) return stop("bad_message");
+  let index;
+  while ((index = buffer.indexOf("\\n")) >= 0) {
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    let message;
+    try { message = JSON.parse(line); } catch { return stop("bad_message"); }
+    if (message && message.t === "stop") return stop("stopped");
+    if (message && message.t === "input" && queue.length < 64) queue.push(message.input);
+  }
+});
+socket.on("close", () => stop("stopped"));
+socket.on("error", () => stop("stopped"));
+
+const spaces = await listTaskSpaces();
+const space = spaces.find((item) => item.id === SPACE);
+const ownership = space ? space.ownership : "missing";
+if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
+  send({ t: "end", reason: ownership === "missing" ? "space_missing" : "space_busy" });
+  socket.end();
+} else {
+  const task = ownership === "user" ? await claimTaskSpace(SPACE) : await takeOverTaskSpace(SPACE);
+  try {
+    let page = (await task.pages())[0];
+    if (!page) {
+      const tabs = await task.tabs();
+      const active = tabs.find((tab) => tab.active) ?? tabs[0];
+      if (!active) throw Object.assign(new Error("no tab"), { reason: "no_tab" });
+      page = active.label ? task.page(active.label) : await task.adopt(active.page);
+    }
+    let size;
+    const measure = async () => {
+      const metrics = await page.cdp("Page.getLayoutMetrics", {});
+      const viewport = metrics.cssVisualViewport ?? metrics.visualViewport;
+      const width = Math.round(viewport.clientWidth), height = Math.round(viewport.clientHeight);
+      const dpr = Number(await page.evaluate(() => window.devicePixelRatio)) || 1;
+      const frameWidth = Math.min(MAX_WIDTH, width);
+      const frameHeight = Math.round(height * frameWidth / width);
+      return { width, height, dpr, frameWidth, frameHeight, ratio: width / frameWidth };
+    };
+    size = await measure();
+    send({ t: "ready", w: size.frameWidth, h: size.frameHeight });
+    let tick = 0, lastInput = Date.now(), lastFrame = "", lastSent = 0;
+    while (!stopped) {
+      while (queue.length && !stopped) {
+        const input = queue.shift();
+        lastInput = Date.now();
+        const x = Math.round(Number(input?.x) * size.ratio), y = Math.round(Number(input?.y) * size.ratio);
+        if (input?.type === "click" && x >= 0 && y >= 0 && x <= size.width && y <= size.height) {
+          await page.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+          await page.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+          await page.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+        } else if (input?.type === "scroll" && Number.isInteger(input.dx) && Number.isInteger(input.dy)) {
+          await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: Math.round(size.width / 2), y: Math.round(size.height / 2), deltaX: Math.round(input.dx * size.ratio), deltaY: Math.round(input.dy * size.ratio) });
+        } else if (input?.type === "text" && typeof input.text === "string" && input.text.length <= 1024) {
+          await page.cdp("Input.insertText", { text: input.text });
+        } else if (input?.type === "key" && Object.hasOwn(KEYS, input.key)) {
+          const key = KEYS[input.key];
+          await page.cdp("Input.dispatchKeyEvent", { type: key.text ? "keyDown" : "rawKeyDown", key: input.key, code: key.code, windowsVirtualKeyCode: key.vk, ...(key.text ? { text: key.text } : {}) });
+          await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: input.key, code: key.code, windowsVirtualKeyCode: key.vk });
+        }
+      }
+      if (stopped) break;
+      if (++tick % 8 === 0) {
+        const next = await measure();
+        if (next.width !== size.width || next.height !== size.height || next.dpr !== size.dpr) { size = next; send({ t: "ready", w: size.frameWidth, h: size.frameHeight }); }
+      }
+      // A clip is in page coordinates, so it follows the scroll position; at x 0, y 0 a scrolled page would come out blank.
+      // While the page is still scrolling the picture would be torn, so that frame is skipped and the settled one is sent.
+      const scrollAt = async () => { const m = await page.cdp("Page.getLayoutMetrics", {}); const v = m.cssVisualViewport ?? m.visualViewport; return { x: Number(v.pageX) || 0, y: Number(v.pageY) || 0 }; };
+      const at = await scrollAt();
+      let shot = await page.cdp("Page.captureScreenshot", {
+        format: "jpeg", quality: 35, captureBeyondViewport: false,
+        clip: { x: at.x, y: at.y, width: size.width, height: size.height, scale: size.frameWidth / size.width / size.dpr },
+      });
+      const after = await scrollAt();
+      if (after.x !== at.x || after.y !== at.y) shot = null;
+      const same = shot && shot.data === lastFrame;
+      // An unchanged picture is not sent again, except as a keepalive every KEEPALIVE_MS so the viewer knows it is still current.
+      if (shot && typeof shot.data === "string" && (!same || Date.now() - lastSent >= KEEPALIVE_MS)) { send({ t: "frame", data: shot.data }); lastFrame = shot.data; lastSent = Date.now(); }
+      // An unchanged page with no recent input is sampled at half rate.
+      await sleep(!shot ? Math.round(FRAME_MS / 3) : same && Date.now() - lastInput > 3000 ? FRAME_MS * 2 : FRAME_MS);
+    }
+  } catch (error) {
+    stop(error && error.reason === "no_tab" ? "no_tab" : "page_gone");
+  } finally {
+    try {
+      if (ownership === "user") await task.finish({ keep: "all" });
+      else await task.handOff();
+    } catch {}
+    send({ t: "end", reason: endReason });
+    socket.end();
+  }
+}
+`;
+}
+
+export type TakeoverEndReason = "stopped" | "space_missing" | "space_busy" | "no_tab" | "page_gone" | "bad_message" | "failed";
+export interface TakeoverSessionEvents {
+  onReady(size: { width: number; height: number }): void;
+  onFrame(jpeg: Buffer): void;
+  onEnd(reason: TakeoverEndReason): void;
+}
+export interface EgoSpawn { script: string; signal: AbortSignal }
+export interface EgoTakeoverDeps {
+  spawnEgo?: (run: EgoSpawn) => ChildProcess;
+  readSpaces?: (signal: AbortSignal) => Promise<string>;
+}
+
+const END_REASONS: readonly TakeoverEndReason[] = ["stopped", "space_missing", "space_busy", "no_tab", "page_gone", "bad_message", "failed"];
+const defaultSpawn = ({ script, signal }: EgoSpawn): ChildProcess => {
+  const child = spawn(EGO, ["nodejs"], { stdio: ["pipe", "ignore", "ignore"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "" } });
+  const kill = () => { child.kill("SIGKILL"); };
+  signal.addEventListener("abort", kill, { once: true });
+  child.once("close", () => signal.removeEventListener("abort", kill));
+  child.stdin?.on("error", () => undefined);
+  child.stdin?.end(script);
+  return child;
+};
+
+const defaultReadSpaces = (signal: AbortSignal): Promise<string> => new Promise((resolve, reject) => {
+  // ego lite routes the script's console to the child's stderr.
+  const child = spawn(EGO, ["nodejs"], { stdio: ["pipe", "ignore", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "" }, signal });
+  let out = "";
+  child.stderr.on("data", (chunk: Buffer) => { if (out.length < 262_144) out += chunk.toString("utf8"); });
+  child.on("error", reject);
+  child.on("close", () => resolve(out));
+  child.stdin.on("error", () => undefined);
+  child.stdin.end(buildSpacesScript());
+});
+
+export async function listTakeoverSpaces(deps: EgoTakeoverDeps = {}, signal = AbortSignal.timeout(20_000)): Promise<TakeoverSpace[]> {
+  const out = await (deps.readSpaces ?? defaultReadSpaces)(signal);
+  const line = out.trim().split("\n").find((item) => item.startsWith("[")) ?? "[]";
+  const parsed: unknown = JSON.parse(line);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((item): TakeoverSpace[] => {
+    if (!item || typeof item !== "object") return [];
+    const space = item as Record<string, unknown>;
+    if (!Number.isSafeInteger(space.id) || typeof space.ownership !== "string") return [];
+    return [{
+      id: space.id as number,
+      name: typeof space.name === "string" ? space.name : "",
+      ownership: space.ownership,
+      controllable: (CONTROLLABLE_OWNERSHIP as readonly string[]).includes(space.ownership),
+      ...(typeof space.title === "string" ? { title: space.title } : {}),
+    }];
+  });
+}
+
+/** One live session. The script is the only peer the socket accepts; a second connection is refused. */
+export class EgoTakeoverSession {
+  private socket: Socket | undefined;
+  private server: Server | undefined;
+  private ended = false;
+  private stopping = false;
+  private readonly abort = new AbortController();
+
+  private constructor(private readonly events: TakeoverSessionEvents, private readonly dir: string) {}
+
+  static async start(spaceId: number, events: TakeoverSessionEvents, deps: EgoTakeoverDeps = {}, signal?: AbortSignal): Promise<EgoTakeoverSession> {
+    if (!Number.isSafeInteger(spaceId) || spaceId < 0) throw new Error("spaceId must be a task space id.");
+    const dir = await mkdtemp(join(tmpdir(), "frely-takeover-"));
+    const session = new EgoTakeoverSession(events, dir);
+    try { await session.open(spaceId, deps, signal); } catch (error) { session.finish("failed"); throw error; }
+    return session;
+  }
+
+  private async open(spaceId: number, deps: EgoTakeoverDeps, signal?: AbortSignal): Promise<void> {
+    // Windows has no Unix sockets in a directory: a named pipe with the same random suffix as the private directory.
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(this.dir)}` : join(this.dir, "s");
+    const server = createServer({ allowHalfOpen: false }, (socket) => this.accept(socket));
+    server.maxConnections = 1;
+    this.server = server;
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
+    if (signal) {
+      if (signal.aborted) throw new Error("aborted");
+      signal.addEventListener("abort", () => this.stop(), { once: true, signal: this.abort.signal });
+    }
+    const child = (deps.spawnEgo ?? defaultSpawn)({ script: buildSessionScript({ socketPath, spaceId }), signal: this.abort.signal });
+    child.once("error", () => this.finish("failed"));
+    child.once("close", () => this.finish(this.socket ? "stopped" : "failed"));
+  }
+
+  private accept(socket: Socket): void {
+    if (this.socket || this.ended) { socket.destroy(); return; }
+    this.socket = socket;
+    this.server?.close();
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      if (buffer.length > LINE_LIMIT * 2) return this.finish("bad_message");
+      let index: number;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (line.length > LINE_LIMIT) return this.finish("bad_message");
+        this.handle(line);
+        if (this.ended) return;
+      }
+    });
+    socket.on("close", () => this.finish("stopped"));
+    socket.on("error", () => this.finish("failed"));
+  }
+
+  private handle(line: string): void {
+    let message: Record<string, unknown>;
+    try { message = JSON.parse(line) as Record<string, unknown>; } catch { return this.finish("bad_message"); }
+    if (message.t === "ready" && int(message.w, 8192, 1) && int(message.h, 8192, 1)) return this.events.onReady({ width: message.w, height: message.h });
+    if (message.t === "frame" && typeof message.data === "string" && message.data.length % 4 === 0 && message.data.length <= LINE_LIMIT) {
+      const jpeg = Buffer.from(message.data, "base64");
+      if (jpeg.length <= DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES && isTakeoverJpeg(jpeg)) this.events.onFrame(jpeg);
+      return;
+    }
+    if (message.t === "end") return this.finish(END_REASONS.includes(message.reason as TakeoverEndReason) ? message.reason as TakeoverEndReason : "failed");
+  }
+
+  input(value: unknown): boolean {
+    const input = parseTakeoverInput(value);
+    if (!input || this.ended || !this.socket || this.socket.destroyed) return false;
+    this.socket.write(JSON.stringify({ t: "input", input }) + "\n");
+    return true;
+  }
+
+  /** Asks the script to give control back; it is killed if it has not ended within 10 seconds. */
+  stop(): void {
+    if (this.ended || this.stopping) return;
+    this.stopping = true;
+    if (this.socket && !this.socket.destroyed) this.socket.write(JSON.stringify({ t: "stop" }) + "\n");
+    const kill = setTimeout(() => this.finish("stopped"), 10_000);
+    kill.unref();
+  }
+
+  get active(): boolean { return !this.ended; }
+
+  private finish(reason: TakeoverEndReason): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.socket?.destroy();
+    this.server?.close();
+    // A closed socket tells the script to hand control back; it gets a moment to do so before it is killed.
+    setTimeout(() => this.abort.abort(), 5_000).unref();
+    void rm(this.dir, { recursive: true, force: true });
+    try { this.events.onEnd(reason); } catch { /* the caller's handler cannot keep the session alive */ }
+  }
+}

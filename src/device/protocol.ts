@@ -75,7 +75,17 @@ export type DeviceRelayStreamEnd = {
 
 export type DeviceRelayMcpDisabled = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "mcp_disabled"; id: string };
 
-export type DeviceRelayEnvelope = DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
+export const DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES = 512 * 1024;
+export type DeviceRelayTakeoverFrame = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_frame"; id: string; data: string };
+export function isTakeoverJpeg(value: Uint8Array): boolean {
+  return value.byteLength >= 4 && value.byteLength <= DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES &&
+    value[0] === 0xff && value[1] === 0xd8 && value[value.length - 2] === 0xff && value[value.length - 1] === 0xd9;
+}
+/** Relay to device: one input for the session `id`; the device re-checks it before it reaches the browser. */
+export type DeviceRelayTakeoverInput = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_input"; id: string; input: Record<string, unknown> };
+/** Relay to device: end the session `id`. Device to relay: the session `id` ended on the device. */
+export type DeviceRelayTakeoverStop = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_stop" | "browser_takeover_end"; id: string };
+export type DeviceRelayEnvelope = DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
 
 export class DeviceRelayProtocolError extends Error {
   constructor(readonly code: "frame_invalid" | "frame_too_large" | "duplicate_request" | "inflight_limit") {
@@ -132,6 +142,23 @@ export function validateDeviceRelayEnvelope(value: unknown): asserts value is De
     return;
   }
   if (record.type === "cancel") {
+    exactKeys(record, ["protocol", "type", "id"]);
+    return;
+  }
+  if (record.type === "browser_takeover_frame") {
+    exactKeys(record, ["protocol", "type", "id", "data"]);
+    const data = record.data;
+    if (typeof data !== "string" || data.length > Math.ceil(DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES * 4 / 3)) throw new DeviceRelayProtocolError("frame_invalid");
+    const bytes = Buffer.from(data, "base64url");
+    if (!isTakeoverJpeg(bytes) || bytes.toString("base64url") !== data) throw new DeviceRelayProtocolError("frame_invalid");
+    return;
+  }
+  if (record.type === "browser_takeover_input") {
+    exactKeys(record, ["protocol", "type", "id", "input"]);
+    if (!record.input || typeof record.input !== "object" || Array.isArray(record.input) || Buffer.byteLength(JSON.stringify(record.input)) > 4096) throw new DeviceRelayProtocolError("frame_invalid");
+    return;
+  }
+  if (record.type === "browser_takeover_stop" || record.type === "browser_takeover_end") {
     exactKeys(record, ["protocol", "type", "id"]);
     return;
   }
