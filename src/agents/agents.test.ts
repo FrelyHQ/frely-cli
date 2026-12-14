@@ -121,6 +121,17 @@ test("a claude-code task reads the JSON result, and an agent that prints nothing
   assert.equal(quiet.error?.code, "no_answer");
 });
 
+test("a claude-code run gets CLAUDE_CODE_TMPDIR set to the sandbox's temp folder, other agents do not", posixOnly, async () => {
+  const folder = await mkdtemp(join(root, "work-"));
+  const probe = `cat > /dev/null; echo "{\\"type\\":\\"result\\",\\"result\\":\\"[$CLAUDE_CODE_TMPDIR]\\"}"`;
+  assert.equal((await runWith(claudeCodeAdapter, await fakeAgent(probe), folder)).answer, `[${tmpdir()}]`);
+  assert.equal(claudeCodeAdapter.runEnv?.().CLAUDE_CODE_TMPDIR, tmpdir());
+  assert.equal(codexAdapter.runEnv, undefined);
+  assert.equal(piAdapter.runEnv, undefined);
+  const own = await runWith(claudeCodeAdapter, await fakeAgent(probe), folder, { env: { CLAUDE_CODE_TMPDIR: "/own" } });
+  assert.equal(own.answer, "[/own]", "the task's own env wins");
+});
+
 test("a missing agent fails the run with the vendor's install command", async () => {
   const folder = await mkdtemp(join(root, "work-"));
   registerRunner(createAgentRunner(codexAdapter, { find: async () => undefined }));

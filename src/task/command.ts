@@ -387,6 +387,14 @@ async function stop(args: string[], io: TaskIo): Promise<number> {
 async function approve(args: string[], io: TaskIo, deps: ApprovalDeps = {}): Promise<number> {
   const definition = await requireDefinition(positional(args)[0]);
   if (definition.network.length === 0) { io.out(`${definition.name} asks for no sites.\n`); return EXIT.ok; }
+  await approveSitesOf(definition, io, deps);
+  const latest = await requireDefinition(definition.name);
+  io.out(`Approved now: ${approvedSites(latest).join(", ") || "none"}. A schedule uses only the sites approved when it fires.\n`);
+  return EXIT.ok;
+}
+
+/** Asks for the sites of a task and records the ones gained on its definition. */
+async function approveSitesOf(definition: TaskDefinition, io: TaskIo, deps: ApprovalDeps): Promise<void> {
   const gained = await approveSites({
     slug: definition.name, network: [...definition.network], approvals: { ...definition.approvals }, who: `The task ${definition.name}`,
     why: (host) => `The task ${definition.name} (${definition.command.slice(0, 120)}) needs to reach ${host}.`, command: `frely task local approve ${definition.name}`,
@@ -394,9 +402,14 @@ async function approve(args: string[], io: TaskIo, deps: ApprovalDeps = {}): Pro
   if (Object.keys(gained).length > 0) {
     await updateDefinitions((current) => current.map((item) => (item.name === definition.name ? { ...item, approvals: { ...item.approvals, ...gained } } : item)));
   }
-  const latest = await requireDefinition(definition.name);
-  io.out(`Approved now: ${approvedSites(latest).join(", ") || "none"}. A schedule uses only the sites approved when it fires.\n`);
-  return EXIT.ok;
+}
+
+/**
+ * Records the sites of a task that the owner approved but this computer has not recorded yet, asking for the ones still missing: a person at the terminal is waited for,
+ * a caller without one (an AI in the command sandbox) fails with exit code 3 and the link, so a run never starts without a site it needs.
+ */
+async function approveMissing(definition: TaskDefinition, io: TaskIo, deps: ApprovalDeps = {}): Promise<void> {
+  if (definition.network.some((host) => !approvedSites(definition).includes(host))) await approveSitesOf(definition, io, deps);
 }
 
 async function askTerminal(question: string): Promise<string> {
@@ -467,8 +480,9 @@ async function start(args: string[], io: TaskIo, deps: { manager?: ManagerDeps; 
 }
 
 /** `start <name> --workspace session`: one trial round in a throwaway copy, the numbers the share will suggest limits from. */
-async function trial(name: string | undefined, args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps }): Promise<number> {
+async function trial(name: string | undefined, args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps }): Promise<number> {
   if (!name) return fail(TASK_USAGE);
+  await approveMissing(await requireDefinition(name), io, deps.approval);
   const mb = (bytes: number): string => `${Math.round(bytes / 1024 / 1024)} MB`;
   const report = await trialRun(name, deps.manager === undefined ? {} : { manager: deps.manager });
   io.out(has(args, "--json") ? `${JSON.stringify(report, null, 2)}\n` : `${report.ok ? "The trial round worked." : `The trial round did not work: ${report.error ?? report.state}`}\n`
@@ -477,16 +491,15 @@ async function trial(name: string | undefined, args: readonly string[], io: Task
   return report.ok ? EXIT.ok : EXIT.tool;
 }
 
-/** Starts a saved task (asking for its sites first when a person is at the terminal) and prints the run, waiting with `--wait`. `frely agent run` shares this. */
-export async function startSavedTask(name: string | undefined, args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps }, options: { approveAlways?: boolean } = {}): Promise<number> {
+/** Starts a saved task (asking for its sites first; without a person at the terminal a pending site fails with exit code 3) and prints the run, waiting with `--wait`. `frely agent run` shares this. */
+export async function startSavedTask(name: string | undefined, args: readonly string[], io: TaskIo, deps: { manager?: ManagerDeps; approval?: ApprovalDeps }): Promise<number> {
   const definition = await requireDefinition(name);
-  if (definition.keepAlive && (io.interactive || options.approveAlways === true) && definition.network.some((host) => !approvedSites(definition).includes(host))) await approve([definition.name], io, deps.approval);
+  await approveMissing(definition, io, deps.approval);
   if (definition.keepAlive) {
     const run = await startKeepAlive(definition.name, deps.manager ?? defaultManagerDeps);
     io.out(run ? `${definition.name} started (run ${run.runId}). It is restarted when it exits until you run: frely task local stop ${definition.name}\n` : `${definition.name} is already running.\n`);
     return EXIT.ok;
   }
-  if ((io.interactive || options.approveAlways === true) && definition.network.some((host) => !approvedSites(definition).includes(host))) await approve([definition.name], io, deps.approval);
   const record = await startTask(definition.name, { trigger: "manual" }, deps.manager ?? defaultManagerDeps);
   io.err(`Run ${record.runId} started. It keeps going if this command is cut off: frely result ${record.runId} --wait\n`);
   if (!has(args, "--wait")) { io.out(`${JSON.stringify(await describeRun(record), null, has(args, "--json") ? undefined : 2)}\n`); return EXIT.ok; }

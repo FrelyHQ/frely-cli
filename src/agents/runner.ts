@@ -98,7 +98,7 @@ export function createAgentRunner(base: AgentAdapter | LaunchAdapter, deps: Agen
       return {
         command: adapter.commandLine?.(input) ?? [binary, ...args].map(shellQuote).join(" "),
         cwd: workdir,
-        env: taskEnv(workdir, snapshot.env, undefined),
+        env: taskEnv(workdir, { ...adapter.runEnv?.(), ...snapshot.env }, undefined),
         stdin: promptOf(snapshot),
         ...(confineHome === undefined ? {} : { confineHome }),
         patch: kind === "worktree" || kind === "read" ? { worktreePath: workdir, ...(branch === undefined ? {} : { branch }) } : {},

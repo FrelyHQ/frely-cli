@@ -188,6 +188,21 @@ test("the command line: add, list, start --wait, result, runs, remove", async ()
   await Promise.all(deps.jobs);
 });
 
+test("start records a site approved elsewhere without a person at the terminal, and does not start while it is still pending", async () => {
+  let errors = "";
+  const io = { out: () => undefined, err: (text: string) => { errors += text; }, interactive: false };
+  const deps = inProcess();
+  await define("sited", "true", { network: ["example.com"] });
+  const ask = (answer: Record<string, unknown>) => ({ open: async () => ({ call: async () => ({ content: [], structuredContent: answer }), close: async () => undefined, tools: async () => [], instructions: () => undefined }) as never, deviceId: async () => "dev_1" });
+  const pending = ask({ status: "pending", approval: { code: "ABCDEFGH", url: "https://frely.cloud/device?g=ABCDEFGH" } });
+  assert.equal(await runTaskCommand(["start", "sited"], io, { manager: deps, approval: pending }), 3);
+  assert.match(errors, /https:\/\/frely\.cloud\/device\?g=ABCDEFGH[\s\S]*Approval needed for example\.com/u);
+  assert.deepEqual(await listTaskRuns(), [], "no run without the site");
+  assert.equal(await runTaskCommand(["start", "sited", "--wait"], io, { manager: deps, approval: ask({ status: "allowed", expiresAt: new Date(Date.now() + 3_600_000).toISOString() }) }), 0);
+  assert.deepEqual((await listTaskRuns())[0]?.snapshot.sites, ["example.com"]);
+  await Promise.all(deps.jobs);
+});
+
 test("the log is capped and kept outside the task folder", async () => {
   await mkdir(join(cwd, "sub"), { recursive: true });
   await writeFile(join(cwd, "sub", "x"), "x");

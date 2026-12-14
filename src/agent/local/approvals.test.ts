@@ -38,15 +38,25 @@ test("sites that are still approved are not asked for again", async () => {
 });
 
 test("with nobody to wait, a pending request ends with exit code 3 and the link", async () => {
-  const { controller } = fake({ request_permission: [data({ status: "pending", shortCode: "ABCDEF", approveUrl: "https://frely.cloud/device?g=ABCDEF" })] });
+  const { controller } = fake({ request_permission: [data({ status: "pending", shortCode: "ABCDEFGH", approveUrl: "https://frely.cloud/device?g=ABCDEFGH" })] });
   const output = io(false);
   await assert.rejects(approveSites(record({ network: ["pypi.org"] }), output, { open: async () => controller, deviceId: async () => "dev_1" }), (error: Error & { exitCode?: number }) => error.exitCode === EXIT.approval && /run the same command again/u.test(error.message));
-  assert.match(output.lines.join(""), /https:\/\/frely\.cloud\/device\?g=ABCDEF/u);
+  assert.match(output.lines.join(""), /https:\/\/frely\.cloud\/device\?g=ABCDEFGH/u);
+});
+
+test("the relay's current answer carries an approval object, also inside a tool error", async () => {
+  const approval = { code: "ABCDEFGH", url: "https://frely.cloud/device?g=ABCDEFGH", expiresAt: "2026-10-29T00:00:00Z" };
+  for (const answer of [{ ...data({ status: "pending", message: "Tell the owner to approve", approval }) }, { ...data({ status: "pending", approval }), isError: true }]) {
+    const { controller } = fake({ request_permission: [answer] });
+    const output = io(false);
+    await assert.rejects(approveSites(record({ network: ["pypi.org"] }), output, { open: async () => controller, deviceId: async () => "dev_1" }), (error: Error & { exitCode?: number }) => error.exitCode === EXIT.approval && /^Approval needed for pypi\.org\. Open the link above/u.test(error.message));
+    assert.match(output.lines.join(""), /\nhttps:\/\/frely\.cloud\/device\?g=ABCDEFGH\nCode: ABCD-EFGH\n/u);
+  }
 });
 
 test("at a terminal the request waits for the owner, and a declined site is left out", async () => {
   const { controller, calls } = fake({
-    request_permission: [data({ status: "pending", shortCode: "ABCDEF", approveUrl: "https://frely.cloud/device?g=ABCDEF" }), data({ status: "pending", shortCode: "GHJKLM", approveUrl: "https://frely.cloud/device?g=GHJKLM" })],
+    request_permission: [data({ status: "pending", shortCode: "ABCDEFGH", approveUrl: "https://frely.cloud/device?g=ABCDEFGH" }), data({ status: "pending", shortCode: "JKLMNPQR", approveUrl: "https://frely.cloud/device?g=JKLMNPQR" })],
     permission_status: [data({ status: "pending" }), data({ status: "approved", mode: "window", expiresAt: "2026-10-29T12:00:00Z" }), data({ status: "denied" })],
   });
   const output = io(true);

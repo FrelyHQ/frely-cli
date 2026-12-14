@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import type { AgentAdapter } from "./types.js";
 
 /**
@@ -13,6 +14,9 @@ export const claudeCodeAdapter: AgentAdapter = {
   capabilities: { run: true, skillHost: true, gateway: true },
   skillHost: "claude-code",
   hosts: ["api.anthropic.com"],
+  // On macOS Claude Code keeps its internal temp files in `/tmp/claude-<uid>` and ignores $TMPDIR, a place the sandbox does not allow writes to (the run died with EPERM).
+  // CLAUDE_CODE_TMPDIR moves it (Claude Code adds `/claude-<uid>/`) to the temp folder the sandbox does allow.
+  runEnv: () => ({ CLAUDE_CODE_TMPDIR: tmpdir() }),
   runArguments: ({ model, resume }) => [
     "-p", "--output-format", "json", "--dangerously-skip-permissions", ...(model === undefined ? [] : ["--model", model]), ...(resume === undefined ? [] : ["--resume", resume]),
   ],
