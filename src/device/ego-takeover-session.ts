@@ -12,7 +12,7 @@ import { DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES, isTakeoverJpeg } from "./protocol
  * Only spaces the user owns, or that an agent handed to the user, can be taken over, and control goes back the way it came.
  */
 const EGO = "ego-browser";
-export const TAKEOVER_MAX_WIDTH = 960;
+export const TAKEOVER_MAX_WIDTH = 720;
 export const TAKEOVER_FRAME_MS = 250;
 /** The viewer treats a picture older than this plus one second as stale and stops sending taps. */
 export const TAKEOVER_KEEPALIVE_MS = 2000;
@@ -163,7 +163,7 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
         if (next.width !== size.width || next.height !== size.height || next.dpr !== size.dpr) { size = next; send({ t: "ready", w: size.frameWidth, h: size.frameHeight }); }
       }
       const shot = await page.cdp("Page.captureScreenshot", {
-        format: "jpeg", quality: 55, captureBeyondViewport: false,
+        format: "jpeg", quality: 45, captureBeyondViewport: false,
         clip: { x: 0, y: 0, width: size.width, height: size.height, scale: size.frameWidth / size.width / size.dpr },
       });
       const same = shot && shot.data === lastFrame;
