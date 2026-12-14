@@ -671,8 +671,19 @@ async function withInstance(config: CliConfig): Promise<CliConfig> {
 }
 
 export async function readConfig(): Promise<CliConfig> {
-  const raw = await readFile(authConfigPath(), "utf8").catch(() => null);
-  if (!raw) throw new Error("No Frely login is configured. Run `frely login`.");
+  let raw: string;
+  try {
+    raw = await readFile(authConfigPath(), "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      throw new Error("No Frely login is configured. Run `frely login`.");
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new Error("This process cannot read the Frely login configuration. If running inside a Frely remote command, use your signed-in controller or the Frely file-transfer tool instead.");
+    }
+    throw new Error("Frely CLI could not read its login configuration. Check the local configuration from your terminal.");
+  }
   let value: Partial<CliConfig>;
   try {
     value = JSON.parse(raw) as Partial<CliConfig>;
