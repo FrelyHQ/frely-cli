@@ -59,16 +59,18 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 /** Runs inside the device daemon: every approved page share that has not expired is connected once; when it ends (expiry, revoke, allowance) its record is removed. */
 export async function supervisePageShares(options: { signal: AbortSignal; log: (text: string) => void; pollMs?: number; list?: () => Promise<PageShare[]>; deps?: Partial<ShareDeps> }): Promise<void> {
   const running = new Map<string, Promise<void>>();
+  /** A session that has ended is never connected again, even if a list read before its record was removed still shows it. */
+  const ended = new Set<string>();
   while (!options.signal.aborted) {
     const shares = await (options.list ?? listPageShares)().catch(() => []);
     for (const share of shares) {
       const id = share.grant.id;
-      if (running.has(id)) continue;
+      if (running.has(id) || ended.has(id)) continue;
       const run = runShare({ port: share.port, rewriteHost: share.rewriteHost, json: true, grant: share.grant }, {
         control: accountShareControl, ensureFrpc: () => ensureFrpc({ log: () => undefined }), startGateway, spawnFrpc: spawnFrpcProcess, probe: probeLoopback,
         write: (text) => options.log(`Page share ${share.grant.url}: ${text.trimEnd()}`), signal: options.signal, ...options.deps,
       }).then((code) => { options.log(`Page share ${share.grant.url} ended (${code}).`); }, (error) => { options.log(`Page share ${share.grant.url}: ${error instanceof Error ? error.message : String(error)}`); })
-        .finally(async () => { await removePageShare(id).catch(() => undefined); running.delete(id); });
+        .finally(async () => { ended.add(id); await removePageShare(id).catch(() => undefined); running.delete(id); });
       running.set(id, run);
     }
     await abortableSleep(options.pollMs ?? POLL_MS, options.signal);
