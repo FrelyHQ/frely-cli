@@ -33,12 +33,13 @@ import { RelayMcpSession } from "../runtime/relay-mcp.js";
 import type { LocalMcpHub } from "../runtime/local-mcp.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
 import type { PortShareHub } from "../share/port-share.js";
+import type { BrowserTakeoverHub } from "./browser-takeover-hub.js";
 import type { RelaySession } from "../runtime/relay-session.js";
 import { openLocalProviderRequest, readLocalProviderBody } from "../provider/local.js";
 import { relayReachable, startStuckWatchdog } from "./stuck-watchdog.js";
 import { forwardCoalesced } from "./stream-coalesce.js";
 
-/** A trusted local coordinator supplies the approved tab lease. A publisher cannot start capture. */
+/** The browser takeover hub supplies the approved tab lease. A publisher cannot start capture. */
 export type TakeoverPublisher = (lease: {
   readonly id: string;
   readonly expiresAt: number;
@@ -46,7 +47,6 @@ export type TakeoverPublisher = (lease: {
   /** Recheck the local exclusive tab and epoch immediately before sending, never from a message. */
   readonly isCurrent: () => boolean;
 }, jpeg: Uint8Array) => boolean;
-type OnTakeoverPublisher = (publish: TakeoverPublisher, connection: AbortSignal) => void;
 
 export interface RelayServeOptions {
   workspace?: string;
@@ -72,8 +72,8 @@ export interface RelayServeOptions {
   localModels?: LocalModelsHub;
   /** Lets the web page share an endpoint this device can reach (the relay-made port_share tool). */
   portShare?: PortShareHub;
-  /** Default off: installed only by the local takeover coordinator. */
-  onTakeoverPublisher?: OnTakeoverPublisher;
+  /** The relay-made `browser_takeover` tool and its frames. Default off. */
+  browserTakeover?: BrowserTakeoverHub;
 }
 
 interface InflightRequest {
@@ -300,6 +300,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
                 ...(options.localMcp ? { localMcp: options.localMcp } : {}),
                 ...(options.localModels ? { localModels: options.localModels } : {}),
                 ...(options.portShare ? { portShare: options.portShare } : {}),
+                ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
                 ...(activeUpgrader ? { requestUpgrade: () => startSelfUpgrade(activeUpgrader!) } : {}),
               });
               const activeSession = session;
@@ -374,7 +375,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
             ...(selectedTransport.address ? { address: selectedTransport.address } : {}),
             ...(handshakeTimeoutFor(transports, selectedKey) !== undefined ? { handshakeTimeoutMs: handshakeTimeoutFor(transports, selectedKey)! } : {}),
             switch: entrySwitch,
-            ...(options.onTakeoverPublisher ? { onTakeoverPublisher: options.onTakeoverPublisher } : {}),
+            ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
             onMigrateFailed: (key) => { pendingKey = undefined; entryTracker.markDown(key); diagnostic(log, `relay.entry_move_failed.${key}`); recovery?.start(); },
           },
         );
@@ -528,7 +529,7 @@ export function nextReconnectDelay(
 }
 
 export interface ServeEntry {
-  onTakeoverPublisher?: OnTakeoverPublisher;
+  browserTakeover?: BrowserTakeoverHub;
   /** The {@link transportKey} of the address this connection opened. */
   key?: string;
   /** Where to open the TCP connection (an edge that forwards to the relay); TLS still names the URL's host. */
@@ -746,7 +747,11 @@ export async function serveConnection(
       ping();
       onReady?.();
       if (!migrating && lease?.state().active) {
-        try { entry?.onTakeoverPublisher?.(publishTakeover, takeoverConnection.signal); } catch { /* An optional coordinator cannot interrupt the device connection. */ }
+        const endTakeover = (id: string) => {
+          if (finished || takeoverConnection.signal.aborted || carry.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+          try { socket.send(encodeDeviceRelayEnvelope({ protocol: DEVICE_RELAY_PROTOCOL, type: "browser_takeover_end", id })); } catch { /* the relay also ends it at expiry */ }
+        };
+        try { entry?.browserTakeover?.attach({ publish: publishTakeover, end: endTakeover, connection: takeoverConnection.signal }); } catch { /* An optional hub cannot interrupt the device connection. */ }
       }
     };
     socket.once("open", () => {
@@ -775,7 +780,7 @@ export async function serveConnection(
       // WebSocket peers may deliver the same JSON envelope as either a text
       // or a binary frame. `rawDataBuffer` normalizes both forms before the
       // protocol validator parses the JSON.
-      void handleFrame(rawDataBuffer(data), socket, carry, session, lease, log, maintenance, capabilities, migrate).catch((error) => { diagnostic(log, "relay.frame_failed", {}, error); finish(error); });
+      void handleFrame(rawDataBuffer(data), socket, carry, session, lease, log, maintenance, capabilities, migrate, active && !takeoverConnection.signal.aborted ? entry?.browserTakeover : undefined).catch((error) => { diagnostic(log, "relay.frame_failed", {}, error); finish(error); });
     });
   });
 }
@@ -790,9 +795,13 @@ async function handleFrame(
   maintenance?: MaintenanceGate,
   capabilitiesSource?: () => Record<string, unknown> | Promise<Record<string, unknown>> | undefined,
   onMigrate?: () => void,
+  takeover?: BrowserTakeoverHub,
 ): Promise<void> {
   const { inflight, cancelled } = carry;
   const envelope = decodeDeviceRelayEnvelope(data);
+  if (envelope.type === "browser_takeover_input") { takeover?.receive({ type: "input", id: envelope.id, input: envelope.input }); return; }
+  if (envelope.type === "browser_takeover_stop") { takeover?.receive({ type: "stop", id: envelope.id }); return; }
+  if (envelope.type === "browser_takeover_end" || envelope.type === "browser_takeover_frame") return;
   if (envelope.type === "mcp_disabled") {
     if (lease?.authorizationId === envelope.id) { lease.close(); await session?.close(); }
     return;
