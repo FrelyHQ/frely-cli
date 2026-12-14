@@ -74,6 +74,8 @@ An agent task can take orders from other people through Frely. Each buyer gets t
 
 Run `frely file put <path>...`. One file returns its own link; 2–20 give one private gallery link, not a ZIP. Forward the short link only, never presigned URLs or raw file bytes.
 
+Run this on the signed-in controller. When you are already operating through FrelyMCP, prefer its authenticated transfer tool (use the collection action if offered). Do not start another controller inside a device remote shell: its sandbox may block login-file access, independently of whether the device is online. If only single-file transfer is offered, do not claim that a multi-file gallery was created.
+
 ## Confirmation
 
 Ask the user before any call that spends Credit, buys something or changes credentials. Only proceed on a clear affirmative reply ("yes", "确认", "go ahead"); treat anything else — silence, a new topic, a partial answer — as non-confirmation and re-ask. Some actions also need a one-time approval on the Frely website; give the user the link from the error and wait for them to approve.

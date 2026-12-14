@@ -3,10 +3,26 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { authConfigPath, currentInstance, frelyMcpUrl, inspectAuth, LOGIN_REFRESH_UNAVAILABLE, login, refreshLockTiming, loginDevice, logout, normalizeRelayUrl, requireLogin } from "./auth.js";
+import { authConfigPath, currentInstance, frelyMcpUrl, inspectAuth, LOGIN_REFRESH_UNAVAILABLE, login, refreshLockTiming, loginDevice, logout, normalizeRelayUrl, readConfig, requireLogin } from "./auth.js";
 import { credentialStore } from "./credential-store.js";
 import { basicCredentialStore } from "./credential-basic.js";
 import { useMemoryCredentialStore } from "./test-support.js";
+
+test("only a missing config is reported as not logged in", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "frely-cli-config-read-"));
+  const previous = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = root;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous;
+    await rm(root, { recursive: true, force: true });
+  });
+  await assert.rejects(readConfig(), /No Frely login is configured/);
+  await mkdir(authConfigPath(), { recursive: true });
+  await assert.rejects(readConfig(), /could not read its login configuration/);
+  await rm(authConfigPath(), { recursive: true });
+  await writeFile(authConfigPath(), "");
+  await assert.rejects(readConfig(), /configuration is invalid/);
+});
 
 test("basic OAuth login and refresh do not require the MCP secure store", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "frely-cli-basic-auth-"));

@@ -99,6 +99,8 @@ All commands and options: [command reference](https://cli.frely.cloud/docs/help/
 
 Upload several files with `frely file put image-a.png image-b.png notes.txt`. One file keeps its individual link; 2–20 files give you one private gallery link.
 
+Run this command from your signed-in controller, not inside a Frely remote shell. For files on a connected device, use `frely file put mbp:path/a.png mbp:path/b.png` on your controller, or an authenticated Frely file-transfer tool. Being reachable as a device does not give its sandboxed commands access to CLI login files.
+
 ## Safety
 
 File tools stay inside the shared workspaces and protect credential and shell start-up files. Commands run as your OS user inside an OS sandbox, and are refused where the computer cannot sandbox them. Clients hold OAuth tokens; the CLI keeps its own key in the system credential store. [Is it safe?](https://cli.frely.cloud/docs/help/is-it-safe/) · [Sandbox and permissions](https://cli.frely.cloud/docs/help/sandbox-and-permissions/) · [Credential storage](docs/credential-storage.md)
