@@ -23,6 +23,10 @@ export interface ShareOptions {
   readonly folderVisibility?: FolderVisibility;
   readonly rewriteHost?: boolean;
   readonly json?: boolean;
+  /** `--background` (web page share): the owner's approval is obtained here, then the background service keeps the share connected; see `page-share.ts`. */
+  readonly background?: boolean;
+  /** A session already opened (and approved) by `frely service share --background`; `runShare` then uses it instead of asking Frely for one. */
+  readonly grant?: ShareGrant;
 }
 
 /** `stderr` is frpc's own log tail (stdout and stderr together): frpc logs to stdout, so the reason for an exit is there. `onOutput` hands over each chunk of it. */
@@ -119,7 +123,7 @@ export function folderShareUsage(): string {
 
 export function parseShareArguments(args: readonly string[]): ShareOptions {
   let port: number | undefined, ttlHours: number | undefined, folderVisibility: FolderVisibility | undefined;
-  let rewriteHost = false, json = false;
+  let rewriteHost = false, json = false, background = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--ttl" || arg.startsWith("--ttl=")) {
@@ -132,6 +136,7 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
       if (!found) throw new Error(VISIBILITY_ERROR);
       folderVisibility = found;
     } else if (arg === "--rewrite-host") rewriteHost = true;
+    else if (arg === "--background") background = true;
     else if (arg === "--json") json = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.\n${shareUsage()}`);
     else if (port === undefined) {
@@ -140,11 +145,11 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
     } else throw new Error(`Usage: ${shareUsage()}`);
   }
   if (port === undefined) throw new Error(`Usage: ${shareUsage()}`);
-  return { port, ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), rewriteHost, json };
+  return { port, ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), rewriteHost, json, ...(background ? { background } : {}) };
 }
 
 export function shareUsage(): string {
-  return "frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--json]";
+  return "frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--background] [--json]";
 }
 
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
@@ -155,12 +160,12 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   if (options.folder !== undefined) {
     folderServer = await (deps.startFolderServer ?? startFolderServer)({ root: options.folder });
     port = folderServer.port;
-  } else if (!(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
+  } else if (options.grant === undefined && !(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
   let control: ShareControl, grant: ShareGrant, binary: string;
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder", folderPath: folderServer!.root } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
+    grant = options.grant ?? await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder", folderPath: folderServer!.root } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
   } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
   interface Tunnel { grant: ShareGrant; gateway: Awaited<ReturnType<typeof startGateway>>; frpc: FrpcProcess; directory: string; configTimer: ReturnType<typeof setTimeout> }
   let current: Tunnel | undefined;

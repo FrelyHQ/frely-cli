@@ -38,6 +38,15 @@ Run `frely doctor --json` to see whether the CLI is signed in. If not, ask the u
 - On this computer, in the owner's own terminal (it refuses to run inside the AI command sandbox, which hides the task files; never retry it there, and do not ask for the `unsandboxed` grant unless the owner wants that): `frely task local add <name> --cwd <dir> --cron "30 9 * * *" [--tz <zone>] [--catch-up once|skip] -- <command...>` (or `--agent pi|codex|claude-code -- <prompt>`). Check it with `frely task local list`, run it once with `frely task local start <name> --wait`, change it with `frely task local schedule <name>`. It runs in the Frely sandbox: give the sites it needs with `--net` and run `frely task local approve <name>`. Full usage: `frely help --agent --json task.local`. Missed cron slots are not replayed with `--catch-up skip`. If the owner explicitly needs a scheduler task as their local user, `--local-user` is for plain commands only and requires `frely task local approve <name> --local-user` in the owner’s terminal. Do not approve it on their behalf; it is unavailable to remote and shared callers.
 - From an AI client's command sandbox, or from another computer, through FrelyMCP: one `frely_call task.create` with a step (`script: true` and the device id) and `schedule: {cron, timezone}`; the owner approves the device access on the web. Change or remove it later with `task.update` (`schedule: null` removes it), delete it with `task.delete`. For a task that already exists from a terminal: `frely task schedule <taskId> --cron "<m h dom mon dow>" --tz <zone>`.
 
+## Previewing a dev server for the user
+
+When you start a dev server for the user to look at (the log says `Local: http://localhost:3000`, or similar), give them a Frely link instead of a localhost address they may not be able to open.
+
+1. Take the port from the server's own log. Never guess a port, and never share a port you did not start for this task.
+2. Run `frely service share --type http --port <port> --background --json`. Add `--ttl <hours>` (default 8) or `--visibility team|link` only if the user asked. Frely prints an approval link when the owner has not approved yet: show it to the user and keep waiting; the command continues by itself.
+3. Give the user the `url` from the output and say who can open it (default: only the owner, after signing in to Frely) and when it expires. The link works only while the dev server and this computer are online; run the command again after it expires.
+4. Use `--background`. Without it the share stops when the command ends, and inside the command sandbox frpc may not connect at all.
+
 ## Selling a capability
 
 An agent task can take orders from other people through Frely. Each buyer gets their own copy of the task folder and a conversation with the agent; results come back as files. This part builds the folder; sharing it is a step the owner approves.
