@@ -51,6 +51,8 @@ export interface AgentAdapter {
   readonly skillHost: SkillHost;
   /** Sites a run needs to reach for the agent's own model service (a run reaches only sites the owner approved). */
   readonly hosts: readonly string[];
+  /** Extra environment one run of this agent needs inside the sandbox; the task definition's own env wins over it. */
+  runEnv?(): Readonly<Record<string, string>>;
   /** Arguments after the binary for one non-interactive run. The task text is sent on stdin. */
   runArguments(input: RunInput): string[];
   /** Reads what the program printed (and the output file, when `usesOutputFile`). */

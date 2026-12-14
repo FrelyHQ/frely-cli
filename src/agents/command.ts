@@ -125,7 +125,7 @@ async function run(args: readonly string[], io: AgentCommandIo, deps: AgentComma
   const timeout = value(args, "--timeout");
   const definition = buildDefinition({ name, runner: agent.id, command: text, cwd, network: [...agent.hosts], ...(model === undefined ? {} : { model }), ...(timeout === undefined ? {} : { timeoutSec: Number(timeout) }) }, await getDefinition(name));
   await saveDefinition(definition);
-  return startSavedTask(name, args, io, { ...(deps.manager ? { manager: deps.manager } : {}), ...(deps.approval ? { approval: deps.approval } : {}) }, { approveAlways: true });
+  return startSavedTask(name, args, io, { ...(deps.manager ? { manager: deps.manager } : {}), ...(deps.approval ? { approval: deps.approval } : {}) });
 }
 
 async function setup(args: readonly string[], io: AgentCommandIo, deps: AgentCommandDeps): Promise<number> {

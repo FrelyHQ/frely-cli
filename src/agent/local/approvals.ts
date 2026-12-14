@@ -2,6 +2,7 @@ import { ensureDevice } from "../../device/control.js";
 import { openController, resultData, resultText, type Controller } from "../../controller/client.js";
 import { waitForApproval } from "../../controller/approval-wait.js";
 import { ControllerError, EXIT } from "../../controller/client.js";
+import { approvalOf } from "../../cloud.js";
 import { approvedHosts, type LocalAgentRecord } from "./store.js";
 
 /** Who is asking for sites: a local Agent (the default wording) or something else, such as a task, that supplies its own words. */
@@ -68,19 +69,19 @@ async function approveSite(controller: Controller, device: string, record: Appro
     command: record.command ?? `frely agent start ${record.slug}`,
   });
   const data = resultData(result);
-  if (result.isError === true || !data) throw new ControllerError(`Could not ask for approval of ${host}: ${resultText(result) || "no answer"}`, EXIT.tool);
+  // The relay's current answer carries an `approval` object; older servers used `shortCode` / `approveUrl`. A tool error that still carries an approval is a pending one.
+  const approval = data ? approvalOf({ ...data, url: data.url ?? data.approveUrl }) : null;
+  if (!data || (result.isError === true && !approval)) throw new ControllerError(`Could not ask for approval of ${host}: ${resultText(result) || "no answer"}`, EXIT.tool);
   const status = data.status;
   if (status === "allowed") return typeof data.expiresAt === "string" ? data.expiresAt : new Date(now() + DEFAULT_WINDOW_MS).toISOString();
   if (status === "not_needed") return new Date(now() + DEFAULT_WINDOW_MS).toISOString();
-  const code = typeof data.shortCode === "string" ? data.shortCode : undefined;
-  const link = typeof data.approveUrl === "string" ? data.approveUrl : undefined;
-  if (status !== "pending" || !code) throw new ControllerError(`Could not ask for approval of ${host}: ${resultText(result) || String(status)}`, EXIT.tool);
-  io.err(`${record.who ?? record.slug} wants to connect to ${host}. Approve it here (you choose how long): ${link ?? "Frely > Device MCP"}\n`);
+  if (!approval || (status !== "pending" && result.isError !== true)) throw new ControllerError(`Could not ask for approval of ${host}: ${resultText(result) || String(status)}`, EXIT.tool);
+  io.err(`${record.who ?? record.slug} wants to connect to ${host}. Approve it here (you choose how long):\n${approval.url}\nCode: ${approval.code.slice(0, 4)}-${approval.code.slice(4)}\n`);
   if (!io.interactive) {
     throw new ControllerError(`Approval needed for ${host}. Open the link above, approve it, then run the same command again.`, EXIT.approval);
   }
   io.err("Waiting for your decision…\n");
-  const outcome = await waitForApproval(controller, { code }, deps.waitMs ?? 10 * 60_000, { now, ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.pollMs !== undefined ? { intervalMs: deps.pollMs } : {}) });
+  const outcome = await waitForApproval(controller, { code: approval.code }, deps.waitMs ?? 10 * 60_000, { now, ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.pollMs !== undefined ? { intervalMs: deps.pollMs } : {}) });
   if (outcome.status === "approved") return typeof outcome.data?.expiresAt === "string" ? outcome.data.expiresAt : new Date(now() + DEFAULT_WINDOW_MS).toISOString();
   if (outcome.status === "denied") { io.err(`${host} was declined; ${record.slug} will run without it.\n`); return undefined; }
   if (outcome.status === "expired" || outcome.status === "revoked") { io.err(`The request for ${host} ended without an answer; ${record.slug} will run without it.\n`); return undefined; }
