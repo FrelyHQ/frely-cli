@@ -14,8 +14,8 @@ import { DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES, isTakeoverJpeg } from "./protocol
 const EGO = "ego-browser";
 export const TAKEOVER_MAX_WIDTH = 720;
 export const TAKEOVER_FRAME_MS = 250;
-/** The viewer treats a picture older than this plus one second as stale and stops sending taps. */
-export const TAKEOVER_KEEPALIVE_MS = 2000;
+/** An unchanged picture is repeated this often so the viewer knows it is current; the viewer stops sending taps on a picture older than 12 s. */
+export const TAKEOVER_KEEPALIVE_MS = 10_000;
 const LINE_LIMIT = Math.ceil(DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES / 3) * 4 + 256;
 
 export const TAKEOVER_KEYS = ["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] as const;
@@ -162,15 +162,21 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
         const next = await measure();
         if (next.width !== size.width || next.height !== size.height || next.dpr !== size.dpr) { size = next; send({ t: "ready", w: size.frameWidth, h: size.frameHeight }); }
       }
-      const shot = await page.cdp("Page.captureScreenshot", {
-        format: "jpeg", quality: 45, captureBeyondViewport: false,
-        clip: { x: 0, y: 0, width: size.width, height: size.height, scale: size.frameWidth / size.width / size.dpr },
+      // A clip is in page coordinates, so it follows the scroll position; at x 0, y 0 a scrolled page would come out blank.
+      // While the page is still scrolling the picture would be torn, so that frame is skipped and the settled one is sent.
+      const scrollAt = async () => { const m = await page.cdp("Page.getLayoutMetrics", {}); const v = m.cssVisualViewport ?? m.visualViewport; return { x: Number(v.pageX) || 0, y: Number(v.pageY) || 0 }; };
+      const at = await scrollAt();
+      let shot = await page.cdp("Page.captureScreenshot", {
+        format: "jpeg", quality: 35, captureBeyondViewport: false,
+        clip: { x: at.x, y: at.y, width: size.width, height: size.height, scale: size.frameWidth / size.width / size.dpr },
       });
+      const after = await scrollAt();
+      if (after.x !== at.x || after.y !== at.y) shot = null;
       const same = shot && shot.data === lastFrame;
       // An unchanged picture is not sent again, except as a keepalive every KEEPALIVE_MS so the viewer knows it is still current.
       if (shot && typeof shot.data === "string" && (!same || Date.now() - lastSent >= KEEPALIVE_MS)) { send({ t: "frame", data: shot.data }); lastFrame = shot.data; lastSent = Date.now(); }
       // An unchanged page with no recent input is sampled at half rate.
-      await sleep(same && Date.now() - lastInput > 3000 ? FRAME_MS * 2 : FRAME_MS);
+      await sleep(!shot ? Math.round(FRAME_MS / 3) : same && Date.now() - lastInput > 3000 ? FRAME_MS * 2 : FRAME_MS);
     }
   } catch (error) {
     stop(error && error.reason === "no_tab" ? "no_tab" : "page_gone");
