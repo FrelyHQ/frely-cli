@@ -1,3 +1,4 @@
+import { DEVICE_RELAY_TAKEOVER_MAX_LEASE_MS } from "./protocol.js";
 import { EgoTakeoverSession, listTakeoverSpaces, takeoverAvailable, type EgoTakeoverDeps, type TakeoverEndReason, type TakeoverSpace } from "./ego-takeover-session.js";
 
 /**
@@ -9,7 +10,6 @@ export const BROWSER_TAKEOVER_TOOL = "browser_takeover";
 export const BROWSER_TAKEOVER_META_KEY = "frely/browserTakeover";
 const LEASE_ID = /^[A-Za-z0-9_-]{16,96}$/u;
 const READY_TIMEOUT_MS = 20_000;
-const MAX_LEASE_MS = 300_000;
 
 export interface TakeoverLink {
   /** Sends one JPEG on the current connection; false when it was not sent (no queue, no retry). */
@@ -88,7 +88,7 @@ export function createBrowserTakeoverHub(options: BrowserTakeoverHubOptions = {}
       if (action !== "start") throw new Error("action must be one of spaces, start, stop.");
       const spaceId = args.spaceId, expiresAt = args.expiresAt;
       if (!Number.isSafeInteger(spaceId) || (spaceId as number) < 0) throw new Error("spaceId is required.");
-      if (!Number.isSafeInteger(expiresAt) || (expiresAt as number) <= now() || (expiresAt as number) - now() > MAX_LEASE_MS) throw new Error("expiresAt must be within five minutes.");
+      if (!Number.isSafeInteger(expiresAt) || (expiresAt as number) <= now() || (expiresAt as number) - now() > DEVICE_RELAY_TAKEOVER_MAX_LEASE_MS) throw new Error("expiresAt must be within two hours.");
       requireProof(meta, { action, id, spaceId: spaceId as number });
       const live = link;
       if (!live || live.connection.aborted) throw new Error("This device is not connected for browser takeover.");

@@ -21,6 +21,7 @@ import {
   DEVICE_RELAY_DEFAULT_MAX_INFLIGHT,
   DEVICE_RELAY_MAX_FRAME_BYTES,
   DEVICE_RELAY_PROTOCOL,
+  DEVICE_RELAY_TAKEOVER_MAX_LEASE_MS,
   decodeDeviceRelayEnvelope,
   encodeDeviceRelayEnvelope,
   isTakeoverJpeg,
@@ -728,7 +729,7 @@ export async function serveConnection(
       if (!lease || !active || finished || signal.aborted || takeoverConnection.signal.aborted || tab.signal.aborted || carry.socket !== socket ||
           socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 || !isTakeoverJpeg(jpeg)) return false;
       const now = Date.now();
-      if (!Number.isFinite(tab.expiresAt) || tab.expiresAt <= now || tab.expiresAt - now > 300_000) return false;
+      if (!Number.isFinite(tab.expiresAt) || tab.expiresAt <= now || tab.expiresAt - now > DEVICE_RELAY_TAKEOVER_MAX_LEASE_MS) return false;
       try {
         lease.assert();
         if (!tab.isCurrent() || tab.signal.aborted) return false;
