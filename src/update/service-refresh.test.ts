@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installationProbe, ServiceRefresh, type InstalledCandidate, type RefreshProbe } from "./service-refresh.js";
 import { acquireMaintenance, MaintenanceGate, serveMaintenance } from "./maintenance.js";
+import { installOverlay } from "../app-overlay.js";
 
 function fixture() {
   const gate = new MaintenanceGate(), controller = new AbortController();
@@ -167,4 +168,25 @@ test("probe rejects a replacement that changes again before switching", async (t
   const candidate = await probe.read();
   await writeFile(entry, 'console.log("3.0.0");');
   assert.equal(await probe.verify(candidate), false);
+});
+
+test("an application-only update of a standalone executable restarts the idle service", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "frely-refresh-overlay-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Stands in for the launcher: it reports the overlay's version when a pointer exists, otherwise the compiled-in one.
+  const entry = join(root, "frely");
+  await writeFile(entry, '#!/bin/sh\npointer="$(dirname "$0")/.frely-app/current.json"\n'
+    + 'if [ -f "$pointer" ]; then sed -n \'s/.*"version":"\\([^"]*\\)".*/\\1/p\' "$pointer"; else echo 1.0.0; fi\n');
+  await chmod(entry, 0o755);
+  const probe = installationProbe({ method: "standalone", entry, platform: process.platform });
+  assert.equal((await probe.read()).version, "1.0.0");
+  const gate = new MaintenanceGate();
+  let restarted = false;
+  const refresh = new ServiceRefresh({ probe, gate, signal: new AbortController().signal, currentVersion: "1.0.0", restart: () => { restarted = true; } });
+  await refresh.check(); await refresh.check();
+  assert.equal(restarted, false);
+  await installOverlay(entry, Buffer.from("export {};\n"), { version: "2.0.0", minRuntimeAbi: 1 });
+  assert.equal((await probe.read()).version, "2.0.0"); // The executable is unchanged; the pointer alone must invalidate the cache.
+  await refresh.check(); await refresh.check();
+  assert.equal(restarted, true);
 });
