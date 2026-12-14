@@ -33,8 +33,10 @@ import { createPortShareHub } from "./share/port-share.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
 import { DEFAULT_LOCAL_MODEL_URLS, probeLocalEndpoints } from "./provider/local.js";
-import { folderShareUsage, probeLoopback, probeTcp, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
+import { folderShareUsage, parseShareArguments, probeLoopback, probeTcp, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
+import { runBackgroundShare, supervisePageShares } from "./share/page-share.js";
+import { accountShareControl } from "./share/control.js";
 import { accountServiceControl } from "./share/service-control.js";
 import { ensureFrpc } from "./share/frpc.js";
 import { listLocalServices } from "./share/service-state.js";
@@ -845,6 +847,10 @@ async function main(): Promise<void> {
       const port = option(args, "--port");
       if (port === undefined) throw new Error(`Usage: ${shareUsage()}`);
       const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type" || arg === "--port" || all[index - 1] === "--port"));
+      if (rest.includes("--background")) {
+        process.exitCode = await runBackgroundShare(parseShareArguments([port, ...rest]), { control: accountShareControl, probe: probeLoopback, installDaemon: async () => { await installDeviceRelayService(); }, write: (text) => { stdout.write(text); } });
+        return;
+      }
       process.exitCode = await runShareCommand([port, ...rest], { write: (text) => { stdout.write(text); }, interactive: Boolean(stdin.isTTY && stdout.isTTY) });
       return;
     }
@@ -1016,6 +1022,8 @@ async function main(): Promise<void> {
     void watchLinkClaim({ signal: controller.signal, log: nodeLog, onClaimed: stop, onLocked: stop });
     // Services saved with `frely service share --background` stay connected for as long as the daemon runs.
     const services = superviseServices({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Services stopped: ${error instanceof Error ? error.message : String(error)}`));
+    // Web-page shares approved with `frely service share --type http --background`: frpc runs here, outside the command sandbox, until the link expires.
+    const pageShares = supervisePageShares({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Page shares stopped: ${error instanceof Error ? error.message : String(error)}`));
     // Scheduled tasks (`frely task local add --cron`): the clock lives here; each run is a detached worker that does not depend on this connection.
     const taskShares = providerOnly ? Promise.resolve() : superviseTaskShares({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Shared tasks stopped: ${error instanceof Error ? error.message : String(error)}`));
     const tasks = providerOnly ? Promise.resolve() : superviseTasks({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Tasks stopped: ${error instanceof Error ? error.message : String(error)}`));
@@ -1048,6 +1056,7 @@ async function main(): Promise<void> {
       // launchd KeepAlive) only starts the new version once this process has exited.
       const cleanup = (async () => {
         await services;
+        await pageShares;
         await tasks;
         await reminders;
         await taskShares;
