@@ -14,6 +14,11 @@ import { DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES, isTakeoverJpeg } from "./protocol
 const EGO = "ego-browser";
 export const TAKEOVER_MAX_WIDTH = 720;
 export const TAKEOVER_FRAME_MS = 250;
+export const TAKEOVER_QUALITY = 35;
+/** What the viewer may pick for the picture: its largest width in pixels, the JPEG quality and frames per second. */
+export const TAKEOVER_SETTINGS_LIMITS = { width: [240, 1280], quality: [10, 80], fps: [1, 10] } as const;
+/** A phone-sized viewport the viewer may ask the tab to show, in CSS pixels. */
+export const TAKEOVER_PHONE_LIMITS = { width: [240, 1024], height: [320, 2048] } as const;
 /** An unchanged picture is repeated this often so the viewer knows it is current; the viewer stops sending taps on a picture older than 12 s. */
 export const TAKEOVER_KEEPALIVE_MS = 10_000;
 const LINE_LIMIT = Math.ceil(DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES / 3) * 4 + 256;
@@ -24,12 +29,16 @@ export type TakeoverInput =
   | { type: "click"; x: number; y: number }
   | { type: "scroll"; dx: number; dy: number }
   | { type: "text"; text: string }
-  | { type: "key"; key: TakeoverKey };
+  | { type: "key"; key: TakeoverKey }
+  | { type: "settings"; width: number; quality: number; fps: number }
+  | { type: "viewport"; mode: "phone"; width: number; height: number }
+  | { type: "viewport"; mode: "desktop" };
 
 export interface TakeoverSpace { id: number; name: string; ownership: string; controllable: boolean; title?: string }
 export const CONTROLLABLE_OWNERSHIP = ["user", "agentDelegatedToUser"] as const;
 
 const int = (value: unknown, limit: number, min = -limit): value is number => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= limit;
+const within = (value: unknown, [min, max]: readonly [number, number]): value is number => int(value, max, min);
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
@@ -44,6 +53,15 @@ export function parseTakeoverInput(value: unknown): TakeoverInput | undefined {
     return input.text === "\n" || input.text === "\r" || input.text === "\r\n" ? { type: "key", key: "Enter" } : { type: "text", text: input.text };
   }
   if (input.type === "key" && keys === "key,type" && (TAKEOVER_KEYS as readonly unknown[]).includes(input.key)) return { type: "key", key: input.key as TakeoverKey };
+  if (input.type === "settings" && keys === "fps,quality,type,width" && within(input.width, TAKEOVER_SETTINGS_LIMITS.width) &&
+      within(input.quality, TAKEOVER_SETTINGS_LIMITS.quality) && within(input.fps, TAKEOVER_SETTINGS_LIMITS.fps)) {
+    return { type: "settings", width: input.width, quality: input.quality, fps: input.fps };
+  }
+  if (input.type === "viewport" && input.mode === "phone" && keys === "height,mode,type,width" && within(input.width, TAKEOVER_PHONE_LIMITS.width) &&
+      within(input.height, TAKEOVER_PHONE_LIMITS.height)) {
+    return { type: "viewport", mode: "phone", width: input.width, height: input.height };
+  }
+  if (input.type === "viewport" && input.mode === "desktop" && keys === "mode,type") return { type: "viewport", mode: "desktop" };
 }
 
 export function takeoverAvailable(platform = process.platform, path = process.env.PATH ?? ""): boolean {
@@ -72,24 +90,36 @@ console.log(JSON.stringify(spaces.map((space) => ({
  * The session script. Only the socket path, the space id and fixed numbers are embedded, each as JSON; nothing from the relay or a page is
  * ever spliced into code. Inputs arrive as JSON lines and are re-checked here; frames leave as JSON lines with base64 JPEG.
  */
-export function buildSessionScript(input: { socketPath: string; spaceId: number; maxWidth?: number; frameMs?: number }): string {
+export function buildSessionScript(input: { socketPath: string; spaceId: number; maxWidth?: number; frameMs?: number; quality?: number }): string {
   return `const net = await import("node:net");
 const SOCKET = ${JSON.stringify(input.socketPath)};
 const SPACE = ${JSON.stringify(input.spaceId)};
-const MAX_WIDTH = ${JSON.stringify(input.maxWidth ?? TAKEOVER_MAX_WIDTH)};
-const FRAME_MS = ${JSON.stringify(input.frameMs ?? TAKEOVER_FRAME_MS)};
+// The viewer can change these three with a settings input; the values here are the defaults.
+let MAX_WIDTH = ${JSON.stringify(input.maxWidth ?? TAKEOVER_MAX_WIDTH)};
+let FRAME_MS = ${JSON.stringify(input.frameMs ?? TAKEOVER_FRAME_MS)};
+let QUALITY = ${JSON.stringify(input.quality ?? TAKEOVER_QUALITY)};
 const KEEPALIVE_MS = ${JSON.stringify(TAKEOVER_KEEPALIVE_MS)};
+const SETTINGS = ${JSON.stringify(TAKEOVER_SETTINGS_LIMITS)};
+const PHONE = ${JSON.stringify(TAKEOVER_PHONE_LIMITS)};
+const within = (value, [min, max]) => Number.isInteger(value) && value >= min && value <= max;
 const KEYS = {
   Enter: { code: "Enter", vk: 13, text: "\\r" }, Backspace: { code: "Backspace", vk: 8 }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
   ArrowUp: { code: "ArrowUp", vk: 38 }, ArrowDown: { code: "ArrowDown", vk: 40 }, ArrowLeft: { code: "ArrowLeft", vk: 37 }, ArrowRight: { code: "ArrowRight", vk: 39 },
 };
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The loop pauses here between frames; a new input or a stop wakes it at once.
+let wake = null;
+const sleep = (ms) => new Promise((resolve) => {
+  const done = () => { clearTimeout(timer); if (wake === done) wake = null; resolve(); };
+  const timer = setTimeout(done, ms);
+  wake = done;
+});
+const wakeUp = () => { if (wake) wake(); };
 const socket = net.connect(SOCKET);
 await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
 const send = (message) => { if (!socket.destroyed) socket.write(JSON.stringify(message) + "\\n"); };
 let stopped = false;
 let endReason = "stopped";
-const stop = (reason) => { if (!stopped) { stopped = true; endReason = reason; } };
+const stop = (reason) => { if (!stopped) { stopped = true; endReason = reason; } wakeUp(); };
 const queue = [];
 let buffer = "";
 socket.setEncoding("utf8");
@@ -103,7 +133,7 @@ socket.on("data", (chunk) => {
     let message;
     try { message = JSON.parse(line); } catch { return stop("bad_message"); }
     if (message && message.t === "stop") return stop("stopped");
-    if (message && message.t === "input" && queue.length < 64) queue.push(message.input);
+    if (message && message.t === "input" && queue.length < 64) { queue.push(message.input); wakeUp(); }
   }
 });
 socket.on("close", () => stop("stopped"));
@@ -117,8 +147,9 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
   socket.end();
 } else {
   const task = ownership === "user" ? await claimTaskSpace(SPACE) : await takeOverTaskSpace(SPACE);
+  let page, emulated = false;
   try {
-    let page = (await task.pages())[0];
+    page = (await task.pages())[0];
     if (!page) {
       const tabs = await task.tabs();
       const active = tabs.find((tab) => tab.active) ?? tabs[0];
@@ -129,19 +160,25 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
     const measure = async () => {
       const metrics = await page.cdp("Page.getLayoutMetrics", {});
       const viewport = metrics.cssVisualViewport ?? metrics.visualViewport;
-      const width = Math.round(viewport.clientWidth), height = Math.round(viewport.clientHeight);
+      // A phone view of a page not made for phones is zoomed out (scale below 1): the clip is in CSS pixels, while input and the
+      // picture are in screen pixels, so a 390-wide phone gives a 390-wide picture however wide the page lays out.
+      const scale = Number(viewport.scale) > 0 ? Number(viewport.scale) : 1;
+      const clipWidth = viewport.clientWidth, clipHeight = viewport.clientHeight;
+      const width = Math.round(clipWidth * scale), height = Math.round(clipHeight * scale);
       const dpr = Number(await page.evaluate(() => window.devicePixelRatio)) || 1;
       const frameWidth = Math.min(MAX_WIDTH, width);
       const frameHeight = Math.round(height * frameWidth / width);
-      return { width, height, dpr, frameWidth, frameHeight, ratio: width / frameWidth };
+      return { width, height, clipWidth, clipHeight, dpr, frameWidth, frameHeight, ratio: width / frameWidth };
     };
     size = await measure();
     send({ t: "ready", w: size.frameWidth, h: size.frameHeight });
     let tick = 0, lastInput = Date.now(), lastFrame = "", lastSent = 0;
     while (!stopped) {
+      let handled = false, reframe = false;
       while (queue.length && !stopped) {
         const input = queue.shift();
         lastInput = Date.now();
+        handled = true;
         const x = Math.round(Number(input?.x) * size.ratio), y = Math.round(Number(input?.y) * size.ratio);
         if (input?.type === "click" && x >= 0 && y >= 0 && x <= size.width && y <= size.height) {
           await page.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -155,32 +192,54 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
           const key = KEYS[input.key];
           await page.cdp("Input.dispatchKeyEvent", { type: key.text ? "keyDown" : "rawKeyDown", key: input.key, code: key.code, windowsVirtualKeyCode: key.vk, ...(key.text ? { text: key.text } : {}) });
           await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: input.key, code: key.code, windowsVirtualKeyCode: key.vk });
+        } else if (input?.type === "settings" && within(input.width, SETTINGS.width) && within(input.quality, SETTINGS.quality) && within(input.fps, SETTINGS.fps)) {
+          MAX_WIDTH = input.width;
+          QUALITY = input.quality;
+          FRAME_MS = Math.round(1000 / input.fps);
+          reframe = true;
+        } else if (input?.type === "viewport" && input.mode === "phone" && within(input.width, PHONE.width) && within(input.height, PHONE.height)) {
+          // Only the viewport size changes; the tab keeps its own user agent. A failed override leaves the view as it was.
+          emulated = true;
+          try { await page.cdp("Emulation.setDeviceMetricsOverride", { width: input.width, height: input.height, deviceScaleFactor: 0, mobile: true }); } catch {}
+          reframe = true;
+        } else if (input?.type === "viewport" && input.mode === "desktop") {
+          try { await page.cdp("Emulation.clearDeviceMetricsOverride", {}); emulated = false; } catch {}
+          reframe = true;
         }
       }
       if (stopped) break;
-      if (++tick % 8 === 0) {
+      if (reframe) {
+        // A new picture size or viewport is announced at once, and the next frame goes out even if the page looks the same.
+        size = await measure();
+        send({ t: "ready", w: size.frameWidth, h: size.frameHeight });
+        lastFrame = "";
+      } else if (++tick % 8 === 0) {
         const next = await measure();
-        if (next.width !== size.width || next.height !== size.height || next.dpr !== size.dpr) { size = next; send({ t: "ready", w: size.frameWidth, h: size.frameHeight }); }
+        if (next.width !== size.width || next.height !== size.height || next.clipWidth !== size.clipWidth || next.clipHeight !== size.clipHeight || next.dpr !== size.dpr) { size = next; send({ t: "ready", w: size.frameWidth, h: size.frameHeight }); }
       }
       // A clip is in page coordinates, so it follows the scroll position; at x 0, y 0 a scrolled page would come out blank.
       // While the page is still scrolling the picture would be torn, so that frame is skipped and the settled one is sent.
       const scrollAt = async () => { const m = await page.cdp("Page.getLayoutMetrics", {}); const v = m.cssVisualViewport ?? m.visualViewport; return { x: Number(v.pageX) || 0, y: Number(v.pageY) || 0 }; };
       const at = await scrollAt();
       let shot = await page.cdp("Page.captureScreenshot", {
-        format: "jpeg", quality: 35, captureBeyondViewport: false,
-        clip: { x: at.x, y: at.y, width: size.width, height: size.height, scale: size.frameWidth / size.width / size.dpr },
+        format: "jpeg", quality: QUALITY, captureBeyondViewport: false,
+        clip: { x: at.x, y: at.y, width: size.clipWidth, height: size.clipHeight, scale: size.frameWidth / size.clipWidth / size.dpr },
       });
       const after = await scrollAt();
       if (after.x !== at.x || after.y !== at.y) shot = null;
       const same = shot && shot.data === lastFrame;
       // An unchanged picture is not sent again, except as a keepalive every KEEPALIVE_MS so the viewer knows it is still current.
       if (shot && typeof shot.data === "string" && (!same || Date.now() - lastSent >= KEEPALIVE_MS)) { send({ t: "frame", data: shot.data }); lastFrame = shot.data; lastSent = Date.now(); }
-      // An unchanged page with no recent input is sampled at half rate.
-      await sleep(!shot ? Math.round(FRAME_MS / 3) : same && Date.now() - lastInput > 3000 ? FRAME_MS * 2 : FRAME_MS);
+      // Input that came in while capturing is handled without a pause. Right after an input the page is looked at again soon, so its effect
+      // shows quickly; an unchanged page with no recent input is sampled at half rate. A new input or a stop cuts any pause short.
+      if (queue.length || stopped) continue;
+      await sleep(!shot ? Math.round(FRAME_MS / 3) : handled ? Math.min(FRAME_MS, 100) : same && Date.now() - lastInput > 3000 ? FRAME_MS * 2 : FRAME_MS);
     }
   } catch (error) {
     stop(error && error.reason === "no_tab" ? "no_tab" : "page_gone");
   } finally {
+    // A phone-sized view was only for the viewer: the tab goes back at its own size.
+    if (emulated) { try { await page.cdp("Emulation.clearDeviceMetricsOverride", {}); } catch {} }
     try {
       if (ownership === "user") await task.finish({ keep: "all" });
       else await task.handOff();

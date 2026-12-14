@@ -375,9 +375,10 @@ test("the takeover hub publishes bounded frames on its active socket and gets on
     const link = await linked;
     const publish = link.publish;
     const jpeg = Uint8Array.of(255, 216, 255, 217);
-    const tab = { id: "takeover_test_abc123", expiresAt: Date.now() + 30_000, signal: tabStop.signal, isCurrent: () => true };
+    const tab = { id: "takeover_test_abc123", expiresAt: Date.now() + 2 * 60 * 60_000, signal: tabStop.signal, isCurrent: () => true }; // a two-hour lease
     assert.equal(publish({ ...tab, isCurrent: () => false }, jpeg), false);
     assert.equal(publish({ ...tab, expiresAt: Date.now() - 1 }, jpeg), false);
+    assert.equal(publish({ ...tab, expiresAt: Date.now() + 3 * 60 * 60_000 }, jpeg), false);
     assert.equal(publish(tab, Uint8Array.of(0, 0, 0, 0)), false);
     assert.equal(publish(tab, new Uint8Array(512 * 1024 + 1)), false);
     assert.equal(publish(tab, jpeg), true);

@@ -76,6 +76,8 @@ export type DeviceRelayStreamEnd = {
 export type DeviceRelayMcpDisabled = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "mcp_disabled"; id: string };
 
 export const DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES = 512 * 1024;
+/** The longest browser takeover lease the device accepts: two hours, with a minute of slack for clock skew. */
+export const DEVICE_RELAY_TAKEOVER_MAX_LEASE_MS = 2 * 60 * 60_000 + 60_000;
 export type DeviceRelayTakeoverFrame = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_frame"; id: string; data: string };
 export function isTakeoverJpeg(value: Uint8Array): boolean {
   return value.byteLength >= 4 && value.byteLength <= DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES &&
