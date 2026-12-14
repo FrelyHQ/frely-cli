@@ -66,7 +66,11 @@ test("scripts embed only JSON literals", () => {
 });
 
 /** Runs the real session script against a stand-in for the ego lite page API and a local socket, the way `ego-browser nodejs` would. */
-test("the session script wakes on input, applies settings and viewports, and gives the tab back at its own size", { timeout: 15_000 }, async () => {
+test("the session script wakes on input, applies settings and viewports, and gives the tab back at its own size", {
+  timeout: 15_000,
+  // Takeover runs only on macOS; the stand-in listens on a Unix socket path, which Windows does not have.
+  skip: process.platform === "win32" ? "takeover is macOS-only" : false,
+}, async () => {
   const dir = await mkdtemp(join(tmpdir(), "frely-takeover-test-"));
   const socketPath = join(dir, "s");
   const calls: Array<{ method: string; params: Record<string, unknown>; at: number }> = [];
