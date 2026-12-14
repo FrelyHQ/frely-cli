@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES, isTakeoverJpeg } from "./protocol.js";
 
 /**
@@ -264,7 +264,8 @@ export class EgoTakeoverSession {
   }
 
   private async open(spaceId: number, deps: EgoTakeoverDeps, signal?: AbortSignal): Promise<void> {
-    const socketPath = join(this.dir, "s");
+    // Windows has no Unix sockets in a directory: a named pipe with the same random suffix as the private directory.
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(this.dir)}` : join(this.dir, "s");
     const server = createServer({ allowHalfOpen: false }, (socket) => this.accept(socket));
     server.maxConnections = 1;
     this.server = server;
