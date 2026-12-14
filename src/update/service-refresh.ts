@@ -7,12 +7,24 @@ import { VERSION } from "../version.js";
 import { diagnostic, type DiagnosticLog } from "../runtime/diagnostics.js";
 import { inspectInstallation, type Installation } from "./installation.js";
 import type { MaintenanceGate } from "./maintenance.js";
+import { overlayRoot } from "../app-overlay.js";
 
 const execFile = promisify(execFileCallback);
 export interface InstalledCandidate { fingerprint: string; version: string }
 export interface RefreshProbe {
   read(): Promise<InstalledCandidate>;
   verify(candidate: InstalledCandidate): Promise<boolean>;
+}
+
+/** The overlay pointer's identity, or a fixed marker when there is none (the compiled-in application runs). */
+async function overlayStamp(path: string): Promise<string> {
+  const info = await stat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!info) return "no-overlay";
+  if (!info.isFile()) throw new Error("Installed application pointer is unavailable.");
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
 /** Inspect only the installation this process already runs; never follow PATH or download code. */
@@ -30,11 +42,15 @@ export function installationProbe(installation: Installation): RefreshProbe {
   const fingerprint = async () => {
     const files = installation.method === "standalone" ? [installation.entry]
       : [installation.entry, join(dirname(dirname(installation.entry)), "package.json")];
-    return (await Promise.all(files.map(async (path) => {
+    const parts = await Promise.all(files.map(async (path) => {
       const info = await stat(path, { bigint: true });
       if (!info.isFile()) throw new Error("Installed CLI file is unavailable.");
       return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
-    }))).join("|");
+    }));
+    // An application-only update rewrites the bundle pointer beside the executable and leaves the executable untouched,
+    // so the pointer is part of what "installed" means; without it the cached version never changes.
+    if (installation.method === "standalone") parts.push(await overlayStamp(join(overlayRoot(installation.entry), "current.json")));
+    return parts.join("|");
   };
   return {
     async read() {
