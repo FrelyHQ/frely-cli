@@ -87,7 +87,19 @@ export function isTakeoverJpeg(value: Uint8Array): boolean {
 export type DeviceRelayTakeoverInput = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_input"; id: string; input: Record<string, unknown> };
 /** Relay to device: end the session `id`. Device to relay: the session `id` ended on the device. */
 export type DeviceRelayTakeoverStop = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_stop" | "browser_takeover_end"; id: string };
-export type DeviceRelayEnvelope = DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
+/** One H.264 access unit as the desktop helper made it: 1 flag byte (bit 0 = key frame), 8-byte big-endian time in microseconds, Annex B NAL units. */
+export const DEVICE_RELAY_DESKTOP_MAX_FRAME_BYTES = 1024 * 1024;
+export type DeviceRelayDesktopFrame = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_frame"; id: string; data: string };
+export function isDesktopVideoFrame(value: Uint8Array): boolean {
+  // Flags, time, then a 4-byte start code.
+  return value.byteLength >= 14 && value.byteLength <= DEVICE_RELAY_DESKTOP_MAX_FRAME_BYTES && (value[0]! & 0xfe) === 0 &&
+    value[9] === 0 && value[10] === 0 && value[11] === 0 && value[12] === 1;
+}
+/** Relay to device: one input or settings change for the desktop session `id`; the helper re-checks it. */
+export type DeviceRelayDesktopInput = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_input"; id: string; input: Record<string, unknown> };
+/** Relay to device: end the desktop session `id`. Device to relay: it ended on the device. */
+export type DeviceRelayDesktopStop = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_stop" | "desktop_takeover_end"; id: string };
+export type DeviceRelayEnvelope = DeviceRelayDesktopFrame | DeviceRelayDesktopInput | DeviceRelayDesktopStop | DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
 
 export class DeviceRelayProtocolError extends Error {
   constructor(readonly code: "frame_invalid" | "frame_too_large" | "duplicate_request" | "inflight_limit") {
@@ -153,6 +165,23 @@ export function validateDeviceRelayEnvelope(value: unknown): asserts value is De
     if (typeof data !== "string" || data.length > Math.ceil(DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES * 4 / 3)) throw new DeviceRelayProtocolError("frame_invalid");
     const bytes = Buffer.from(data, "base64url");
     if (!isTakeoverJpeg(bytes) || bytes.toString("base64url") !== data) throw new DeviceRelayProtocolError("frame_invalid");
+    return;
+  }
+  if (record.type === "desktop_takeover_frame") {
+    exactKeys(record, ["protocol", "type", "id", "data"]);
+    const data = record.data;
+    if (typeof data !== "string" || data.length > Math.ceil(DEVICE_RELAY_DESKTOP_MAX_FRAME_BYTES * 4 / 3)) throw new DeviceRelayProtocolError("frame_invalid");
+    const bytes = Buffer.from(data, "base64url");
+    if (!isDesktopVideoFrame(bytes) || bytes.toString("base64url") !== data) throw new DeviceRelayProtocolError("frame_invalid");
+    return;
+  }
+  if (record.type === "desktop_takeover_input") {
+    exactKeys(record, ["protocol", "type", "id", "input"]);
+    if (!record.input || typeof record.input !== "object" || Array.isArray(record.input) || Buffer.byteLength(JSON.stringify(record.input)) > 4096) throw new DeviceRelayProtocolError("frame_invalid");
+    return;
+  }
+  if (record.type === "desktop_takeover_stop" || record.type === "desktop_takeover_end") {
+    exactKeys(record, ["protocol", "type", "id"]);
     return;
   }
   if (record.type === "browser_takeover_input") {

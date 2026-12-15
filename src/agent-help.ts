@@ -92,6 +92,7 @@ export const COMMANDS = [
   { id: "doctor.computer", usage: "frely doctor computer", auth: "local", effect: "local-execution", purpose: "Check and request the OS permissions computer use needs (macOS Accessibility and Screen Recording; Windows as applicable) by running the installed runtime's doctor. `frely link computer on` runs it automatically, and a computer-use call that fails for missing permission starts it too." },
   { id: "doctor.agent", usage: "frely doctor agent [<id>] [--json]", auth: "none", effect: "read", purpose: "Check whether the agents frely-cli can drive (pi, codex, claude-code) are installed on this computer, with their version, and print the command that sets one up or installs it. Read-only." },
   { id: "link.computer.off", usage: "frely link computer off", auth: "local", effect: "local-write", purpose: "Block computer use on this device at once, whatever the web page says. The web page cannot lift this; only `frely link computer on` does." },
+  { id: "link.desktop", usage: "frely link desktop on|off|status [--json]", auth: "local", effect: "local-write", purpose: "Let the owner drive this Mac's screen from the Frely web page (macOS only). `on` installs Frely Desktop Helper (checksum verified, signed on this Mac) and opens the macOS prompts for Screen Recording and Accessibility; each takeover still asks for the owner's passkey. `off` blocks it at once and the web page cannot lift that. `status` shows the install, the block and both permissions." },
   { id: "link.computer.status", usage: "frely link computer status [--json]", auth: "local", effect: "read", purpose: "Show whether computer use is blocked locally, the runtime version it needs and whether it is installed yet (it installs on first use)." },
   { id: "network", usage: "frely network setup|status|find|use|logout [--json]", auth: "network", effect: "subcommand-dependent", purpose: "Access Frely Network (preview) using its separate setup and credentials." },
 ] as const;
@@ -272,7 +273,7 @@ const GROUPS: readonly { title: string; ids: readonly string[] }[] = [
   { title: "Runs", ids: ["result", "result.list", "result.cancel"] },
   { title: "Marketplace items", ids: ["item.install", "item.update", "item.publish", "item.trust", "item.tools", "item.call", "item.status", "item.remove", "item.config"] },
   { title: "Control your devices", ids: ["device.list", "device.run", "device.ps", "device.logs", "device.kill", "device.read", "device.ls", "device.grep", "device.edit", "device.permission", "file.put", "file.drop", "file.get", "file.list"] },
-  { title: "Let others control this computer", ids: ["link.on", "link.workspace", "link.local", "link.lifecycle", "link.computer", "link.proxy", "link.tunnel"] },
+  { title: "Let others control this computer", ids: ["link.on", "link.workspace", "link.local", "link.lifecycle", "link.computer", "link.desktop", "link.proxy", "link.tunnel"] },
   { title: "Services this computer shares", ids: ["service.share", "service.share.http", "service.share.task", "service.manage"] },
   { title: "Providers", ids: ["provider.add", "provider.list", "provider.remove", "provider.key"] },
   { title: "Frely App", ids: ["app"] },
