@@ -28,6 +28,7 @@ function fixture() {
     probeCredentialStore: async () => { calls.storage++; },
     whoami: async () => { calls.session++; return { id: binding.userId, email: "user@example.com" }; },
     requireMcpAuthorization: async () => { calls.mcp++; return { ...metadata, mcpUrl: metadata.mcpResource, sign: () => "unused" }; },
+    desktopState: async () => ({ supported: true, installed: true, enabled: true, screenCapture: true, accessibility: true }),
   };
   return { binding, metadata, connection, calls, dependencies };
 }
@@ -219,4 +220,25 @@ test("doctor also nudges a disconnected standby service (null state, no MCP leas
   const report = await doctor({}, f.dependencies);
   assert.deepEqual(pids, [process.pid]);
   assert.match(report.summary.connection, /Disconnected/);
+});
+
+test("a Mac without Frely Desktop Helper gets a yellow warning, never a failure", { skip: process.platform !== "darwin" }, async () => {
+  const f = fixture();
+  f.dependencies.desktopState = async () => ({ supported: true, installed: false, enabled: false });
+  const report = await doctor({}, f.dependencies);
+  assert.equal(report.ok, true);
+  assert.equal(report.checks.find((check) => check.name === "desktop_takeover")?.status, "warn");
+  const plain = formatDoctor(report, false);
+  assert.match(plain, /^Desktop takeover: Not set up .*frely link desktop on\)$/mu);
+  assert.doesNotMatch(plain, /\u001b/u);
+  assert.match(formatDoctor(report, true), /\u001b\[33mDesktop takeover: Not set up[^\n]*\u001b\[39m/u);
+  f.dependencies.desktopState = async () => ({ supported: true, installed: true, enabled: true, screenCapture: true, accessibility: false });
+  assert.match(formatDoctor(await doctor({}, f.dependencies), false), /Needs permission \(Accessibility off; run frely link desktop on\)/u);
+});
+
+test("a ready Mac keeps the doctor summary short and passes the verbose check", { skip: process.platform !== "darwin" }, async () => {
+  const f = fixture();
+  assert.doesNotMatch(formatDoctor(await doctor({}, f.dependencies), false), /Desktop takeover/u);
+  const verbose = await doctor({ verbose: true }, f.dependencies);
+  assert.equal(verbose.checks.find((check) => check.name === "desktop_takeover")?.status, "pass");
 });

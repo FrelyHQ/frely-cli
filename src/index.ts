@@ -31,6 +31,8 @@ import { adoptMcpService, migrateRelayRestartPolicy, SERVICE_AUTH_REQUIRED, inst
 import { createLocalModelsHub } from "./provider/local-models.js";
 import { createPortShareHub } from "./share/port-share.js";
 import { createBrowserTakeoverHub } from "./device/browser-takeover-hub.js";
+import { createDesktopTakeoverHub } from "./device/desktop-takeover-hub.js";
+import { runDesktopCommand } from "./desktop/command.js";
 import { takeoverAvailable } from "./device/ego-takeover-session.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
@@ -943,6 +945,10 @@ async function main(): Promise<void> {
   }
 
   if (command === "app" && args[1] === undefined) { stdout.write(subcommandUsage("app")); return; }
+  if (command === "link" && args[1] === "desktop") {
+    stdout.write(await runDesktopCommand(args.slice(2)));
+    return;
+  }
   if (command === "link" && args[1] === "computer") {
     if (args[2] === "mcp") { await runComputerMcpServer(); return; }
     stdout.write(await runComputerCommand(args.slice(2)));
@@ -1043,13 +1049,13 @@ async function main(): Promise<void> {
           resumable: true,
           // Which process this is: when two processes share one device key the relay logs both (pid, version, hashed program path).
           instance: { pid: process.pid, version: VERSION, entry: createHash("sha256").update(IS_STANDALONE ? process.execPath : process.argv[1] ?? "").digest("hex").slice(0, 16) },
-          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}) }))),
+          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}), ...(process.platform === "darwin" ? { desktopTakeover: 1 } : {}) }))),
           ...(localMcp ? { localMcp: localMcp.capabilities() } : {}),
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
         };
       };
-      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels: createLocalModelsHub(), portShare: createPortShareHub({ models: createLocalModelsHub() }), ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
+      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels: createLocalModelsHub(), portShare: createPortShareHub({ models: createLocalModelsHub() }), ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}), ...(process.platform === "darwin" ? { desktopTakeover: createDesktopTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
