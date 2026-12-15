@@ -549,10 +549,23 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
 if arguments.contains("--request-permissions") {
-  // Run once by the owner's choice: macOS shows its own prompts for the two permissions.
-  _ = CGRequestScreenCaptureAccess()
-  _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
-  DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
+  // Run by the owner's choice. One macOS prompt at a time, and only for a permission that is still off.
+  // Accessibility first: its grant shows up at once, so the helper can wait for it.
+  // Screen Recording last: macOS applies it only after the helper restarts and offers "Quit & Reopen" itself.
+  func askScreenRecording() {
+    if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
+  }
+  if AXIsProcessTrusted() {
+    askScreenRecording()
+  } else {
+    _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+    let giveUp = Date().addingTimeInterval(180)
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
+      if AXIsProcessTrusted() { timer.invalidate(); askScreenRecording() }
+      else if Date() > giveUp { timer.invalidate(); exit(0) }
+    }
+  }
   app.run()
 }
 
