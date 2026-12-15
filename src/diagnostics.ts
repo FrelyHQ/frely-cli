@@ -11,6 +11,7 @@ import { VERSION } from "./version.js";
 import { dirname } from "node:path";
 import { readAppInstall, verifyCapsule } from "./agent/app-install.js";
 import { isSandboxDisabled, sandboxUnavailableReason } from "./runtime/sandbox.js";
+import { desktopAddonState } from "./desktop/addon.js";
 import { desktopPermissionSummary, desktopState, type DesktopState } from "./desktop/command.js";
 
 export interface DiagnosticCheck { name: string; ok: boolean; detail: string; status: "pass" | "fail" | "info" | "warn" }
@@ -30,6 +31,7 @@ const defaultDependencies = { inspectAuth, probeCredentialStore, whoami, inspect
   pendingSkillLinks: () => syncAgentLinks({ mode: "full", dryRun: true }), requestReconnect, desktopState };
 type DoctorDependencies = Omit<typeof defaultDependencies, "reconcileMcpAuthorization" | "pendingSkillLinks" | "requestReconnect" | "desktopState"> & {
   desktopState?: () => Promise<DesktopState>;
+  ocuPresent?: () => Promise<boolean>;
   reconcileMcpAuthorization?: typeof defaultDependencies.reconcileMcpAuthorization;
   pendingSkillLinks?: typeof defaultDependencies.pendingSkillLinks;
   requestReconnect?: (pid: number) => boolean;
@@ -168,6 +170,9 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
     : desktopPermissionSummary(desktop);
   const desktopReady = desktopSummary?.startsWith("Ready") === true;
   if (desktopSummary) add("desktop_takeover", desktopReady ? "pass" : "warn", desktopSummary);
+  // The computer-use runtime is the other half of the desktop add-on; it installs with either `frely link computer on` or `frely link desktop on`.
+  const addon = await desktopAddonState({ ...(dependencies.ocuPresent ? { ocuPresent: dependencies.ocuPresent } : {}) }).catch(() => undefined);
+  if (addon) add("computer_use_runtime", "info", addon.ocuInstalled ? `Installed (open-computer-use ${addon.ocuVersion})` : "Not installed yet; it installs with frely link computer on or frely link desktop on, or on first use");
 
   // After the report is built, so the diagnosis shows the state found, not the effect of this nudge.
   if (!live && connectionState === "disconnected" && service?.active && service.pid && connection?.pid === service.pid
