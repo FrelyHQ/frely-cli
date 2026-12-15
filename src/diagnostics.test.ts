@@ -40,7 +40,8 @@ test("doctor summary is concise and performs no account, keyring or write probes
   assert.equal(report.details, undefined);
   assert.match(report.summary.connection, /recent heartbeat/);
   const output = formatDoctor(report);
-  assert.equal(output.trim().split("\n").length, 9);
+  // The desktop takeover line shows only on macOS.
+  assert.equal(output.trim().split("\n").length, process.platform === "darwin" ? 9 : 8);
   assert.doesNotMatch(output, /\/test\/config|\/test\/workspace|mca_/);
   assert.match(output, /frely doctor -v/);
 });
