@@ -9,7 +9,8 @@ const exec = promisify(execFile);
 const tokenPattern = /^[a-f0-9]{64}$/u;
 const uuid = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const idPattern = new RegExp("^"+uuid+"$", "u");
-const endpointPattern = new RegExp("^/api/user/creator/workshops/[\\w-]{1,128}/"+uuid+"$", "u");
+// A workshop belongs to its user, so its endpoint names only the workshop (no Team segment).
+const endpointPattern = new RegExp("^/api/user/creator/workshops/"+uuid+"$", "u");
 const maxImage = 512*1024;
 
 export function checkTeamWorkshopEndpoint(input:string): URL {
@@ -30,7 +31,7 @@ export async function teamWorkshopTick(endpoint:URL, token:string, render:(value
       ...(data===undefined ? {} : {body:JSON.stringify(data)}) });
   };
   const claimed = await request("");
-  if (claimed.status === 401 || claimed.status === 403 || claimed.status === 404) throw new WorkshopKeyRejected("Worker key rejected. Check the Team and endpoint, or generate a new key.");
+  if (claimed.status === 401 || claimed.status === 403 || claimed.status === 404) throw new WorkshopKeyRejected("Worker key rejected. Check the endpoint, or generate a new key.");
   if (!claimed.ok) throw new Error("Workshop could not deliver an order.");
   const bytes = await boundedText(claimed,12_000);
   const order = JSON.parse(bytes) as { id?:unknown; text?:unknown; lease?:unknown } | null;
