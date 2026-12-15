@@ -16,7 +16,7 @@ const execFile = promisify(execFileCallback);
  */
 export const DESKTOP_HELPER_VERSION = "1.0.0";
 export const DESKTOP_HELPER_ZIP = `frely-desktop-helper-${DESKTOP_HELPER_VERSION}-macos.zip`;
-export const DESKTOP_HELPER_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000";
+export const DESKTOP_HELPER_SHA256 = "e79fc07d79b3675b13ca77d3f167c11e3d38c193d13119483029f85d855a8b72";
 const RELEASE_BASE = `https://github.com/FrelyHQ/frely-cli/releases/download/desktop-helper-v${DESKTOP_HELPER_VERSION}`;
 const MAX_ZIP_BYTES = 32 * 1024 * 1024;
 const BUNDLE_ID = "cloud.frely.desktop-helper";
@@ -53,14 +53,14 @@ async function defaultDownload(url: string): Promise<Uint8Array> {
  * A code-signing certificate that exists only on this Mac, in its own keychain under the helper folder. It is not trusted for anything
  * else (no root store, no search list): codesign uses it by path, and the keychain password stays in a 0600 file beside it.
  */
-export async function ensureLocalSigningIdentity(root: string, run = defaultRun): Promise<{ keychain: string; unlock: () => Promise<void> }> {
+export async function ensureLocalSigningIdentity(root: string, run = defaultRun): Promise<{ keychain: string; unlock: () => Promise<void>; created: boolean }> {
   const dir = join(root, "signing");
   const keychain = join(dir, "signing.keychain-db");
   const passwordFile = join(dir, "keychain-password");
   const unlock = async () => { await run("security", ["unlock-keychain", "-p", (await readFile(passwordFile, "utf8")).trim(), keychain]); };
   if (await exists(keychain) && await exists(passwordFile)) {
     await unlock();
-    return { keychain, unlock };
+    return { keychain, unlock, created: false };
   }
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -89,7 +89,7 @@ export async function ensureLocalSigningIdentity(root: string, run = defaultRun)
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
-  return { keychain, unlock };
+  return { keychain, unlock, created: true };
 }
 
 /** OpenSSL 3 writes PKCS#12 that macOS `security import` cannot read unless asked for the older format; LibreSSL needs nothing. */
@@ -118,7 +118,10 @@ export async function installDesktopHelper(deps: DesktopInstallDeps = {}): Promi
     await run("ditto", ["-x", "-k", zip, stage]);
     const app = join(stage, DESKTOP_HELPER_APP_NAME);
     if (!await exists(join(app, "Contents", "MacOS", "frely-desktop-helper"))) throw new Error("The Frely Desktop Helper download has an unexpected layout.");
-    const { keychain } = await ensureLocalSigningIdentity(root, run);
+    const { keychain, created } = await ensureLocalSigningIdentity(root, run);
+    // macOS ties Screen Recording and Accessibility to the signing certificate. With a new certificate, an old grant for this
+    // helper no longer matches yet still shows as switched on in System Settings, so clear it and let the owner grant again.
+    if (created) for (const service of ["ScreenCapture", "Accessibility"]) await run("tccutil", ["reset", service, BUNDLE_ID]).catch(() => undefined);
     await run("codesign", ["--force", "--options", "runtime", "--sign", CERT_NAME, "--keychain", keychain, "--identifier", BUNDLE_ID, app]);
     await run("codesign", ["--verify", "--strict", app]);
     await rm(target, { recursive: true, force: true });
