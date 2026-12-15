@@ -110,12 +110,12 @@ test("real Relay frames isolate reused client IDs and cancel only the addressed 
     assert.ok(failures.some((event) => event.requestId === "relay-request-eee" && event.error.stack.length > 0));
     assert.doesNotMatch(lines.join("\n"), /synthetic-test-token|hold\.cjs|client A|client B/);
   } finally {
+    // Close the listener first: if a step below hangs, the test file must still be able to exit.
     controller.abort();
-    await runtime;
+    await closeServer(server);
+    await within(runtime);
     lease.close();
-    await session.close();
-    for (const client of server.clients) client.terminate();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await within(session.close());
     await rm(workspace, { recursive: true, force: true });
   }
 });
@@ -197,10 +197,9 @@ test("device reports capabilities once per connection", async () => {
 
   } finally {
     controller.abort();
+    await closeServer(server);
     lease.close();
-    await session.close();
-    for (const client of server.clients) client.terminate();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await within(session.close());
     await rm(workspace, { recursive: true, force: true });
   }
 });
@@ -407,3 +406,20 @@ test("the takeover hub publishes bounded frames on its active socket and gets on
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+/** Ends every connection and the listener, so a failed test cannot keep its file running. */
+async function closeServer(server: WebSocketServer): Promise<void> {
+  for (const client of server.clients) client.terminate();
+  await within(new Promise<void>((resolve) => server.close(() => resolve())));
+}
+
+/** Waits for a cleanup step, but never longer than five seconds, and ignores its failure. */
+async function within(step: Promise<unknown> | undefined, ms = 5_000): Promise<void> {
+  if (!step) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    step.then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); timer.unref(); }),
+  ]);
+  clearTimeout(timer);
+}

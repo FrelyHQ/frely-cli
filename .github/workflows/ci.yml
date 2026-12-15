@@ -57,6 +57,8 @@ jobs:
   verify:
     name: Verify (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ fromJSON(matrix.runner || format('"{0}"', matrix.os)) }}
+    # A normal run takes 1 to 3 minutes. A hung test must fail the job instead of holding the runner for hours.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
