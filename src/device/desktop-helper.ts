@@ -55,7 +55,10 @@ export class DesktopHelper {
 
   private constructor(private readonly socket: Socket, private readonly cleanup: () => Promise<void>, private events: DesktopHelperEvents) {}
 
-  /** Starts the helper and resolves once it has proved the token and described this Mac. */
+  /**
+   * Starts the helper and resolves once it has proved the token and described this Mac.
+   * `signal` bounds the start only: once this resolves, aborting it no longer touches the helper.
+   */
   static async open(events: DesktopHelperEvents, deps: DesktopHelperDeps = {}, signal?: AbortSignal): Promise<{ helper: DesktopHelper; ready: DesktopReady }> {
     const dir = await mkdtemp(join(tmpdir(), "frely-desktop-"));
     await chmod(dir, 0o700);
@@ -67,11 +70,14 @@ export class DesktopHelper {
       server?.close();
       await rm(dir, { recursive: true, force: true });
     };
+    let onAbort: (() => void) | undefined;
     try {
       const socket = await new Promise<Socket>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("Frely Desktop Helper did not start.")), CONNECT_TIMEOUT_MS);
         const fail = (error: Error) => { clearTimeout(timer); reject(error); };
-        signal?.addEventListener("abort", () => fail(new Error("cancelled")), { once: true });
+        if (signal?.aborted) { fail(new Error("cancelled")); return; }
+        onAbort = () => fail(new Error("cancelled"));
+        signal?.addEventListener("abort", onAbort, { once: true });
         server = createServer((connection) => {
           // One connection only: the first is the helper; the listener closes right away.
           server?.close();
@@ -87,10 +93,12 @@ export class DesktopHelper {
           child.once("exit", (code) => { if (code) fail(new Error("Frely Desktop Helper could not be opened.")); });
         });
       });
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
       const helper = new DesktopHelper(socket, cleanup, events);
       const ready = await helper.handshake(token, signal);
       return { helper, ready };
     } catch (error) {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
       await cleanup();
       throw error;
     }
@@ -99,11 +107,14 @@ export class DesktopHelper {
   private handshake(token: string, signal?: AbortSignal): Promise<DesktopReady> {
     return new Promise<DesktopReady>((resolve, reject) => {
       const timer = setTimeout(() => { reject(new Error("Frely Desktop Helper did not answer.")); this.close("no_answer"); }, CONNECT_TIMEOUT_MS);
+      // The abort only cancels the handshake; a running takeover ends by its own stop, expiry or lost connection.
+      const onAbort = () => { this.readyWaiter?.reject(new Error("cancelled")); this.close("cancelled"); };
+      const settle = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
       this.readyWaiter = {
-        resolve: (ready) => { clearTimeout(timer); resolve(ready); },
-        reject: (error) => { clearTimeout(timer); reject(error); },
+        resolve: (ready) => { settle(); resolve(ready); },
+        reject: (error) => { settle(); reject(error); },
       };
-      signal?.addEventListener("abort", () => { this.readyWaiter?.reject(new Error("cancelled")); this.close("cancelled"); }, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.socket.on("data", (chunk) => this.read(chunk));
       this.socket.on("close", () => this.finish("socket_closed"));
       this.socket.on("error", () => this.finish("socket_closed"));
