@@ -117,6 +117,17 @@ struct StreamSettings {
 
 // MARK: - The test screen: a virtual display that holds only the helper's own test window.
 
+/// Borderless windows refuse key status by default; the test window has to take typing.
+final class TestWindow: NSWindow {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
+}
+
+/// The helper never becomes the active app (it must not take the owner's keyboard), so its text view has to act on the first click.
+final class TestTextView: NSTextView {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class TestScreen {
   let display: CGVirtualDisplay
   let window: NSWindow
@@ -146,17 +157,25 @@ final class TestScreen {
       RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
     guard let screen else { return nil }
-    window = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
+    window = TestWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
     window.setFrame(screen.frame, display: true)
     window.backgroundColor = .white
-    let scroll = NSTextView.scrollableTextView()
-    scroll.frame = window.contentView!.bounds.insetBy(dx: 40, dy: 40)
+    let scroll = NSScrollView(frame: window.contentView!.bounds.insetBy(dx: 40, dy: 40))
+    scroll.hasVerticalScroller = true
     scroll.autoresizingMask = [.width, .height]
-    field = scroll.documentView as! NSTextView
+    let field = TestTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    field.minSize = NSSize(width: 0, height: scroll.contentSize.height)
+    field.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    field.isVerticallyResizable = true
+    field.autoresizingMask = [.width]
+    field.textContainer?.widthTracksTextView = true
+    scroll.documentView = field
+    self.field = field
     field.font = .systemFont(ofSize: 22)
     field.string = "Frely 测试屏\n\n点这里输入文字。下面是用来测滚动的长文本。\n\n" + (1...200).map { "第 \($0) 行：The quick brown fox jumps over the lazy dog. 敏捷的棕色狐狸跳过了懒狗。" }.joined(separator: "\n")
     window.contentView!.addSubview(scroll)
     window.makeKeyAndOrderFront(nil)
+    window.makeFirstResponder(field)
   }
 
   var displayID: CGDirectDisplayID { display.displayID }
@@ -169,6 +188,9 @@ final class InputPlayer {
   let bounds: CGRect
   /// In test mode every event goes only to this process (the test window); otherwise to the whole session.
   let targetPid: pid_t?
+  /// In test mode, the test window: events sent straight to this process name it so AppKit routes them there.
+  var targetWindow: Int = 0
+  weak var testWindow: NSWindow?
   private var lastPoint: CGPoint?
 
   init(bounds: CGRect, targetPid: pid_t?) {
@@ -178,7 +200,46 @@ final class InputPlayer {
 
   private func post(_ event: CGEvent?) {
     guard let event else { return }
-    if let targetPid { event.postToPid(targetPid) } else { event.post(tap: .cghidEventTap) }
+    if let targetPid {
+      if targetWindow != 0 {
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(targetWindow))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(targetWindow))
+      }
+      // macOS does not deliver clicks or scrolls posted to a background app, and the helper must stay in the background so
+      // the owner keeps their keyboard. On the test screen these go to the test window through AppKit instead.
+      if let window = testWindow, deliverToTestWindow(event, window) { return }
+      event.postToPid(targetPid)
+    } else { event.post(tap: .cghidEventTap) }
+  }
+
+  /// Delivers a click or scroll straight to the test window. Returns false for events that postToPid already delivers.
+  private func deliverToTestWindow(_ event: CGEvent, _ window: NSWindow) -> Bool {
+    let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .scrollWheel]
+    guard types.contains(event.type) else { return false }
+    // CGEvent points are global with a top-left origin; AppKit's are bottom-left on the main display.
+    let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+    let screenPoint = NSPoint(x: event.location.x, y: mainHeight - event.location.y)
+    let local = window.convertPoint(fromScreen: screenPoint)
+    if event.type == .scrollWheel {
+      guard let ns = NSEvent(cgEvent: event),
+            let hit = window.contentView?.hitTest(local) else { return true }
+      (hit.enclosingScrollView ?? hit as? NSScrollView)?.scrollWheel(with: ns)
+      return true
+    }
+    let type: NSEvent.EventType
+    switch event.type {
+    case .leftMouseDown: type = .leftMouseDown
+    case .leftMouseUp: type = .leftMouseUp
+    case .rightMouseDown: type = .rightMouseDown
+    default: type = .rightMouseUp
+    }
+    let clicks = Int(event.getIntegerValueField(.mouseEventClickState))
+    if let ns = NSEvent.mouseEvent(with: type, location: local, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                   clickCount: max(clicks, 1), pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0) {
+      window.sendEvent(ns)
+    }
+    return true
   }
 
   private func point(_ json: [String: Any]) -> CGPoint? {
@@ -491,6 +552,7 @@ final class Takeover: NSObject {
       wire.sendJSON(["type": "error", "code": "display_not_found"]); return
     }
     input = AXIsProcessTrusted() ? InputPlayer(bounds: CGDisplayBounds(displayID), targetPid: test ? getpid() : nil) : nil
+    if test, let window = testScreen?.window { input?.targetWindow = window.windowNumber; input?.testWindow = window }
     let streamer = Streamer(wire: wire, display: display, settings: settings)
     streamer.onFailure = { [weak self] reason in self?.end(reason) }
     self.streamer = streamer
