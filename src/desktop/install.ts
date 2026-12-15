@@ -38,7 +38,21 @@ export interface DesktopInstallDeps {
   run?: (command: string, args: string[]) => Promise<{ stdout: string }>;
 }
 
-const defaultRun = (command: string, args: string[]) => execFile(command, args, { timeout: 120_000 }).then(({ stdout }) => ({ stdout: String(stdout) }));
+/**
+ * Runs one tool. A failure names the tool and its first stderr line only: the arguments carry keychain and PKCS#12 passwords, and
+ * Node's own "Command failed" message would print them.
+ */
+export const runTool = (command: string, args: string[]) => execFile(command, args, { timeout: 120_000 }).then(
+  ({ stdout }) => ({ stdout: String(stdout) }),
+  (error: unknown) => {
+    const stderr = String((error as { stderr?: unknown } | null)?.stderr ?? "").trim().split("\n")[0];
+    throw new Error(`${command} ${args[0] ?? ""} failed${stderr ? `: ${stderr}` : ""}`.replace("  ", " "));
+  },
+);
+const defaultRun = runTool;
+
+/** macOS always ships LibreSSL here. Homebrew's OpenSSL 3 or later writes PKCS#12 that `security import` cannot read. */
+const OPENSSL = "/usr/bin/openssl";
 
 async function defaultDownload(url: string): Promise<Uint8Array> {
   if (!url.startsWith("https://")) throw new Error("Frely Desktop Helper must be downloaded over HTTPS.");
@@ -73,10 +87,10 @@ export async function ensureLocalSigningIdentity(root: string, run = defaultRun)
       "[req]", "distinguished_name = dn", "prompt = no", "x509_extensions = ext", "[dn]", `CN = ${CERT_NAME}`,
       "[ext]", "basicConstraints = critical,CA:false", "keyUsage = critical,digitalSignature", "extendedKeyUsage = critical,codeSigning", "",
     ].join("\n"), { mode: 0o600 });
-    await run("openssl", ["req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "3650", "-config", join(stage, "cert.cnf"),
+    await run(OPENSSL, ["req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "3650", "-config", join(stage, "cert.cnf"),
       "-keyout", join(stage, "key.pem"), "-out", join(dir, "cert.pem")]);
-    await run("openssl", ["pkcs12", "-export", "-inkey", join(stage, "key.pem"), "-in", join(dir, "cert.pem"), "-name", CERT_NAME,
-      "-out", join(stage, "identity.p12"), "-passout", `pass:${p12Password}`, ...(await legacyPkcs12(run))]);
+    await run(OPENSSL, ["pkcs12", "-export", "-inkey", join(stage, "key.pem"), "-in", join(dir, "cert.pem"), "-name", CERT_NAME,
+      "-out", join(stage, "identity.p12"), "-passout", `pass:${p12Password}`]);
     await run("security", ["create-keychain", "-p", password, keychain]);
     await run("security", ["set-keychain-settings", keychain]);
     await run("security", ["unlock-keychain", "-p", password, keychain]);
@@ -90,12 +104,6 @@ export async function ensureLocalSigningIdentity(root: string, run = defaultRun)
     await rm(stage, { recursive: true, force: true });
   }
   return { keychain, unlock, created: true };
-}
-
-/** OpenSSL 3 writes PKCS#12 that macOS `security import` cannot read unless asked for the older format; LibreSSL needs nothing. */
-async function legacyPkcs12(run: typeof defaultRun): Promise<string[]> {
-  const { stdout } = await run("openssl", ["version"]).catch(() => ({ stdout: "" }));
-  return /^OpenSSL 3/u.test(stdout) ? ["-legacy"] : [];
 }
 
 /** Downloads, verifies, signs locally and installs the pinned helper. Returns the installed app's path. Idempotent per version. */
