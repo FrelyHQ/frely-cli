@@ -5,6 +5,9 @@ import { connect } from "node:net";
 import test from "node:test";
 import { DesktopHelper } from "./desktop-helper.js";
 
+// The helper runs on macOS only and talks over a Unix socket; Windows has no such socket path.
+const unixSockets = { skip: process.platform === "win32" };
+
 /** Stands in for the Swift helper: connects back, answers the token check with `ready`, then stays until told to stop. */
 function fakeLaunch(seen: { stop: number }) {
   return (_appPath: string, env: Record<string, string>): ChildProcess => {
@@ -33,7 +36,7 @@ function fakeLaunch(seen: { stop: number }) {
   };
 }
 
-test("the start signal bounds only the start: aborting it later does not end a running helper", async () => {
+test("the start signal bounds only the start: aborting it later does not end a running helper", unixSockets, async () => {
   const seen = { stop: 0 };
   const start = new AbortController();
   const ends: string[] = [];
@@ -48,7 +51,7 @@ test("the start signal bounds only the start: aborting it later does not end a r
   assert.deepEqual(ends, ["test_done"]);
 });
 
-test("an abort before the helper answers cancels the start", async () => {
+test("an abort before the helper answers cancels the start", unixSockets, async () => {
   const start = new AbortController();
   start.abort();
   await assert.rejects(DesktopHelper.open({}, { appPath: "/fake", launch: fakeLaunch({ stop: 0 }) }, start.signal), /cancelled/u);
