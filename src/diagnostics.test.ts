@@ -40,7 +40,7 @@ test("doctor summary is concise and performs no account, keyring or write probes
   assert.equal(report.details, undefined);
   assert.match(report.summary.connection, /recent heartbeat/);
   const output = formatDoctor(report);
-  assert.equal(output.trim().split("\n").length, 8);
+  assert.equal(output.trim().split("\n").length, 9);
   assert.doesNotMatch(output, /\/test\/config|\/test\/workspace|mca_/);
   assert.match(output, /frely doctor -v/);
 });
@@ -233,12 +233,15 @@ test("a Mac without Frely Desktop Helper gets a yellow warning, never a failure"
   assert.doesNotMatch(plain, /\u001b/u);
   assert.match(formatDoctor(report, true), /\u001b\[33mDesktop takeover: Not set up[^\n]*\u001b\[39m/u);
   f.dependencies.desktopState = async () => ({ supported: true, installed: true, enabled: true, screenCapture: true, accessibility: false });
-  assert.match(formatDoctor(await doctor({}, f.dependencies), false), /Needs permission \(Accessibility off; run frely link desktop on\)/u);
+  assert.match(formatDoctor(await doctor({}, f.dependencies), false), /Needs permission: 1 of 2 on \(Screen Recording on, Accessibility off; run frely link desktop on\)/u);
 });
 
-test("a ready Mac keeps the doctor summary short and passes the verbose check", { skip: process.platform !== "darwin" }, async () => {
+test("a ready Mac shows both permissions on in the summary and passes the verbose check", { skip: process.platform !== "darwin" }, async () => {
   const f = fixture();
-  assert.doesNotMatch(formatDoctor(await doctor({}, f.dependencies), false), /Desktop takeover/u);
+  const summary = formatDoctor(await doctor({}, f.dependencies), true);
+  assert.match(summary, /^Desktop takeover: Ready \(Screen Recording on, Accessibility on\)$/mu);
+  assert.doesNotMatch(summary, /\u001b\[33mDesktop takeover/u);
   const verbose = await doctor({ verbose: true }, f.dependencies);
   assert.equal(verbose.checks.find((check) => check.name === "desktop_takeover")?.status, "pass");
+  assert.match(formatDoctor(verbose, false), /PASS desktop_takeover: Ready \(Screen Recording on, Accessibility on\)/u);
 });

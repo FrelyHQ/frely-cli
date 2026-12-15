@@ -33,6 +33,14 @@ export async function desktopState(checkPermissions = true): Promise<DesktopStat
 
 const yesNo = (value: boolean | undefined) => value === undefined ? "unknown" : value ? "on" : "off";
 
+/** One line for doctor: each permission's state and how many of the two are on. */
+export function desktopPermissionSummary(state: Pick<DesktopState, "screenCapture" | "accessibility">): string {
+  const detail = `Screen Recording ${yesNo(state.screenCapture)}, Accessibility ${yesNo(state.accessibility)}`;
+  if (state.screenCapture === undefined || state.accessibility === undefined) return `Permissions unknown (${detail}; run frely link desktop status)`;
+  const on = Number(state.screenCapture) + Number(state.accessibility);
+  return on === 2 ? `Ready (${detail})` : `Needs permission: ${on} of 2 on (${detail}; run frely link desktop on)`;
+}
+
 /**
  * `frely link desktop on|off|status`: lets the owner drive one screen of this Mac from the Frely web page.
  * `on` installs Frely Desktop Helper and opens the two macOS permission prompts; every takeover still needs the owner's passkey.
@@ -76,8 +84,8 @@ export async function runDesktopCommand(args: string[]): Promise<string> {
     installed ? `Installed Frely Desktop Helper ${DESKTOP_HELPER_VERSION} (checksum verified, signed on this Mac).` : `Frely Desktop Helper ${DESKTOP_HELPER_VERSION} is installed.`,
     "Desktop takeover is allowed on this Mac. Each takeover starts from the Frely web page and asks for your passkey; it shows a red Frely item in the menu bar with a Stop.",
     missing
-      ? "macOS is asking for two permissions now: in System Settings > Privacy & Security, turn on Frely Desktop Helper under Screen & System Audio Recording and under Accessibility. Run `frely link desktop status` afterwards to check."
-      : "Screen Recording and Accessibility are already on.",
+      ? `Permissions: ${Number(ready?.screenCapture === true) + Number(ready?.accessibility === true)} of 2 on (Screen Recording ${yesNo(ready?.screenCapture)}, Accessibility ${yesNo(ready?.accessibility)}). macOS asks for the missing ones one at a time, Accessibility first: turn on Frely Desktop Helper in each prompt's System Settings page. Run \`frely doctor\` to follow the progress.`
+      : "Screen Recording and Accessibility are already on (2 of 2).",
     "Block it on this Mac at any time with `frely link desktop off`; the web page cannot override that.",
   ].join("\n") + "\n";
 }

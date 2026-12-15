@@ -11,7 +11,7 @@ import { VERSION } from "./version.js";
 import { dirname } from "node:path";
 import { readAppInstall, verifyCapsule } from "./agent/app-install.js";
 import { isSandboxDisabled, sandboxUnavailableReason } from "./runtime/sandbox.js";
-import { desktopState, type DesktopState } from "./desktop/command.js";
+import { desktopPermissionSummary, desktopState, type DesktopState } from "./desktop/command.js";
 
 export interface DiagnosticCheck { name: string; ok: boolean; detail: string; status: "pass" | "fail" | "info" | "warn" }
 export interface DoctorOptions { verbose?: boolean; }
@@ -159,15 +159,15 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
   }
 
   // Desktop takeover is optional and not installed with the CLI: a missing helper or permission is a warning, never a failure.
-  // The summary only checks the install (no launch); verbose also starts the helper briefly to read its macOS permissions.
-  const desktop = process.platform === "darwin" ? await (dependencies.desktopState ?? (() => desktopState(verbose)))().catch(() => undefined) : undefined;
+  // Once installed, doctor starts the helper briefly (no prompt) to read each macOS permission, so the owner can follow
+  // their progress: macOS asks for the two one at a time, which otherwise looks like the same prompt coming back.
+  const desktop = process.platform === "darwin" ? await (dependencies.desktopState ?? (() => desktopState(true)))().catch(() => undefined) : undefined;
   const desktopSummary = !desktop ? undefined
     : !desktop.installed ? "Not set up (Frely Desktop Helper is not installed; run frely link desktop on)"
     : !desktop.enabled ? "Blocked on this Mac (run frely link desktop on)"
-    : desktop.screenCapture === false || desktop.accessibility === false
-      ? `Needs permission (${[desktop.screenCapture === false ? "Screen Recording" : "", desktop.accessibility === false ? "Accessibility" : ""].filter(Boolean).join(" and ")} off; run frely link desktop on)`
-      : "Ready";
-  if (desktopSummary) add("desktop_takeover", desktopSummary === "Ready" ? "pass" : "warn", desktopSummary);
+    : desktopPermissionSummary(desktop);
+  const desktopReady = desktopSummary?.startsWith("Ready") === true;
+  if (desktopSummary) add("desktop_takeover", desktopReady ? "pass" : "warn", desktopSummary);
 
   // After the report is built, so the diagnosis shows the state found, not the effect of this nudge.
   if (!live && connectionState === "disconnected" && service?.active && service.pid && connection?.pid === service.pid
@@ -195,7 +195,7 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
         : connectionState === "stopped" ? staleStopped ? "Stopped (stale record; service running)" : "Stopped"
         : "Unknown (no recent heartbeat)",
       // A ready helper keeps the summary short; only something to set up earns a line.
-      ...(desktopSummary && desktopSummary !== "Ready" ? { desktop: desktopSummary } : {}),
+      ...(desktopSummary ? { desktop: desktopSummary } : {}),
     },
     checks,
     ...(verbose ? { details: {
