@@ -29,7 +29,7 @@ export interface TaskIo {
 }
 
 export const TASK_USAGE = `Usage:
-  frely task local workshop connect <https-workshop-endpoint> (macOS, owner terminal)
+  frely task local workshop connect <https-workshop-endpoint> (macOS; paste the key when asked, or set FRELY_WORKSHOP_KEY)
   frely task local add <name> [--cwd <dir>] [--net <site>]... [--env K=V]... [--timeout <seconds>] [--model <name> [--fallback-model <name>]...] [--cron "<m h dom mon dow>" [--tz <zone>] [--catch-up once|skip] | --keep-alive [--health-url http://127.0.0.1:<port>/health]] [--description "<one line>"] [--replace] [--root | --local-user] [--agent pi|codex|claude-code [--agent-config <dir>] | --acp "<agent command>" | --launch "<command that reads the prompt on stdin>" [--resume-args="<args, {session} = id>"]] [(-- <command or prompt...> | --command-file <path>)]
     (--agent without --cwd creates the task folder ~/Frely/tasks/<name>: README.md, AGENTS.md, .agents/skills, examples/, deps/, in/, out/; inside the command sandbox it only creates the folder and a draft: run frely task local add --draft <name> in your own terminal)
   frely task local list [--json]

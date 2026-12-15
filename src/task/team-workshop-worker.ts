@@ -98,10 +98,18 @@ export async function runTeamWorkshopWorker(endpoint:URL, key:string, output:(te
   } finally { await rm(root,{recursive:true,force:true}); }
 }
 
-/** Hidden paste entry in the owner terminal only. The key is kept in process memory. */
-export async function readWorkshopWorkerKey():Promise<string> {
+/**
+ * The worker key comes from FRELY_WORKSHOP_KEY when set (a local AI agent started from the web page's prompt runs the
+ * command without a terminal), otherwise from a hidden paste in the owner terminal. Either way it is kept in process memory.
+ */
+export async function readWorkshopWorkerKey(env:NodeJS.ProcessEnv = process.env):Promise<string> {
+  const fromEnv = env.FRELY_WORKSHOP_KEY?.trim();
+  if (fromEnv) {
+    if (!tokenPattern.test(fromEnv)) throw new Error("Invalid Workshop worker key in FRELY_WORKSHOP_KEY.");
+    return fromEnv;
+  }
   const stdin = process.stdin;
-  if (!stdin.isTTY || !process.stderr.isTTY) throw new Error("Connect the Workshop from your own interactive terminal.");
+  if (!stdin.isTTY || !process.stderr.isTTY) throw new Error("Paste the Workshop worker key in an interactive terminal, or set FRELY_WORKSHOP_KEY.");
   process.stderr.write("Workshop worker key (hidden): ");
   return new Promise((resolve,reject)=>{
     let value="";
