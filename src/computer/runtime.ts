@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { OCU_VERSION, ocuBinaryPath } from "./ocu.js";
@@ -31,6 +31,7 @@ export interface OcuRuntimeOptions {
   arch?: string;
   /** Install target; defaults to the directory the toolset launches the binary from. */
   binaryPath?: string;
+  signal?: AbortSignal;
 }
 
 /** Path of the part of the tarball to extract for this platform, and what it becomes in the install directory. */
@@ -44,16 +45,37 @@ function layout(platform: NodeJS.Platform, arch: string): { member: string; kind
 
 /** Download the pinned tarball, verify its integrity, and install this platform's runtime. Idempotent. */
 export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promise<string> {
+  if (!options.binaryPath && process.env.FRELY_COMPUTER_BIN) throw new OcuRuntimeError("extract_failed", "The computer-use override is not managed by Frely.");
   const target = options.binaryPath ?? ocuBinaryPath();
   const plan = layout(options.platform ?? process.platform, options.arch ?? process.arch);
+  if (await lstat(target).then((entry) => entry.isFile(), () => false)) return target;
   const url = options.url ?? OCU_TARBALL_URL;
   if (!url.startsWith("https://") && !(options.url && options.fetchImpl)) throw new OcuRuntimeError("download_failed", "The runtime must be downloaded over HTTPS.");
-  const response = await (options.fetchImpl ?? fetch)(url).catch((error: unknown) => {
+  const timeout = AbortSignal.timeout(45_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const response = await (options.fetchImpl ?? fetch)(url, { redirect: "error", signal }).catch((error: unknown) => {
     throw new OcuRuntimeError("download_failed", `Could not download the computer-use runtime: ${error instanceof Error ? error.message : "network error"}`);
   });
   if (!response.ok) throw new OcuRuntimeError("download_failed", `Could not download the computer-use runtime (HTTP ${response.status}).`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_TARBALL_BYTES) throw new OcuRuntimeError("download_failed", "The runtime download is larger than expected.");
+  const reader = response.body?.getReader();
+  if (!reader) throw new OcuRuntimeError("download_failed", "The runtime download is empty.");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_TARBALL_BYTES) throw new OcuRuntimeError("download_failed", "The runtime download is larger than expected.");
+      chunks.push(Buffer.from(value));
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error instanceof OcuRuntimeError ? error : new OcuRuntimeError("download_failed", "The runtime download did not complete.");
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = Buffer.concat(chunks, size);
   const expected = options.integrity ?? OCU_TARBALL_INTEGRITY;
   if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== expected) {
     throw new OcuRuntimeError("integrity_mismatch", "The downloaded runtime does not match the pinned checksum and was discarded.");
@@ -65,21 +87,33 @@ export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promis
     const archive = join(stage, "runtime.tgz");
     await writeFile(archive, bytes);
     try {
-      await execFile("tar", ["-xzf", archive, "-C", stage, plan.member], { timeout: 120_000 });
+      await execFile("tar", ["-xzf", archive, "-C", stage, plan.member], { timeout: 30_000, signal });
     } catch (error) {
       throw new OcuRuntimeError("extract_failed", `Could not unpack the computer-use runtime: ${error instanceof Error ? error.message : "tar failed"}`);
     }
     const extracted = join(stage, "package", "dist", ...(plan.kind === "app" ? [plan.source] : plan.source.split("/").slice(1)));
     const staged = join(stage, "ready");
     await mkdir(staged, { recursive: true });
-    if (plan.kind === "app") await cp(extracted, join(staged, plan.source), { recursive: true });
+    if (plan.kind === "app") await cp(extracted, join(staged, plan.source), { recursive: true, verbatimSymlinks: true });
     else {
       await cp(extracted, join(staged, plan.source.split("/").pop()!));
       if (process.platform !== "win32") await chmod(join(staged, plan.source.split("/").pop()!), 0o755);
     }
-    await rm(installDir, { recursive: true, force: true });
-    await mkdir(dirname(installDir), { recursive: true });
-    await rename(staged, installDir);
+    const binary = plan.kind === "app" ? join(staged, plan.source, "Contents", "MacOS", "OpenComputerUse") : join(staged, plan.source.split("/").pop()!);
+    const executable = await lstat(binary).catch(() => null);
+    // Windows does not report POSIX execute bits, even when a test extracts a macOS bundle.
+    // A bundle staged on macOS must still have its original executable mode.
+    const missingExecuteBit = plan.kind === "app" && process.platform !== "win32" && executable !== null && !(executable.mode & 0o111);
+    if (!executable?.isFile() || executable.size === 0 || missingExecuteBit) {
+      throw new OcuRuntimeError("extract_failed", "The runtime archive does not contain the expected executable.");
+    }
+    // Version directories are immutable. Another process may have won; never remove an installed runtime.
+    try { await rename(staged, installDir); }
+    catch {
+      if (!await lstat(target).then((entry) => entry.isFile(), () => false)) {
+        throw new OcuRuntimeError("extract_failed", "The runtime could not be installed; previous versions were left in place.");
+      }
+    }
   } finally {
     await rm(stage, { recursive: true, force: true });
   }

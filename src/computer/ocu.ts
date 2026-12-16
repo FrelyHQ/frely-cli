@@ -22,11 +22,14 @@ export interface OcuBackend {
   close(): Promise<void>;
 }
 
+export function managedOcuBinaryPath(version = OCU_VERSION, platform = process.platform, binRoot = join(computerDir(), "bin")): string {
+  const dir = join(binRoot, version);
+  if (platform === "darwin") return join(dir, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse");
+  return join(dir, platform === "win32" ? "open-computer-use.exe" : "open-computer-use");
+}
+
 export function ocuBinaryPath(): string {
-  if (process.env.FRELY_COMPUTER_BIN) return process.env.FRELY_COMPUTER_BIN;
-  const dir = join(computerDir(), "bin", OCU_VERSION);
-  if (process.platform === "darwin") return join(dir, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse");
-  return join(dir, process.platform === "win32" ? "open-computer-use.exe" : "open-computer-use");
+  return process.env.FRELY_COMPUTER_BIN || managedOcuBinaryPath();
 }
 
 export class OcuNotInstalledError extends Error {
@@ -41,26 +44,30 @@ export class StdioOcuBackend implements OcuBackend {
   private client: Client | undefined;
   private starting: Promise<Client> | undefined;
 
-  private installing: Promise<unknown> | undefined;
+  private installing: Promise<string> | undefined;
 
   /** `install` fetches the pinned runtime when the binary is missing; one install serves every call waiting on it. */
   constructor(private readonly binary: string = ocuBinaryPath(), private readonly install?: () => Promise<unknown>) {}
 
-  private async ensureInstalled(): Promise<void> {
-    if (await access(this.binary).then(() => true, () => false)) return;
+  private async ensureInstalled(): Promise<string> {
+    if (await access(this.binary).then(() => true, () => false)) return this.binary;
     if (!this.install) throw new OcuNotInstalledError(this.binary);
-    this.installing ??= this.install().finally(() => { this.installing = undefined; });
-    try { await this.installing; } catch (error) {
+    this.installing ??= (async () => {
+      const selected = await this.install!();
+      const binary = typeof selected === "string" ? selected : this.binary;
+      await access(binary).catch(() => { throw new OcuNotInstalledError(binary); });
+      return binary;
+    })().finally(() => { this.installing = undefined; });
+    try { return await this.installing; } catch (error) {
       throw new Error(`Could not install the computer-use runtime: ${error instanceof Error ? error.message : "install failed"}`);
     }
-    await access(this.binary).catch(() => { throw new OcuNotInstalledError(this.binary); });
   }
 
   private async connect(): Promise<Client> {
     if (this.client) return this.client;
     this.starting ??= (async () => {
-      await this.ensureInstalled();
-      const transport = new StdioClientTransport({ command: this.binary, args: ["mcp"], stderr: "ignore" });
+      const binary = await this.ensureInstalled();
+      const transport = new StdioClientTransport({ command: binary, args: ["mcp"], stderr: "ignore" });
       const client = new Client({ name: "frely-cli-computer", version: "1" });
       client.onclose = () => { if (this.client === client) this.client = undefined; };
       await client.connect(transport);

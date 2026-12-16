@@ -9,7 +9,7 @@ import type { MaintenanceGate } from "./maintenance.js";
 import { compareVersions, latestRelease } from "./release.js";
 import { isFileInUse, stagePendingUpdate } from "./windows-pending.js";
 import { pruneOverlay } from "../app-overlay.js";
-import { installedVersion, lockInstallation, prepareStandalone, prepareApplication, removeStaleWindowsExecutables, type PreparedUpdate } from "./update.js";
+import { installedVersion, lockInstallation, prepareStandalone, prepareApplication, removeStaleWindowsExecutables, syncInstalledOcu, type PreparedUpdate } from "./update.js";
 
 export type UpgradeOutcome = "current" | "busy" | "updated" | "pending_restart" | "manual" | "unsupported" | "failed";
 export interface UpgradeStatus { state: "idle" | "running" | UpgradeOutcome; target?: string; command?: string; at: string }
@@ -18,7 +18,7 @@ let status: UpgradeStatus = { state: "idle", at: new Date(0).toISOString() };
 /** What the web console shows next to the version number; reported with the device capabilities. */
 export const upgradeStatus = (): UpgradeStatus => status;
 
-const defaults = { stagePendingUpdate, inspectInstallation, latestRelease, installedVersion, prepareAppUpdate: prepareApplication, prepareStandalone, lockInstallation, removeStaleWindowsExecutables };
+const defaults = { stagePendingUpdate, inspectInstallation, latestRelease, installedVersion, prepareAppUpdate: prepareApplication, prepareStandalone, lockInstallation, removeStaleWindowsExecutables, syncInstalledOcu };
 export type UpgradeDependencies = typeof defaults;
 
 /** Older versions had an automatic updater with a local switch; both are gone. Only deletes the leftover files. */
@@ -73,7 +73,10 @@ export class Upgrader {
           throw error;
         }
         finally { if (paused) gate.resume(); }
+        // A companion failure never rolls back or fails a verified CLI update.
+        const runtime = await d.syncInstalledOcu(installation).catch(() => "skipped" as const);
         diagnostic(log, "relay.upgrade_installed", {});
+        if (runtime === "updated" || runtime === "kept_previous") diagnostic(log, `relay.computer_runtime_${runtime}`, {});
         set("updated", { target: release.version });
         // macOS and Linux: the installation watcher restarts the idle service. Windows has no watcher, so restart here.
         if (installation.platform === "win32") (this.options.windowsRestart ?? restartWindowsService)(installation), this.options.restart();

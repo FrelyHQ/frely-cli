@@ -1,6 +1,7 @@
 // postinstall: link frely CLI skill to ~/.agents/skills/frely/SKILL.md
 // Runs automatically after `npm install -g frely-cli`.
 
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -35,4 +36,15 @@ try {
 } catch (err) {
   process.stderr.write(`postinstall: ${err.message}\n`);
   process.exit(0); // non-fatal
+}
+
+
+// Official npm/Bun package installers run the newly installed CLI. This action is
+// local, never initiates desktop access, and cannot install an absent companion.
+const entry = join(import.meta.dirname, '..', 'dist', 'index.js');
+if (existsSync(entry)) {
+  const { FRELY_APP_PATH: _explicitBundle, FRELY_NO_APP_OVERLAY: _noOverlay, ...env } = process.env;
+  spawnSync(process.execPath, [entry, 'self', 'sync-computer-runtime'], {
+    timeout: 90_000, stdio: 'ignore', windowsHide: true, env, cwd: homedir(),
+  });
 }

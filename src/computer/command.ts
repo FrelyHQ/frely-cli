@@ -4,6 +4,7 @@ import { loadManualEntries, removeManualEntry } from "../runtime/local-mcp.js";
 import { COMPUTER_MCP_NAME, computerLocallyVetoed, setComputerLocalVeto } from "./builtin.js";
 import { addonSummary, addonWarning, desktopAddonState, installDesktopAddon, walkDesktopPermissions } from "../desktop/addon.js";
 import { OCU_VERSION, ocuBinaryPath, runOcuDoctor } from "./ocu.js";
+import { reachableOcuBinary } from "./managed-upgrade.js";
 
 /** An entry named `computer` that an earlier `frely link computer on` registered by hand; the built-in entry replaces it. */
 async function removeLegacyEntry(): Promise<boolean> {
@@ -40,7 +41,7 @@ export async function runComputerCommand(args: string[]): Promise<string> {
     ].filter(Boolean).join("\n") + "\n";
   }
   if (action === "doctor") {
-    const output = await runOcuDoctor();
+    const output = await runOcuDoctor(await reachableOcuBinary() ?? undefined);
     return `${output || "Permission check finished."}\n`;
   }
   if (action === "off") {
@@ -54,9 +55,10 @@ export async function runComputerCommand(args: string[]): Promise<string> {
     const binary = ocuBinaryPath();
     const installed = await access(binary).then(() => true, () => false);
     const addon = await desktopAddonState();
-    const value = { enabled, runtimeVersion: OCU_VERSION, runtimeInstalled: installed, addon };
+    const fallback = !installed && await reachableOcuBinary();
+    const value = { enabled, runtimeVersion: OCU_VERSION, runtimeInstalled: installed || Boolean(fallback), ...(fallback ? { runtimeFallback: true } : {}), addon };
     if (args.includes("--json")) return `${JSON.stringify(value)}\n`;
-    return `Computer use: ${enabled ? "allowed here (turn it on for this device on the Frely connections page)" : "blocked on this device (run `frely link computer on` to allow it)"}\nRuntime: open-computer-use ${OCU_VERSION}, ${installed ? "installed" : `not installed yet (${binary}); it installs on first use`}\n`;
+    return `Computer use: ${enabled ? "allowed here (turn it on for this device on the Frely connections page)" : "blocked on this device (run `frely link computer on` to allow it)"}\nRuntime: open-computer-use ${OCU_VERSION}, ${installed ? "installed" : fallback ? "previous verified runtime remains available" : `not installed yet (${binary}); it installs on first use`}\n`;
   }
   throw new Error(`Unknown computer command.\n${subcommandUsage("computer")}`);
 }

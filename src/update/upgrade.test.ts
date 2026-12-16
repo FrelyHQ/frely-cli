@@ -17,6 +17,7 @@ function deps(over: Partial<Record<keyof UpgradeDependencies, unknown>> = {}, ca
     lockInstallation: async () => async () => { calls.push("unlock"); },
     removeStaleWindowsExecutables: async () => { calls.push("stale"); },
     stagePendingUpdate: async () => { calls.push("stage"); },
+    syncInstalledOcu: async () => "skipped",
     ...over,
   } as unknown as UpgradeDependencies;
 }
@@ -28,6 +29,18 @@ test("an idle standalone installation is swapped after requiring the release sig
   assert.deepEqual(calls, ['signing {"required":true}', "apply", "cleanup", "unlock", "stale"]);
   assert.equal(upgradeStatus().state, "updated");
   gate.enter()();
+});
+
+test("a remote signed upgrade checks the companion after verifying the executable and does not restore the CLI on companion failure", async () => {
+  const gate = new MaintenanceGate(), calls: string[] = [];
+  const d = deps({
+    installedVersion: async () => { calls.push("version"); return "2.0.0"; },
+    syncInstalledOcu: async () => { calls.push("computer"); throw new Error("offline"); },
+  }, calls);
+  assert.equal(await upgrader(gate, d).runOnce(), "updated");
+  assert.ok(calls.indexOf("apply") < calls.indexOf("version"));
+  assert.ok(calls.indexOf("version") < calls.indexOf("computer"));
+  assert.ok(!calls.includes("restore"));
 });
 
 test("no newer version, an unsupported installation, a package manager and a busy service change nothing", async () => {
