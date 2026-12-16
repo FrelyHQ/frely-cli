@@ -863,6 +863,7 @@ async function main(): Promise<void> {
         const selection=parseShareArguments([port,...rest.filter(arg=>arg!=="--browser-approval")]);
         if(selection.background||selection.rewriteHost||selection.folderVisibility!==undefined)
           throw new Error("Browser approval is owner-only and does not accept --visibility, --rewrite-host or --background.");
+        if(selection.ttlHours!==undefined&&selection.ttlHours>24) throw new Error("A --browser-approval preview lasts at most 24 hours.");
         const result=await requestOwnerHttpPreview({port:selection.port,
           ...(selection.ttlHours!==undefined?{ttlSeconds:Math.round(selection.ttlHours*3600)}:{})});
         stdout.write(selection.json?`${JSON.stringify(result)}\n`:
@@ -893,7 +894,7 @@ async function main(): Promise<void> {
       if (share) await unshareTask(share.name);
     }
     if (action === undefined || action === "help" || action === "--help") {
-      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--json]\n  frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
+      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--rewrite-host] [--json]\n  frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
       return;
     }
     const controller = new AbortController();

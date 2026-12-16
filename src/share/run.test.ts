@@ -45,7 +45,12 @@ function fixture(options: { heartbeat?: () => Promise<ShareHeartbeat>; expiresAt
 test("arguments: a port, hours up to 24, and the flags", () => {
   assert.deepEqual(parseShareArguments(["3000"]), { port: 3000, rewriteHost: false, json: false });
   assert.deepEqual(parseShareArguments(["8080", "--ttl", "2", "--rewrite-host", "--json"]), { port: 8080, ttlHours: 2, rewriteHost: true, json: true });
-  for (const bad of [[], ["0"], ["70000"], ["abc"], ["3000", "4000"], ["3000", "--ttl", "25"], ["3000", "--unknown"], ["3000", "--yes"]]) assert.throws(() => parseShareArguments(bad));
+  // A web page share lasts up to 30 days, like a folder share: hours or days.
+  assert.equal(parseShareArguments(["8080", "--ttl", "25"]).ttlHours, 25);
+  assert.equal(parseShareArguments(["8080", "--ttl=8h"]).ttlHours, 8);
+  assert.equal(parseShareArguments(["8080", "--ttl", "7d"]).ttlHours, 168);
+  assert.equal(parseShareArguments(["8080", "--ttl", "30d"]).ttlHours, 720);
+  for (const bad of [[], ["0"], ["70000"], ["abc"], ["3000", "4000"], ["3000", "--ttl", "721"], ["3000", "--ttl", "31d"], ["3000", "--ttl", "7w"], ["3000", "--ttl", "0"], ["3000", "--unknown"], ["3000", "--yes"]]) assert.throws(() => parseShareArguments(bad));
 });
 
 test("arguments: --visibility chooses who may open a web share, and anything else is refused", () => {
