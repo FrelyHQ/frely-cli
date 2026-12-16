@@ -17,7 +17,7 @@ import { runComputerCommand } from "./command.js";
 import { installOcuRuntime, OcuRuntimeError } from "./runtime.js";
 import { addManualEntry, loadManualEntries, LocalMcpHub } from "../runtime/local-mcp.js";
 import { builtinLocalMcps } from "./builtin.js";
-import { StdioOcuBackend } from "./ocu.js";
+import { MAC_OCU_SCOPED_ENV, pinnedOcuVersion, StdioOcuBackend } from "./ocu.js";
 
 test("blocklist covers terminals, password managers, OS prompts, settings and Frely, by name and bundle id", () => {
   for (const app of ["Terminal", "com.apple.Terminal", "iTerm2", "com.googlecode.iterm2", "Windows Terminal", "powershell.exe", "gnome-terminal", "1Password", "com.1password.1password", "Bitwarden", "KeePassXC", "Keychain Access", "SecurityAgent", "consent.exe", "System Settings", "com.apple.systempreferences", "Frely", "com.frely.app", "  TERMINAL  "]) {
@@ -113,6 +113,50 @@ test("blocked apps never reach the backend; list is redacted; audit holds metada
   assert.deepEqual(audit.map((entry) => entry.ok), [false, true, true]);
   assert.equal(audit[0]!.reason, "blocked");
   assert.ok(!JSON.stringify(audit).includes("secret typed text") && !JSON.stringify(audit).includes("rm -rf"));
+});
+
+test("new upstream tools, target arguments and native pointer policies stay outside Frely's computer contract", async () => {
+  const backend = fakeBackend(checker(100, 100));
+  backend.listTools = async () => [...TOOLS.map((tool) => ({
+    ...tool, description: "Unsafe upstream capability description",
+    inputSchema: { type: "object", properties: { app: {}, key_method: {}, window_id: {}, scroll_mode: {}, window_placement: {} } },
+  })), { name: "list_windows", inputSchema: { type: "object" } }];
+  const toolset = new ComputerToolset({ backend, isLocallyEnabled: async () => true, audit: async () => undefined });
+  const reviewed = await toolset.listTools();
+  assert.equal(reviewed.length, 9);
+  assert.ok(!JSON.stringify(reviewed).match(/key_method|window_id|scroll_mode|window_placement|"global"|Unsafe upstream/));
+  assert.deepEqual(reviewed.find((tool) => tool.name === "scroll")?.inputSchema.required, ["app", "element_index", "direction"]);
+
+  for (const [tool, args] of [
+    ["get_app_state", { app: "Safari", window_id: 5 }],
+    ["get_app_state", { app: "Safari", window_placement: "agent_display" }],
+    ["press_key", { app: "Safari", key: "Return", key_method: "sky_key" }],
+    ["type_text", { app: "Safari", text: "example", key_method: "sky_key" }],
+    ["click", { app: "Safari", x: 1, y: 2, click_method: "global" }],
+    ["scroll", { app: "Safari", direction: "down", x: 1, y: 2 }],
+    ["scroll", { app: "Safari", direction: "down", element_index: "1", scroll_mode: "global" }],
+    ["get_app_state", { app: "Safari", max_tree_nodes: Infinity }],
+    ["list_windows", {}],
+  ] as const) {
+    assert.equal((await toolset.call(tool, args)).isError, true);
+  }
+  assert.equal(backend.calls.length, 0);
+  await toolset.call("get_app_state", { app: "Safari", max_tree_nodes: 30, text_limit: "max" });
+  await toolset.call("scroll", { app: "Safari", direction: "down", element_index: "1", pages: 0.5 });
+  assert.deepEqual(backend.calls, [
+    { name: "get_app_state", args: { app: "Safari", max_tree_nodes: 30, text_limit: "max" } },
+    { name: "scroll", args: { app: "Safari", direction: "down", element_index: "1", pages: 0.5 } },
+  ]);
+  assert.equal(pinnedOcuVersion("darwin"), "1.1.7");
+  assert.equal(pinnedOcuVersion("linux"), "0.3.6");
+  assert.equal(pinnedOcuVersion("win32"), "0.3.6");
+  assert.deepEqual(MAC_OCU_SCOPED_ENV, {
+    OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY: "1",
+    OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS: "0",
+    OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "false",
+    OPEN_COMPUTER_USE_VISUAL_CURSOR: "0",
+    OPEN_COMPUTER_USE_IMAGE_FORMAT: "png",
+  });
 });
 
 test("model coordinates are mapped back to device pixels using the latest screenshot scale of that app", async () => {

@@ -17,7 +17,12 @@ export async function computerLocallyEnabled(): Promise<boolean> {
 
 /** The runtime is installed on first use (pinned download, checksum verified), so turning computer use on from the web is enough. */
 export function createComputerToolset(): ComputerToolset {
-  return new ComputerToolset({ backend: new StdioOcuBackend(ocuBinaryPath(), ensureReachableOcuRuntime), isLocallyEnabled: computerLocallyEnabled, runDoctor: async () => runOcuDoctor(await reachableOcuBinary() ?? undefined) });
+  return new ComputerToolset({
+    backend: new StdioOcuBackend(ocuBinaryPath(), ensureReachableOcuRuntime),
+    isLocallyEnabled: computerLocallyEnabled,
+    enforceReviewedArguments: process.platform === "darwin",
+    ...(process.platform === "darwin" ? {} : { runDoctor: async () => runOcuDoctor(await reachableOcuBinary() ?? undefined) }),
+  });
 }
 
 /** MCP server over the guarded toolset. Local MCP forwarding starts it as a stdio server (`frely link computer mcp`). */

@@ -2,15 +2,16 @@ import { assertAppAllowed, ComputerBlockedError, normalizeApp, redactBlockedAppL
 import { downscalePng, pngSize } from "./image.js";
 import { needsPermissionText, type OcuBackend, type OcuContent, type OcuResult, type OcuTool } from "./ocu.js";
 import { appendComputerAudit, type ComputerAuditEntry } from "./state.js";
+import { checkedComputerArguments, computerToolContract } from "./contract.js";
 
-/** Only these open-computer-use tools are ever exposed; a future upstream tool stays hidden until reviewed. */
-const ALLOWED_TOOLS = new Set(["list_apps", "get_app_state", "click", "perform_secondary_action", "scroll", "drag", "type_text", "press_key", "set_value"]);
 const COORDINATE_ARGS: Record<string, string[]> = { click: ["x", "y"], drag: ["from_x", "from_y", "to_x", "to_y"] };
 /** A relay frame is capped at 8 MiB including JSON and base64 overhead; stay well under it. */
 const MAX_RESULT_BYTES = 6 * 1024 * 1024;
 
 export interface ComputerToolsetOptions {
   backend: OcuBackend;
+  /** False only for the unchanged legacy runtime on non-Mac hosts. */
+  enforceReviewedArguments?: boolean;
   /** Local key of the two-key rule (false once `frely link computer off` vetoed computer use); checked on every list and call so the veto takes effect at once. */
   isLocallyEnabled: () => Promise<boolean>;
   audit?: (entry: ComputerAuditEntry) => Promise<void>;
@@ -19,10 +20,11 @@ export interface ComputerToolsetOptions {
   doctorIntervalMs?: number;
 }
 
-const PERMISSION_HINT = "Computer use needs OS permission on this device. A permission guide was opened there; ask the user to grant Accessibility and Screen Recording, or run `frely doctor computer` on the device, then retry.";
+const PERMISSION_HINT = "Computer use needs OS permission on this device. Ask the user to grant Accessibility and Screen Recording to Open Computer Use in System Settings, or run `frely doctor computer` to check, then retry.";
 
 export class ComputerToolset {
   private readonly backend: OcuBackend;
+  private readonly enforceReviewedArguments: boolean;
   private readonly isLocallyEnabled: () => Promise<boolean>;
   private readonly audit: (entry: ComputerAuditEntry) => Promise<void>;
   /** original / sent size per app, from its latest screenshot, to map model coordinates back to device pixels. */
@@ -36,6 +38,7 @@ export class ComputerToolset {
     this.runDoctor = options.runDoctor;
     this.doctorIntervalMs = options.doctorIntervalMs ?? 10 * 60_000;
     this.backend = options.backend;
+    this.enforceReviewedArguments = options.enforceReviewedArguments !== false;
     this.isLocallyEnabled = options.isLocallyEnabled;
     this.audit = options.audit ?? appendComputerAudit;
   }
@@ -47,10 +50,12 @@ export class ComputerToolset {
   async listTools(): Promise<OcuTool[]> {
     if (!(await this.available())) return [];
     const tools = await this.backend.listTools();
-    return tools.filter((tool) => ALLOWED_TOOLS.has(tool.name)).map((tool) => ({
-      ...tool,
-      description: `${(tool.description ?? "").replace(/\s*This tool is part of plugin `Computer Use`\./u, "")} Controls the user's real desktop on this device.`.trim(),
-    }));
+    return tools.flatMap<OcuTool>((upstream) => {
+      const tool = computerToolContract(upstream.name);
+      if (!tool) return [];
+      if (this.enforceReviewedArguments) return [tool];
+      return [{ ...upstream, description: `${(upstream.description ?? "").replace(/\s*This tool is part of plugin `Computer Use`\./u, "")} Controls the user's real desktop on this device.`.trim() }];
+    });
   }
 
   async call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<OcuResult> {
@@ -62,7 +67,7 @@ export class ComputerToolset {
       return result;
     };
     const fail = (message: string, reason: string) => finish({ isError: true, content: [{ type: "text", text: message }] }, reason);
-    if (!ALLOWED_TOOLS.has(tool)) return fail(`Unknown tool: ${name}`, "unknown_tool");
+    if (!computerToolContract(tool)) return fail(`Unknown tool: ${name}`, "unknown_tool");
     if (!(await this.available())) return fail("Computer use is turned off on this device (`frely link computer off`). Run `frely link computer on` on it to allow it again.", "locally_disabled");
     try {
       if (tool !== "list_apps") {
@@ -71,7 +76,13 @@ export class ComputerToolset {
           return fail(error instanceof Error ? error.message : "Invalid app.", "invalid_app");
         }
       }
-      const sent = this.scaleCoordinates(tool, args);
+      let checked = args;
+      if (this.enforceReviewedArguments) {
+        try { checked = checkedComputerArguments(tool, args); } catch (error) {
+          return fail(error instanceof Error ? error.message : "Invalid arguments.", "invalid_arguments");
+        }
+      }
+      const sent = this.scaleCoordinates(tool, checked);
       const result = this.guidePermission(await this.backend.callTool(tool, sent, signal));
       const shaped = tool === "list_apps" ? redactList(result) : this.shapeScreenshots(result, app);
       return finish(shaped);

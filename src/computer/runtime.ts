@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmod, cp, lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { OCU_VERSION, ocuBinaryPath } from "./ocu.js";
+import { OCU_VERSION, ocuBinaryPath, pinnedOcuVersion } from "./ocu.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -13,7 +13,11 @@ const execFile = promisify(execFileCallback);
  * Bumping OCU_VERSION means updating both constants from `npm view open-computer-use@<version> dist`.
  */
 export const OCU_TARBALL_URL = `https://registry.npmjs.org/open-computer-use/-/open-computer-use-${OCU_VERSION}.tgz`;
-export const OCU_TARBALL_INTEGRITY = "sha512-pGNfWBBefl5qzQMo6rkC/e28sOfeczTQ0hEKkYn2sXwti38uz+fC4Y0oBdtnNACemsNVR06Dzp6SozJjkpkbSg==";
+const OCU_INTEGRITY_BY_VERSION: Record<string, string> = {
+  "0.3.6": "sha512-pGNfWBBefl5qzQMo6rkC/e28sOfeczTQ0hEKkYn2sXwti38uz+fC4Y0oBdtnNACemsNVR06Dzp6SozJjkpkbSg==",
+  "1.1.7": "sha512-xDCqvaDGL1xuQDf1AbkHmmd6lqo91eNs1XUe30CuXNMm5t4jb2Ety8AQRsy4VH8PoMo3iisEofVJKH+xF4BZ9Q==",
+};
+export const OCU_TARBALL_INTEGRITY = OCU_INTEGRITY_BY_VERSION[OCU_VERSION]!;
 const MAX_TARBALL_BYTES = 64 * 1024 * 1024;
 
 export class OcuRuntimeError extends Error {
@@ -47,9 +51,11 @@ function layout(platform: NodeJS.Platform, arch: string): { member: string; kind
 export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promise<string> {
   if (!options.binaryPath && process.env.FRELY_COMPUTER_BIN) throw new OcuRuntimeError("extract_failed", "The computer-use override is not managed by Frely.");
   const target = options.binaryPath ?? ocuBinaryPath();
-  const plan = layout(options.platform ?? process.platform, options.arch ?? process.arch);
+  const platform = options.platform ?? process.platform;
+  const plan = layout(platform, options.arch ?? process.arch);
   if (await lstat(target).then((entry) => entry.isFile(), () => false)) return target;
-  const url = options.url ?? OCU_TARBALL_URL;
+  const release = pinnedOcuVersion(platform);
+  const url = options.url ?? `https://registry.npmjs.org/open-computer-use/-/open-computer-use-${release}.tgz`;
   if (!url.startsWith("https://") && !(options.url && options.fetchImpl)) throw new OcuRuntimeError("download_failed", "The runtime must be downloaded over HTTPS.");
   const timeout = AbortSignal.timeout(45_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
@@ -76,7 +82,7 @@ export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promis
     reader.releaseLock();
   }
   const bytes = Buffer.concat(chunks, size);
-  const expected = options.integrity ?? OCU_TARBALL_INTEGRITY;
+  const expected = options.integrity ?? OCU_INTEGRITY_BY_VERSION[release]!;
   if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== expected) {
     throw new OcuRuntimeError("integrity_mismatch", "The downloaded runtime does not match the pinned checksum and was discarded.");
   }
