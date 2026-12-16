@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync, statSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import test from "node:test";
 import { describeFrpcExit, parseShareArguments, runShare, waitForTunnel, type FrpcProcess, type ShareDeps } from "./run.js";
@@ -12,7 +13,7 @@ const grant = (expiresAt = new Date(Date.now() + 3600_000).toISOString()): Share
 
 function fixture(options: { heartbeat?: () => Promise<ShareHeartbeat>; expiresAt?: string; probe?: boolean } = {}) {
   const log: string[] = [];
-  const calls = { create: 0, revoke: [] as string[], killed: 0, configs: [] as string[], configAtStart: "" };
+  const calls = { create: 0, revoke: [] as string[], killed: 0, configs: [] as string[], configAtStart: "", modeAtStart: 0 };
   const controller = new AbortController();
   let finishFrpc: (value: { code: number | null; stderr: string }) => void = () => undefined;
   const control: ShareControl = {
@@ -26,7 +27,9 @@ function fixture(options: { heartbeat?: () => Promise<ShareHeartbeat>; expiresAt
     startGateway: async (gatewayOptions) => ({ server: undefined as never, port: 45678, close: async () => { log.push(`gateway closed for ${gatewayOptions.targetPort}`); } }),
     spawnFrpc: (_binary, configPath) => {
       calls.configs.push(configPath);
-      void readFile(configPath, "utf8").then((text) => { calls.configAtStart = text; });
+      // The fake child consumes the config as it starts, before its removal timer is armed.
+      calls.configAtStart = readFileSync(configPath, "utf8");
+      calls.modeAtStart = statSync(configPath).mode & 0o777;
       const done = new Promise<{ code: number | null; stderr: string }>((resolve) => { finishFrpc = resolve; });
       return { done, kill: () => { calls.killed += 1; finishFrpc({ code: 0, stderr: "" }); } } satisfies FrpcProcess;
     },
@@ -61,14 +64,24 @@ test("nothing listening is an error before anything is created", async () => {
 test("a share prints its link, gives frpc a short-lived 0600 config, and on Ctrl+C stops frpc, closes the gateway and revokes the session", async () => {
   const f = fixture();
   const running = runShare({ port: 3000 }, f.deps);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.match(f.log.join(""), /Sharing http:\/\/127\.0\.0\.1:3000\n  https:\/\/s[0-9a-f]{14}\.share\.example\.test\/\?t=abc/u);
-  assert.match(f.calls.configAtStart, /localPort = 45678/u);
-  // The removal is a 30 ms timer plus an async rm: wait for it (up to 5 s) instead of betting on a fixed delay, which a busy runner misses.
-  const gone = async () => access(f.calls.configs[0]!).then(() => false, () => true);
-  for (let waited = 0; !await gone() && waited < 5000; waited += 25) await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.ok(await gone(), "the config with the token is removed shortly after frpc started");
-  f.controller.abort();
+  try {
+    // Await observed tunnel output, rather than assuming drive I/O completes in 100 ms on a busy runner.
+    const startDeadline = Date.now() + 5000;
+    while (!f.log.some((line) => line.includes("Sharing http://")) && Date.now() < startDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.match(f.log.join(""), /Sharing http:\/\/127\.0\.0\.1:3000\n  https:\/\/s[0-9a-f]{14}\.share\.example\.test\/\?t=abc/u);
+    assert.match(f.calls.configAtStart, /localPort = 45678/u);
+    if (process.platform !== "win32") assert.equal(f.calls.modeAtStart, 0o600);
+    // The removal is a 30 ms timer plus an async rm.
+    const gone = async () => access(f.calls.configs[0]!).then(() => false, () => true);
+    const cleanupDeadline = Date.now() + 5000;
+    while (!await gone() && Date.now() < cleanupDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(await gone(), "the config with the token is removed shortly after frpc started");
+  } finally {
+    f.controller.abort();
+    await running;
+  }
   assert.equal(await running, 0);
   assert.equal(f.calls.killed, 1);
   assert.deepEqual(f.calls.revoke, [grant().id]);
