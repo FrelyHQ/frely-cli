@@ -81,6 +81,7 @@ import { watchLinkClaim } from "./link-claim.js";
 import { getKeyBudget, KeyBudgetError, publicKeyBudgetError } from "./key-budget.js";
 import { runNetwork, publicNetworkError } from "./network.js";
 import { runComputerCommand } from "./computer/command.js";
+import { runMacComputerDoctor } from "./computer/mac-doctor.js";
 import { runComputerMcpServer } from "./computer/server.js";
 import { agentManifestUrl, installSkillAdapter, publicSkillAccessError, removeSkillAdapter, resolveAgentTarget, SkillAccessError, skillAdapterStatus } from "./skill/access.js";
 import { SKILL_HOSTS, type SkillHost, type SkillScope } from "./skill/managed.js";
@@ -908,7 +909,22 @@ async function main(): Promise<void> {
   if (command === "doctor") {
     const area = args[1] !== undefined && !args[1].startsWith("-") ? args[1] : undefined;
     const json = args.includes("--json");
-    if (area === "computer") { stdout.write(await runComputerCommand(["doctor"])); return; }
+    if (area === "computer") {
+      if (process.platform !== "darwin") {
+        if (args.includes("--guide")) throw new Error("--guide is available on macOS only.");
+        stdout.write(await runComputerCommand(["doctor"]));
+        return;
+      }
+      let guideInput: ReturnType<typeof createInterface> | undefined;
+      try {
+        await runMacComputerDoctor(args.slice(2), {
+          isTerminal: Boolean(stdin.isTTY && stdout.isTTY),
+          write: text => { stdout.write(text); },
+          question: prompt => (guideInput ??= createInterface({ input: stdin, output: stdout })).question(prompt),
+        });
+      } finally { guideInput?.close(); }
+      return;
+    }
     if (area === "agent") {
       const value = await agentDoctor(args[2] !== undefined && !args[2].startsWith("-") ? args[2] : undefined);
       stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : formatAgentDoctor(value));

@@ -89,6 +89,7 @@ Tutorial [https://freely.cloud/docs/claude](https://freely.cloud/docs/claude/)
 | `frely link status` | Show whether remote control is on, off or not enabled yet, with the MCP URL, workspace, expiry and service state. |
 | `frely link workspace add <path>` | Share another folder. `frely link workspace list` shows them all. `frely link workspace add <path> --primary` (or `-p`) makes a folder the primary one without a new authorization; `remove` only stops sharing, it never deletes files. |
 | `frely doctor` | Check sign-in, installation, service and connection (read-only). `-v` for details; `frely doctor computer` and `frely doctor agent` check computer use and the installed agents. |
+| `frely doctor computer [--json \| --guide]` | macOS: prints each permission and guides you through missing settings in an interactive terminal. `--guide` explicitly walks both settings; `--json` and piped output remain non-interactive. |
 | `frely self update` | Update the CLI and refresh an existing Frely-managed computer-use runtime if the new CLI pins a newer one. |
 | `frely login` / `frely logout` | Sign in or out of Freely account. |
 | `frely link proxy <url>` | Forward the command sandbox's network traffic to your own HTTP(S) proxy. Without it the CLI uses `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` and, on macOS, the system proxy. `--clear` removes it. A running background service restarts to apply the change. |

@@ -114,7 +114,7 @@ export function needsPermissionText(text: string): boolean {
 }
 
 /**
- * Runs `open-computer-use doctor`, which shows the OS permission prompts and walks the user through granting them.
+ * Checks permissions with the upstream runtime. macOS uses a passive JSON probe; the explicit CLI owns the macOS guide.
  * The binary lives under the Frely data directory, not on PATH, so the bare command is never available to the user.
  */
 export async function runOcuDoctor(binary: string = ocuBinaryPath()): Promise<string> {
