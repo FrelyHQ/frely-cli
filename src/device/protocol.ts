@@ -99,7 +99,9 @@ export function isDesktopVideoFrame(value: Uint8Array): boolean {
 export type DeviceRelayDesktopInput = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_input"; id: string; input: Record<string, unknown> };
 /** Relay to device: end the desktop session `id`. Device to relay: it ended on the device. */
 export type DeviceRelayDesktopStop = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_stop" | "desktop_takeover_end"; id: string };
-export type DeviceRelayEnvelope = DeviceRelayDesktopFrame | DeviceRelayDesktopInput | DeviceRelayDesktopStop | DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
+export type DeviceRelayOwnerPreview = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "owner_preview_request" | "owner_preview_result"; id: string; payload: Record<string, unknown> };
+
+export type DeviceRelayEnvelope = DeviceRelayOwnerPreview | DeviceRelayDesktopFrame | DeviceRelayDesktopInput | DeviceRelayDesktopStop | DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
 
 export class DeviceRelayProtocolError extends Error {
   constructor(readonly code: "frame_invalid" | "frame_too_large" | "duplicate_request" | "inflight_limit") {
@@ -157,6 +159,12 @@ export function validateDeviceRelayEnvelope(value: unknown): asserts value is De
   }
   if (record.type === "cancel") {
     exactKeys(record, ["protocol", "type", "id"]);
+    return;
+  }
+  if (record.type === "owner_preview_request" || record.type === "owner_preview_result") {
+    exactKeys(record, ["protocol", "type", "id", "payload"]);
+    if (!/^hp_[a-f0-9]{24}$/u.test(record.id) || !record.payload || typeof record.payload !== "object" ||
+        Array.isArray(record.payload) || new TextEncoder().encode(JSON.stringify(record.payload)).byteLength > 4096) throw new DeviceRelayProtocolError("frame_invalid");
     return;
   }
   if (record.type === "browser_takeover_frame") {
