@@ -3,6 +3,7 @@ import "./app-entered.js";
 import { formatApprovalCode } from "./approval-code.js";
 import { applyDataDir, activeDataDir } from "./data-dir.js";
 import { update } from "./update/update.js";
+import { upgradeManagedOcu } from "./computer/managed-upgrade.js";
 import { isDefinitiveAuthorizationFailure, requireMcpAuthorization, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, revokeMcpAuthorization, lockLinkOnServer, generateMcpKey, parseMcpDays, MCP_DEFAULT_DAYS } from "./mcp-authorization.js";
 import { ensureDefaultWorkspace } from "./default-workspace.js";
 import { chmod, readFile, realpath, stat, writeFile } from "node:fs/promises";
@@ -157,7 +158,7 @@ function skipsLinkSync(args: readonly string[]): boolean {
   const [command, sub] = args;
   if (command === undefined || ["ssh-proxy", "acp-run", "--version", "-v", "help", "--help", "-h"].includes(command)) return true;
   if (command === "mcp" && (sub === "stdio" || sub === "serve")) return true;
-  if ((command === "self" && sub === "uninstall") || (command === "link" && (sub === "proxy" || sub === "tunnel")) || (command === "item" && sub === "run")) return true;
+  if ((command === "self" && ["uninstall", "sync-computer-runtime"].includes(sub ?? "")) || (command === "link" && (sub === "proxy" || sub === "tunnel")) || (command === "item" && sub === "run")) return true;
   return command === "agent" && sub === "setup";
 }
 
@@ -178,6 +179,10 @@ async function main(): Promise<void> {
   const command = args[0];
   await autoSyncAgentLinks(args);
   if (command === "self") {
+    if (args[1] === "sync-computer-runtime" && args.length === 2) {
+      stdout.write((await upgradeManagedOcu().catch(() => "skipped")) + "\n");
+      return;
+    }
     if (args[1] === "update") {
       if (args.length !== 2) throw new Error("Usage: frely self update. Version checks are available in frely doctor.");
       const result = await update((message) => process.stderr.write(message));
@@ -1022,6 +1027,8 @@ async function main(): Promise<void> {
     const stop = () => controller.abort();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
+    // Covers managed services updated by an older CLI and the Windows pending-swap path.
+    if (serviceConfigHome) void upgradeManagedOcu({ oncePerCli: VERSION, signal: controller.signal }).catch(() => undefined);
     // Device-local MCP servers are only served with device MCP, never for a provider-only relay.
     // The App's headless Pi Node is supervised here; its thread tools are served as the local MCP "frely-app".
     let localMcp: LocalMcpHub | undefined;
@@ -1159,7 +1166,12 @@ async function main(): Promise<void> {
     return;
   }
   // Internal, for update scripts: stop the installed service before an update and start it again after, never prompting for approval.
-  if (command === "mcp" && args[1] === "service" && args[2] === "adopt") { stdout.write(`${await adoptMcpService()}\n`); return; }
+  if (command === "mcp" && args[1] === "service" && args[2] === "adopt") {
+    // Official standalone installers invoke this command in the new executable.
+    await upgradeManagedOcu({ oncePerCli: VERSION }).catch(() => undefined);
+    stdout.write(`${await adoptMcpService()}\n`);
+    return;
+  }
   if (command === "mcp" && args[1] === "service" && args[2] === "stop") { const service = await stopMcpService(); stdout.write(`Frely background service ${service.active ? "still active" : "stopped"}.\n`); return; }
   if (command === "mcp" && args[1] === "service" && args[2] === "start") { const service = await startMcpService(); stdout.write(`Frely background service ${service.active ? "started" : "not active"}.\n`); return; }
 

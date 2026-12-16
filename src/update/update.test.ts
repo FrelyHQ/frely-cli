@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ import { inspectInstallation, manualUpdateCommand } from "./installation.js";
 import { compareVersions, latestRelease, standaloneAsset } from "./release.js";
 import { acquireMaintenance, MaintenanceBusyError, MaintenanceGate, serveMaintenance } from "./maintenance.js";
 import { gzipSync } from "node:zlib";
-import { gunzipLimited, prepareStandalone, update, validateStandalone, type UpdateDependencies } from "./update.js";
+import { gunzipLimited, prepareStandalone, syncInstalledOcu, update, validateStandalone, type UpdateDependencies } from "./update.js";
 
 const execFile = promisify(execFileCallback);
 const NEW = "999.0.0";
@@ -139,9 +139,34 @@ function fixture(active = true) {
     installPackage: async () => { throw new Error("not used"); },
     lockInstallation: async () => { calls.push("lock"); return async () => { calls.push("unlock"); }; },
     pause: async () => {},
+    syncInstalledOcu: async () => "skipped",
   };
   return { d, calls, installation };
 }
+
+test("self update invokes the verified new executable, even without an installed service", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "frely-update-companion-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "frely");
+  const { d, calls } = fixture(false);
+  const write: string[] = [];
+  const installation = { method: "standalone" as const, entry, platform: process.platform };
+  d.inspectInstallation = async () => installation;
+  d.installedVersion = async () => (await readFile(entry, "utf8")).includes(NEW) ? NEW : VERSION;
+  d.prepareStandalone = async () => ({
+    apply: async () => {
+      await writeFile(entry, `#!/bin/sh\n# ${NEW}\n[ "$1" = self ] && [ "$2" = sync-computer-runtime ] || exit 3\nprintf 'kept_previous\\n'\n`);
+      await chmod(entry, 0o700);
+      calls.push("apply");
+    },
+    restore: async () => { calls.push("restore"); },
+    cleanup: async () => {},
+  });
+  d.syncInstalledOcu = syncInstalledOcu;
+  assert.equal((await update((line) => write.push(line), d)).state, "updated");
+  assert.match(write.join(""), /previous version remains available/u);
+  assert.deepEqual(calls.filter((name) => name === "apply" || name === "restore" || name === "start"), ["apply"]);
+});
 
 test("update restores active service, preserves stopped service and does not mistake offline for install failure", async () => {
   for (const active of [false, true]) {

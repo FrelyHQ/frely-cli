@@ -5,7 +5,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { VERSION } from "../version.js";
 import { COMPUTER_MCP_NAME, computerLocallyVetoed } from "./builtin.js";
 import { ocuBinaryPath, runOcuDoctor, StdioOcuBackend } from "./ocu.js";
-import { installOcuRuntime } from "./runtime.js";
+import { ensureReachableOcuRuntime, reachableOcuBinary } from "./managed-upgrade.js";
 import { ComputerToolset } from "./toolset.js";
 
 export { COMPUTER_MCP_NAME };
@@ -17,7 +17,7 @@ export async function computerLocallyEnabled(): Promise<boolean> {
 
 /** The runtime is installed on first use (pinned download, checksum verified), so turning computer use on from the web is enough. */
 export function createComputerToolset(): ComputerToolset {
-  return new ComputerToolset({ backend: new StdioOcuBackend(ocuBinaryPath(), installOcuRuntime), isLocallyEnabled: computerLocallyEnabled, runDoctor: () => runOcuDoctor() });
+  return new ComputerToolset({ backend: new StdioOcuBackend(ocuBinaryPath(), ensureReachableOcuRuntime), isLocallyEnabled: computerLocallyEnabled, runDoctor: async () => runOcuDoctor(await reachableOcuBinary() ?? undefined) });
 }
 
 /** MCP server over the guarded toolset. Local MCP forwarding starts it as a stdio server (`frely link computer mcp`). */

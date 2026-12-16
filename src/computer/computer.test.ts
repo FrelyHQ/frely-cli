@@ -219,7 +219,7 @@ async function runtimeFixture(platform: NodeJS.Platform, arch: string) {
   const root = await mkdtemp(join(tmpdir(), "frely-computer-rt-"));
   const pkg = join(root, "package", "dist");
   const cpu = arch === "arm64" ? "arm64" : "amd64";
-  if (platform === "darwin") { await mkdir(join(pkg, "Open Computer Use.app", "Contents", "MacOS"), { recursive: true }); await writeFile(join(pkg, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse"), "mac"); }
+  if (platform === "darwin") { await mkdir(join(pkg, "Open Computer Use.app", "Contents", "MacOS"), { recursive: true }); await writeFile(join(pkg, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse"), "mac", { mode: 0o755 }); }
   else if (platform === "win32") { await mkdir(join(pkg, "windows", cpu), { recursive: true }); await writeFile(join(pkg, "windows", cpu, "open-computer-use.exe"), "win"); }
   else { await mkdir(join(pkg, "linux", cpu), { recursive: true }); await writeFile(join(pkg, "linux", cpu, "open-computer-use"), "linux"); }
   await mkdir(join(pkg, "other"), { recursive: true }); await writeFile(join(pkg, "other", "x"), "x");

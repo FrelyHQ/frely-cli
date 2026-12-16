@@ -50,6 +50,19 @@ export async function installedVersion(installation: Installation): Promise<stri
   return (await execFile(file, args, { cwd: homedir(), timeout: 10000, maxBuffer: 65536 })).stdout.trim();
 }
 
+/** Run the new CLI so it chooses its own pinned runtime, never the outgoing release's pin. */
+export async function syncInstalledOcu(installation: Installation): Promise<"updated" | "kept_previous" | "skipped"> {
+  const standalone = installation.method === "standalone";
+  const file = standalone ? installation.entry : process.execPath;
+  const args = [...(standalone ? [] : [installation.entry]), "self", "sync-computer-runtime"];
+  const { FRELY_APP_PATH: _explicitBundle, FRELY_NO_APP_OVERLAY: _noOverlay, ...env } = process.env;
+  try {
+    const { stdout } = await execFile(file, args, { cwd: homedir(), env, timeout: 90_000, maxBuffer: 65536, windowsHide: true });
+    const result = stdout.trim();
+    return result === "updated" || result === "kept_previous" ? result : "skipped";
+  } catch { return "skipped"; }
+}
+
 async function download(url: string, destination: string, maxBytes: number): Promise<void> {
   const response = await openRelease(url, { signal: AbortSignal.timeout(60000) });
   if (!response?.ok || !response.body) throw new Error("Release download failed.");
@@ -215,7 +228,7 @@ export function prepareApplication(installation: Installation, release: Release,
 
 const defaults = { runWindowsUpdate, interactive: () => Boolean(process.stdin.isTTY && process.stderr.isTTY), assertLoginUsable, serviceWatchesInstallation, inspectInstallation, latestRelease, installedVersion, serviceStatus, serviceCommand, stopMcpService, startMcpService,
   readDeviceBinding, readConnectionStatus, acquireMaintenance, prepareStandalone,
-  prepareAppUpdate: prepareApplication, installPackage, lockInstallation, pause };
+  prepareAppUpdate: prepareApplication, installPackage, lockInstallation, pause, syncInstalledOcu };
 export type UpdateDependencies = typeof defaults;
 
 /** Update in the calling terminal. Busy MCP callers fail before any service stop or package write. */
@@ -276,6 +289,9 @@ export async function update(write: (message: string) => void, dependencies: Upd
     // A whole new executable carries its own application: bundles from before it must not outlive it.
     if (!appOnly && installation.method === "standalone") await pruneOverlay(installation.entry).catch(() => {});
     attempted = false; // Installation verified. Service/network failures must not revert a working binary.
+    const runtime = await d.syncInstalledOcu(installation).catch(() => "skipped" as const);
+    if (runtime === "updated") write("The managed computer-use runtime was updated.\n");
+    if (runtime === "kept_previous") write("The computer-use runtime update failed; its previous version remains available.\n");
     if (deferredSwitch) return { state: "updated", message: `Frely ${release.version} is installed. The service is busy, so it switches to the new version once its tasks finish.` };
     if (stopped) {
       await d.startMcpService();
