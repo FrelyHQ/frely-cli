@@ -17,7 +17,7 @@ export interface ShareOptions {
   readonly folder?: string;
   /** Lifetime of the link in hours; the relay caps it at 24. */
   readonly ttlHours?: number;
-  /** A folder link that lasts 2 to 7 days (`--ttl 2d`..`7d`); `ttlHours` is then unused. */
+  /** A folder link that lasts 2 to 30 days (`--ttl 2d`..`30d`); `ttlHours` is then unused. */
   readonly folderDays?: number;
   /** Who may open a shared folder (`--visibility self|team|link`); only the owner when absent. */
   readonly folderVisibility?: FolderVisibility;
@@ -91,7 +91,7 @@ const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_FAILURES = 3;
 const MIB = 1024 * 1024;
 
-/** `frely service share --type folder <path> [--ttl 8h|24h]`: the arguments after the type words. */
+/** `frely service share --type folder <path> [--ttl 8h|24h|2d..30d]`: the arguments after the type words. */
 export function parseFolderShareArguments(args: readonly string[]): ShareOptions {
   let folder: string | undefined, ttlHours = FOLDER_DEFAULT_TTL_HOURS, folderDays: number | undefined, folderVisibility: FolderVisibility | undefined, json = false;
   for (let i = 0; i < args.length; i++) {
@@ -101,8 +101,8 @@ export function parseFolderShareArguments(args: readonly string[]): ShareOptions
       const match = /^(\d+(?:\.\d+)?)(h|d)?$/u.exec(value);
       ttlHours = match ? Number(match[1]) * (match[2] === "d" ? 24 : 1) : NaN;
       folderDays = undefined;
-      if (Number.isFinite(ttlHours) && match?.[2] === "d" && Number.isInteger(Number(match[1])) && Number(match[1]) >= 2 && Number(match[1]) <= 7) folderDays = Number(match[1]);
-      else if (!Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24) throw new Error("--ttl must be 8h, 24h, or 2d to 7d.");
+      if (Number.isFinite(ttlHours) && match?.[2] === "d" && Number.isInteger(Number(match[1])) && Number(match[1]) >= 2 && Number(match[1]) <= 30) folderDays = Number(match[1]);
+      else if (!Number.isFinite(ttlHours) || ttlHours <= 0 || ttlHours > 24) throw new Error("--ttl must be 8h, 24h, or 2d to 30d.");
     } else if (arg === "--visibility" || arg.startsWith("--visibility=")) {
       const value = (arg === "--visibility" ? args[++i] : arg.slice("--visibility=".length)) ?? "";
       const found = FOLDER_VISIBILITIES.find((candidate) => candidate === value);
@@ -118,7 +118,7 @@ export function parseFolderShareArguments(args: readonly string[]): ShareOptions
 }
 
 export function folderShareUsage(): string {
-  return "frely service share --type folder <path> [--ttl 8h|24h|2d..7d] [--visibility self|team|link] [--json]";
+  return "frely service share --type folder <path> [--ttl 8h|24h|2d..30d] [--visibility self|team|link] [--json]";
 }
 
 export function parseShareArguments(args: readonly string[]): ShareOptions {

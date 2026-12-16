@@ -154,13 +154,14 @@ test("folder visibility argument: self, team or link", async () => {
   assert.throws(() => parseFolderShareArguments(["/x", "--visibility", "everyone"]), /--visibility must be/u);
 });
 
-test("folder arguments: 2d to 7d keep a link for days, 24h and 1d stay one session", async () => {
+test("folder arguments: 2d to 30d keep a link for days, 24h and 1d stay one session", async () => {
   const { parseFolderShareArguments } = await import("./run.js");
+  assert.equal(parseFolderShareArguments(["/x", "--ttl", "30d"]).folderDays, 30);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "7d"]).folderDays, 7);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "2d"]).folderDays, 2);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "24h"]).folderDays, undefined);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "1d"]).ttlHours, 24);
-  for (const bad of ["8d", "1.5d", "0h", "25h"]) assert.throws(() => parseFolderShareArguments(["/x", "--ttl", bad]));
+  for (const bad of ["31d", "1.5d", "0h", "25h"]) assert.throws(() => parseFolderShareArguments(["/x", "--ttl", bad]));
 });
 
 /** A frpc stand-in that logs the given lines and then, optionally, exits. */
