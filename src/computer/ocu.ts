@@ -9,7 +9,20 @@ import { computerDir } from "./state.js";
 const execFile = promisify(execFileCallback);
 
 /** Pinned open-computer-use release the CLI is built and tested against (plan computer-use D1/D7). */
-export const OCU_VERSION = "0.3.6";
+export function pinnedOcuVersion(platform = process.platform): string {
+  // The signed 1.1.7 Mac bundle is the reviewed upgrade; leave other shipped targets unchanged.
+  return platform === "darwin" ? "1.1.7" : "0.3.6";
+}
+export const OCU_VERSION = pinnedOcuVersion();
+
+/** The managed child must use ordinary app-scoped execution, not optional upstream helpers. */
+export const MAC_OCU_SCOPED_ENV: Readonly<Record<string, string>> = Object.freeze({
+  OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY: "1",
+  OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS: "0",
+  OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "false",
+  OPEN_COMPUTER_USE_VISUAL_CURSOR: "0",
+  OPEN_COMPUTER_USE_IMAGE_FORMAT: "png",
+});
 
 export interface OcuTool { name: string; description?: string; inputSchema: Record<string, unknown>; annotations?: Record<string, unknown> }
 export interface OcuContent { type: string; text?: string; data?: string; mimeType?: string; [key: string]: unknown }
@@ -67,7 +80,9 @@ export class StdioOcuBackend implements OcuBackend {
     if (this.client) return this.client;
     this.starting ??= (async () => {
       const binary = await this.ensureInstalled();
-      const transport = new StdioClientTransport({ command: binary, args: ["mcp"], stderr: "ignore" });
+      const transport = new StdioClientTransport({ command: binary, args: ["mcp"], stderr: "ignore",
+        ...(process.platform === "darwin" ? { env: { ...MAC_OCU_SCOPED_ENV } } : {}),
+      });
       const client = new Client({ name: "frely-cli-computer", version: "1" });
       client.onclose = () => { if (this.client === client) this.client = undefined; };
       await client.connect(transport);
@@ -104,6 +119,14 @@ export function needsPermissionText(text: string): boolean {
  */
 export async function runOcuDoctor(binary: string = ocuBinaryPath()): Promise<string> {
   await access(binary).catch(() => { throw new OcuNotInstalledError(binary); });
+  if (process.platform === "darwin") {
+    // Use the ordinary OS settings if permissions are missing. Do not proxy to a resident
+    // agent or start the upstream app's permission/LockedUse onboarding from Frely.
+    const { stdout, stderr } = await execFile(binary, ["doctor", "--json"], {
+      timeout: 15_000, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...MAC_OCU_SCOPED_ENV },
+    }).catch((error: { stdout?: string; stderr?: string; message?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? error.message ?? "doctor failed" }));
+    return `${stdout}${stderr}`.trim();
+  }
   const { stdout, stderr } = await execFile(binary, ["doctor"], { timeout: 120_000, windowsHide: false }).catch((error: { stdout?: string; stderr?: string; message?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? error.message ?? "doctor failed" }));
   return `${stdout}${stderr}`.trim();
 }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { access, lstat, open, readFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
-import { managedOcuBinaryPath, OCU_VERSION } from "./ocu.js";
+import { managedOcuBinaryPath, pinnedOcuVersion } from "./ocu.js";
 import { installOcuRuntime } from "./runtime.js";
 import { computerDir } from "./state.js";
 
@@ -11,6 +11,10 @@ type Releases = Readonly<Record<string, ReleaseAssets>>;
 // Legacy version directories did not have install receipts. Recognize only binaries from the
 // checksum-pinned Frely release, never a PATH binary, symlink, or user-selected executable.
 const managedReleases: Releases = {
+  "1.1.7": {
+    "darwin-arm64": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81",
+    "darwin-x64": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81",
+  },
   "0.3.6": {
     "darwin-arm64": "abe51795827df19404de662beb69f5bc6262a1d1fdf35bab99f9978476678a58",
     "darwin-x64": "abe51795827df19404de662beb69f5bc6262a1d1fdf35bab99f9978476678a58",
@@ -43,7 +47,7 @@ export type OcuUpgradeOutcome = "skipped" | "current" | "updated" | "kept_previo
 function managedSettings(options: ManagedUpgradeOptions) {
   return {
     root: resolve(options.binRoot ?? join(computerDir(), "bin")),
-    pinned: options.pinned ?? OCU_VERSION,
+    pinned: options.pinned ?? pinnedOcuVersion(options.platform),
     platform: options.platform ?? process.platform,
     arch: options.arch ?? process.arch,
     override: options.override === undefined ? process.env.FRELY_COMPUTER_BIN : options.override,
@@ -95,7 +99,7 @@ export async function upgradeManagedOcu(options: ManagedUpgradeOptions = {}): Pr
     await attempt.close();
   }
   try {
-    const install = options.install ?? ((binary, signal) => installOcuRuntime({ binaryPath: binary, ...(signal ? { signal } : {}) }));
+    const install = options.install ?? ((binary, signal) => installOcuRuntime({ binaryPath: binary, platform: settings.platform, arch: settings.arch, ...(signal ? { signal } : {}) }));
     await install(target, options.signal);
     if (!await regularUnder(settings.root, target)) return "kept_previous";
     return "updated";
