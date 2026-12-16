@@ -215,11 +215,11 @@ test("the runtime installs on first use, once for concurrent calls, and a failed
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
-async function runtimeFixture(platform: NodeJS.Platform, arch: string) {
+async function runtimeFixture(platform: NodeJS.Platform, arch: string, appExecutable = true) {
   const root = await mkdtemp(join(tmpdir(), "frely-computer-rt-"));
   const pkg = join(root, "package", "dist");
   const cpu = arch === "arm64" ? "arm64" : "amd64";
-  if (platform === "darwin") { await mkdir(join(pkg, "Open Computer Use.app", "Contents", "MacOS"), { recursive: true }); await writeFile(join(pkg, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse"), "mac", { mode: 0o755 }); }
+  if (platform === "darwin") { await mkdir(join(pkg, "Open Computer Use.app", "Contents", "MacOS"), { recursive: true }); await writeFile(join(pkg, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse"), "mac", { mode: appExecutable ? 0o755 : 0o644 }); }
   else if (platform === "win32") { await mkdir(join(pkg, "windows", cpu), { recursive: true }); await writeFile(join(pkg, "windows", cpu, "open-computer-use.exe"), "win"); }
   else { await mkdir(join(pkg, "linux", cpu), { recursive: true }); await writeFile(join(pkg, "linux", cpu, "open-computer-use"), "linux"); }
   await mkdir(join(pkg, "other"), { recursive: true }); await writeFile(join(pkg, "other", "x"), "x");
@@ -243,6 +243,19 @@ test("runtime install verifies the pinned checksum and installs only this platfo
       await installOcuRuntime({ fetchImpl, url: "http://fixture/pkg.tgz", integrity: fixture.integrity, platform, arch, binaryPath });
     } finally { await rm(home, { recursive: true, force: true }); await rm(fixture.root, { recursive: true, force: true }); }
   }
+});
+
+test("on POSIX a macOS bundle without an executable bit is refused before publication", { skip: process.platform === "win32" }, async () => {
+  const fixture = await runtimeFixture("darwin", "arm64", false);
+  const home = await mkdtemp(join(tmpdir(), "frely-computer-mode-"));
+  const binaryPath = join(home, "bin", "0.0.0", "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse");
+  try {
+    await assert.rejects(installOcuRuntime({
+      fetchImpl: async () => new Response(fixture.bytes), url: "https://fixture.invalid/pinned.tgz",
+      integrity: fixture.integrity, platform: "darwin", arch: "arm64", binaryPath,
+    }), (error: unknown) => error instanceof OcuRuntimeError && error.code === "extract_failed");
+    await assert.rejects(access(binaryPath));
+  } finally { await rm(home, { recursive: true, force: true }); await rm(fixture.root, { recursive: true, force: true }); }
 });
 
 test("runtime install refuses a wrong checksum, a failed download and unsupported platforms", async () => {

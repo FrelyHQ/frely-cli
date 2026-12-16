@@ -101,7 +101,10 @@ export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promis
     }
     const binary = plan.kind === "app" ? join(staged, plan.source, "Contents", "MacOS", "OpenComputerUse") : join(staged, plan.source.split("/").pop()!);
     const executable = await lstat(binary).catch(() => null);
-    if (!executable?.isFile() || executable.size === 0 || (plan.kind === "app" && !(executable.mode & 0o111))) {
+    // Windows does not report POSIX execute bits, even when a test extracts a macOS bundle.
+    // A bundle staged on macOS must still have its original executable mode.
+    const missingExecuteBit = plan.kind === "app" && process.platform !== "win32" && executable !== null && !(executable.mode & 0o111);
+    if (!executable?.isFile() || executable.size === 0 || missingExecuteBit) {
       throw new OcuRuntimeError("extract_failed", "The runtime archive does not contain the expected executable.");
     }
     // Version directories are immutable. Another process may have won; never remove an installed runtime.
