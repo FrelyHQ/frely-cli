@@ -15,7 +15,11 @@ export interface GatewayOptions {
   /** Send `Host: localhost:<port>` upstream; dev servers such as Vite refuse unknown host names. */
   readonly rewriteHost?: boolean;
   readonly maxConnections?: number;
+  /** Private preview only: reserve its marker path before forwarding any request. */
+  readonly ownerPreviewMarker?: (nonce: string) => Promise<string | null>;
 }
+
+const OWNER_PREVIEW_PATH = "/.well-known/frely-owner-http-preview";
 
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]);
 const INTERNAL = /^(x-frely-|x-frp-|x-forwarded-(host|proto|port|server))/u;
@@ -57,6 +61,17 @@ export function startGateway(options: GatewayOptions): Promise<{ server: Server;
   const server = createServer((request, response) => {
     const problem = admissible(request, host);
     if (problem) return refuse(response, problem === "method not allowed" ? 405 : 404, "Not found");
+    if (options.ownerPreviewMarker && request.url?.split("?")[0] === OWNER_PREVIEW_PATH) {
+      const nonce = request.headers["x-frely-preview-probe"];
+      if (request.method !== "HEAD" || request.url !== OWNER_PREVIEW_PATH || typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(nonce)) {
+        response.writeHead(404, { "cache-control":"no-store" }); response.end(); return;
+      }
+      void options.ownerPreviewMarker(nonce).then((value)=>{
+        if (response.destroyed) return;
+        response.writeHead(value ? 204 : 503, { "cache-control":"no-store", ...(value ? { "x-frely-preview-attestation":value } : {}) }); response.end();
+      }).catch(()=>{ if (!response.destroyed) { response.writeHead(503,{"cache-control":"no-store"}); response.end(); } });
+      return;
+    }
     const upstream = httpRequest({ host: "127.0.0.1", port: options.targetPort, method: request.method, path: request.url, headers: upstreamHeaders(request.headers, options) }, (reply) => {
       const headers: Record<string, string | string[]> = {};
       for (const [name, value] of Object.entries(reply.headers)) if (value !== undefined && !HOP_BY_HOP.has(name)) headers[name] = value;
@@ -69,7 +84,7 @@ export function startGateway(options: GatewayOptions): Promise<{ server: Server;
   });
   server.on("connect", (_request, socket) => { socket.end("HTTP/1.1 405 Method Not Allowed\r\nconnection: close\r\n\r\n"); });
   server.on("upgrade", (request, socket: Socket, head) => {
-    if (admissible(request, host)) { socket.end("HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n"); return; }
+    if (admissible(request, host) || (options.ownerPreviewMarker && request.url?.split("?")[0] === OWNER_PREVIEW_PATH)) { socket.end("HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n"); return; }
     const upstream = netConnect({ host: "127.0.0.1", port: options.targetPort });
     const close = () => { socket.destroy(); upstream.destroy(); };
     upstream.once("error", () => { if (!socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n"); upstream.destroy(); });

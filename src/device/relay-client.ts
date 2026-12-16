@@ -34,6 +34,8 @@ import { diagnostic, mcpDiagnosticContext, type DiagnosticLog } from "../runtime
 import { RelayMcpSession } from "../runtime/relay-mcp.js";
 import type { LocalMcpHub } from "../runtime/local-mcp.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
+import { OWNER_HTTP_PREVIEW_CAPABILITY, createOwnerPreviewDaemon, ownerPreviewSigner } from "../share/owner-http-preview.js";
+import { loadOrCreateDeviceIdentity } from "./identity.js";
 import type { PortShareHub } from "../share/port-share.js";
 import type { BrowserTakeoverHub } from "./browser-takeover-hub.js";
 import { DESKTOP_TAKEOVER_MAX_LEASE_MS, type DesktopTakeoverHub } from "./desktop-takeover-hub.js";
@@ -216,6 +218,11 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
   diagnostic(log, "relay.started");
   // A machine that is already enrolled starts without the web app; the checks run in the background.
   const device = await storedDevice() ?? await ensureDevice();
+  const previewSigner = options.managedService && !options.session ? ownerPreviewSigner() : null;
+  const previewIdentity = previewSigner ? await loadOrCreateDeviceIdentity(device.relayUrl,device.userId).catch(()=>null) : null;
+  const preview = previewSigner && previewIdentity?.keyThumbprint === device.keyThumbprint
+    ? (signal: AbortSignal) => createOwnerPreviewDaemon({ ownerId:device.userId,deviceId:device.deviceId,identity:previewIdentity,launchSigner:previewSigner,signal })
+    : undefined;
   setObserveIdentity({ device: device.deviceId, deviceKey: device.keyThumbprint, relayUrl: device.relayUrl, userId: device.userId });
   const reporter = connectionReporter(device, options.workspace);
   const maintenance = options.managedService ? new MaintenanceGate() : undefined;
@@ -378,6 +385,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
           undefined,
           {
             key: selectedKey,
+            ...(preview ? { ownerPreview:preview } : {}),
             ...(selectedTransport.address ? { address: selectedTransport.address } : {}),
             ...(handshakeTimeoutFor(transports, selectedKey) !== undefined ? { handshakeTimeoutMs: handshakeTimeoutFor(transports, selectedKey)! } : {}),
             switch: entrySwitch,
@@ -536,6 +544,7 @@ export function nextReconnectDelay(
 }
 
 export interface ServeEntry {
+  ownerPreview?: (connectionSignal: AbortSignal) => ReturnType<typeof createOwnerPreviewDaemon>;
   browserTakeover?: BrowserTakeoverHub;
   desktopTakeover?: DesktopTakeoverHub;
   /** The {@link transportKey} of the address this connection opened. */
@@ -578,7 +587,9 @@ export async function serveConnection(
     const lastClose = closeReported ? undefined : carry.lastClose;
     closeReported = true;
     // relayMigrate: the relay may send `migrate` instead of closing with 1012.
-    return { ...(await reported?.() ?? {}), relayMigrate: true, mcpLease: lease ? lease.state() : null, ...(lastClose ? { lastClose } : {}) };
+    const report = { ...(await reported?.() ?? {}) };
+    delete report.ownerHttpPreview;
+    return { ...report, ...(entry?.ownerPreview ? { ownerHttpPreview:OWNER_HTTP_PREVIEW_CAPABILITY } : {}), relayMigrate: true, mcpLease: lease ? lease.state() : null, ...(lastClose ? { lastClose } : {}) };
   };
   await new Promise<void>((resolve, reject) => {
     const socket = new WebSocket(websocketUrl, DEVICE_RELAY_PROTOCOL, {
@@ -638,6 +649,9 @@ export async function serveConnection(
     let migrationStartedAt = 0;
     const ownInflight = () => { let count = 0; for (const item of inflight.values()) if (item.socket === socket) count++; return count; };
     const takeoverConnection = new AbortController();
+    const ownerPreview = entry?.ownerPreview?.(takeoverConnection.signal);
+    const previewInflight = new Set<string>();
+
     const migrate = (targetKey?: string) => {
       if (migration) return;
       migrationStartedAt = Date.now();
@@ -650,6 +664,7 @@ export async function serveConnection(
           ...(next.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: next.handshakeTimeoutMs } : {}),
           ...(next.address !== undefined ? { address: next.address } : {}),
           ...(entry?.switch ? { switch: entry.switch } : {}),
+          ...(entry?.ownerPreview ? { ownerPreview:entry.ownerPreview } : {}),
           ...(entry?.onMigrateFailed ? { onMigrateFailed: entry.onMigrateFailed } : {}),
         });
       })();
@@ -806,7 +821,7 @@ export async function serveConnection(
       // WebSocket peers may deliver the same JSON envelope as either a text
       // or a binary frame. `rawDataBuffer` normalizes both forms before the
       // protocol validator parses the JSON.
-      void handleFrame(rawDataBuffer(data), socket, carry, session, lease, log, maintenance, capabilities, migrate, active && !takeoverConnection.signal.aborted ? entry?.browserTakeover : undefined, active && !takeoverConnection.signal.aborted ? entry?.desktopTakeover : undefined).catch((error) => { diagnostic(log, "relay.frame_failed", {}, error); finish(error); });
+      void handleFrame(rawDataBuffer(data), socket, carry, session, lease, log, maintenance, capabilities, migrate, active && !takeoverConnection.signal.aborted ? entry?.browserTakeover : undefined, active && !takeoverConnection.signal.aborted ? entry?.desktopTakeover : undefined, active && !takeoverConnection.signal.aborted ? ownerPreview : undefined,previewInflight).catch((error) => { diagnostic(log, "relay.frame_failed", {}, error); finish(error); });
     });
   });
 }
@@ -823,9 +838,23 @@ async function handleFrame(
   onMigrate?: () => void,
   takeover?: BrowserTakeoverHub,
   desktop?: DesktopTakeoverHub,
+  preview?: ReturnType<typeof createOwnerPreviewDaemon>,
+  previewInflight = new Set<string>(),
 ): Promise<void> {
   const { inflight, cancelled } = carry;
   const envelope = decodeDeviceRelayEnvelope(data);
+  if (envelope.type === "owner_preview_result") return;
+  if (envelope.type === "owner_preview_request") {
+    if (!preview || carry.socket !== socket || previewInflight.size >= 4 || previewInflight.has(envelope.id)) return;
+    previewInflight.add(envelope.id);
+    try {
+      const response = await preview.handle(envelope.payload).then(value => ({ ok:true, value }), () => ({ ok:false }));
+      // Do not log or defer on reconnect: this proof belongs only to the exact socket generation.
+      if (carry.socket === socket && socket.readyState === WebSocket.OPEN)
+        await sendAsync(socket,{protocol:DEVICE_RELAY_PROTOCOL,type:"owner_preview_result",id:envelope.id,payload:response}).catch(()=>undefined);
+    } finally { previewInflight.delete(envelope.id); }
+    return;
+  }
   if (envelope.type === "browser_takeover_input") { takeover?.receive({ type: "input", id: envelope.id, input: envelope.input }); return; }
   if (envelope.type === "browser_takeover_stop") { takeover?.receive({ type: "stop", id: envelope.id }); return; }
   if (envelope.type === "browser_takeover_end" || envelope.type === "browser_takeover_frame") return;

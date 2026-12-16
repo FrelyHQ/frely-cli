@@ -41,6 +41,7 @@ import { folderShareUsage, parseShareArguments, probeLoopback, probeTcp, runShar
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
 import { runBackgroundShare, supervisePageShares } from "./share/page-share.js";
 import { accountShareControl } from "./share/control.js";
+import { requestOwnerHttpPreview } from "./share/owner-http-preview-request.js";
 import { accountServiceControl } from "./share/service-control.js";
 import { ensureFrpc } from "./share/frpc.js";
 import { listLocalServices } from "./share/service-state.js";
@@ -851,6 +852,17 @@ async function main(): Promise<void> {
       const port = option(args, "--port");
       if (port === undefined) throw new Error(`Usage: ${shareUsage()}`);
       const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type" || arg === "--port" || all[index - 1] === "--port"));
+      if (rest.includes("--browser-approval")) {
+        if (rest.filter(arg=>arg==="--browser-approval").length!==1) throw new Error("Specify --browser-approval once.");
+        const selection=parseShareArguments([port,...rest.filter(arg=>arg!=="--browser-approval")]);
+        if(selection.background||selection.rewriteHost||selection.folderVisibility!==undefined)
+          throw new Error("Browser approval is owner-only and does not accept --visibility, --rewrite-host or --background.");
+        const result=await requestOwnerHttpPreview({port:selection.port,
+          ...(selection.ttlHours!==undefined?{ttlSeconds:Math.round(selection.ttlHours*3600)}:{})});
+        stdout.write(selection.json?`${JSON.stringify(result)}\n`:
+          `Approve this private port preview in your signed-in browser:\n  ${result.approvalUrl}\nOpen the forwarding link on that page when it is ready.\n`);
+        return;
+      }
       if (rest.includes("--background")) {
         process.exitCode = await runBackgroundShare(parseShareArguments([port, ...rest]), { control: accountShareControl, probe: probeLoopback, installDaemon: async () => { await installDeviceRelayService(); }, write: (text) => { stdout.write(text); } });
         return;

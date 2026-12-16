@@ -149,7 +149,7 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
 }
 
 export function shareUsage(): string {
-  return "frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--background] [--json]";
+  return "frely service share --type http --port <n> [--ttl <hours>] [--visibility self|team|link] [--rewrite-host] [--background] [--json]\n       frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]";
 }
 
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
