@@ -123,7 +123,9 @@ jobs:
 
   publish:
     needs: [verify, standalone, release-assets]
-    runs-on: macos-latest
+    # The cross-platform npm wrapper packs on Linux; native verification/builds stay in their own jobs.
+    # Keep this hosted so npm provenance and any configured trusted publishing still work.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
