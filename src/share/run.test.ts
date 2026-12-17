@@ -45,7 +45,12 @@ function fixture(options: { heartbeat?: () => Promise<ShareHeartbeat>; expiresAt
 test("arguments: a port, hours up to 24, and the flags", () => {
   assert.deepEqual(parseShareArguments(["3000"]), { port: 3000, rewriteHost: false, json: false });
   assert.deepEqual(parseShareArguments(["8080", "--ttl", "2", "--rewrite-host", "--json"]), { port: 8080, ttlHours: 2, rewriteHost: true, json: true });
-  for (const bad of [[], ["0"], ["70000"], ["abc"], ["3000", "4000"], ["3000", "--ttl", "25"], ["3000", "--unknown"], ["3000", "--yes"]]) assert.throws(() => parseShareArguments(bad));
+  // A web page share lasts up to 30 days, like a folder share: hours or days.
+  assert.equal(parseShareArguments(["8080", "--ttl", "25"]).ttlHours, 25);
+  assert.equal(parseShareArguments(["8080", "--ttl=8h"]).ttlHours, 8);
+  assert.equal(parseShareArguments(["8080", "--ttl", "7d"]).ttlHours, 168);
+  assert.equal(parseShareArguments(["8080", "--ttl", "30d"]).ttlHours, 720);
+  for (const bad of [[], ["0"], ["70000"], ["abc"], ["3000", "4000"], ["3000", "--ttl", "721"], ["3000", "--ttl", "31d"], ["3000", "--ttl", "7w"], ["3000", "--ttl", "0"], ["3000", "--unknown"], ["3000", "--yes"]]) assert.throws(() => parseShareArguments(bad));
 });
 
 test("arguments: --visibility chooses who may open a web share, and anything else is refused", () => {
@@ -154,13 +159,14 @@ test("folder visibility argument: self, team or link", async () => {
   assert.throws(() => parseFolderShareArguments(["/x", "--visibility", "everyone"]), /--visibility must be/u);
 });
 
-test("folder arguments: 2d to 7d keep a link for days, 24h and 1d stay one session", async () => {
+test("folder arguments: 2d to 30d keep a link for days, 24h and 1d stay one session", async () => {
   const { parseFolderShareArguments } = await import("./run.js");
+  assert.equal(parseFolderShareArguments(["/x", "--ttl", "30d"]).folderDays, 30);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "7d"]).folderDays, 7);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "2d"]).folderDays, 2);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "24h"]).folderDays, undefined);
   assert.equal(parseFolderShareArguments(["/x", "--ttl", "1d"]).ttlHours, 24);
-  for (const bad of ["8d", "1.5d", "0h", "25h"]) assert.throws(() => parseFolderShareArguments(["/x", "--ttl", bad]));
+  for (const bad of ["31d", "1.5d", "0h", "25h"]) assert.throws(() => parseFolderShareArguments(["/x", "--ttl", bad]));
 });
 
 /** A frpc stand-in that logs the given lines and then, optionally, exits. */

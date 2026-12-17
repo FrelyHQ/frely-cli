@@ -6,7 +6,7 @@ import { probeLoopback, runShare, spawnFrpcProcess, type ShareDeps, type ShareOp
 
 const POLL_MS = 10_000;
 const MIB = 1024 * 1024;
-/** A background preview link lasts 8 hours unless `--ttl` says otherwise (the relay caps it at 24). */
+/** A background preview link lasts 8 hours unless `--ttl` says otherwise (the relay caps it at 30 days). */
 export const BACKGROUND_DEFAULT_TTL_HOURS = 8;
 
 export interface BackgroundShareDeps {
