@@ -29,7 +29,7 @@ type CallResult = { isError?: boolean; content?: unknown; structuredContent?: un
  */
 export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string; folderPath?: string; folderDays?: number; folderVisibility?: FolderVisibility; visibility?: FolderVisibility }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
   const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderPath !== undefined ? { folderPath: input.folderPath } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}), ...(input.visibility !== undefined ? { visibility: input.visibility } : {}) };
-  const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: "shares.create", arguments: arguments_ }) as Promise<CallResult>;
+  const call = (arguments_: Record<string, unknown>) => controller.call("frely_api_call", { tool: "shares.create", arguments: arguments_ }) as Promise<CallResult>;
   let result = await call(args);
   const hint = permissionHint(result);
   if (hint) {
@@ -48,8 +48,8 @@ function shareFailure(result: CallResult): string {
     if (error?.code === "confirmation_required") return "The share was not approved. Run frely service share --type http again and approve it in your browser.";
     if (typeof error?.message === "string") return error.message;
     if (typeof error?.code === "string") return `Frely could not open the share (${error.code}).`;
-  } catch { /* Not a JSON failure. */ }
-  return "Frely could not open the share.";
+  } catch { /* Not a JSON failure: Frely answered in plain text, shown below. */ }
+  return typeof text === "string" && text.trim().length > 0 ? `Frely could not open the share: ${text.trim()}` : "Frely could not open the share.";
 }
 
 export async function accountShareControl(): Promise<ShareControl> {
