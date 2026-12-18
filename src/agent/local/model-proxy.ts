@@ -48,6 +48,12 @@ export interface ModelProxyOptions {
   /** Called once per finished call, for the local record. Never carries a request or response body. */
   onCall?(call: ProxyCall): void;
   fetchFn?: typeof fetch;
+  /** With `tcp`: the loopback port to listen on (0, the default, picks a free one). */
+  port?: number;
+  /** Checked before anything else; a refusal is sent as is and nothing is forwarded. */
+  admit?(request: IncomingMessage): { status: number; message: string } | undefined;
+  /** For an upstream status such as 401 or 402: a message to send instead of the upstream body, keeping the status. */
+  upstreamRefusal?(status: number, upstreamMessage: string | undefined): string | undefined;
 }
 
 export interface ModelProxy {
@@ -81,11 +87,24 @@ function requestedModel(body: Buffer): string | undefined {
   } catch { return undefined; }
 }
 
+/** The error message of a refused upstream call, when its body says one (read only for a status the caller rewrites; at most 64 KiB). */
+async function upstreamMessageOf(result: Response): Promise<string | undefined> {
+  if (result.ok) return undefined;
+  try {
+    const text = (await result.clone().text()).slice(0, 64 * 1024);
+    const value = JSON.parse(text) as { error?: { message?: unknown } | string; message?: unknown };
+    const message = typeof value.error === "string" ? value.error : typeof value.error?.message === "string" ? value.error.message : typeof value.message === "string" ? value.message : undefined;
+    return message?.slice(0, 500);
+  } catch { return undefined; }
+}
+
 export async function startModelProxy(options: ModelProxyOptions): Promise<ModelProxy> {
   const fetchFn = options.fetchFn ?? fetch;
   if (!options.route && (options.upstream === undefined || options.authorization === undefined)) throw new Error("A model proxy needs a route or an upstream with its credential.");
   const fixed: ProxyRoute | undefined = options.route ? undefined : { label: "gateway", url: (path) => new URL(path, new URL(options.upstream!)), authorization: options.authorization! };
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const refused = options.admit?.(request);
+    if (refused) return reply(response, refused.status, refused.message);
     // The sandbox proxy sends an absolute URL; anything else did not come through it.
     let url: URL;
     try { url = new URL(request.url ?? "", options.tcp && request.url?.startsWith("/") ? `http://${MODEL_HOST}` : undefined); } catch { return reply(response, 404, "Unknown host."); }
@@ -116,6 +135,8 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
       finish(502);
       return reply(response, 502, chosen.label === "gateway" ? "Frely could not be reached." : "The model endpoint could not be reached.");
     }
+    const refusal = options.upstreamRefusal && !result.ok ? options.upstreamRefusal(result.status, await upstreamMessageOf(result)) : undefined;
+    if (refusal !== undefined) { finish(result.status); return reply(response, result.status, refusal); }
     const out: Record<string, string> = {};
     for (const name of FORWARD_RESPONSE) { const value = result.headers.get(name); if (value !== null) out[name] = value; }
     response.writeHead(result.status, out);
@@ -127,7 +148,7 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   };
   const server: Server = createServer((request, response) => { handle(request, response).catch(() => reply(response, 500, "The local model proxy failed.")); });
   if (options.tcp) {
-    await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", done); });
+    await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(options.port ?? 0, "127.0.0.1", done); });
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
     return { baseUrl: `http://127.0.0.1:${port}/v1`, close: async () => { await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); }); } };

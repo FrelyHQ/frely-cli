@@ -41,6 +41,9 @@ import { DEFAULT_LOCAL_MODEL_URLS, probeLocalEndpoints } from "./provider/local.
 import { folderShareUsage, parseShareArguments, probeLoopback, probeTcp, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
 import { runBackgroundShare, supervisePageShares } from "./share/page-share.js";
+import { runModelCommand } from "./model-endpoint/command.js";
+import { superviseModelEndpoints } from "./model-endpoint/serve.js";
+import { gatewayOrigin } from "./agent/local/confine.js";
 import { accountShareControl } from "./share/control.js";
 import { requestOwnerHttpPreview } from "./share/owner-http-preview-request.js";
 import { accountServiceControl } from "./share/service-control.js";
@@ -304,6 +307,18 @@ async function main(): Promise<void> {
     const value = await runNetwork(args);
     if (args.includes("--json")) stdout.write(`${JSON.stringify(value)}\n`);
     else stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+    return;
+  }
+
+  if (command === "model") {
+    process.exitCode = await runModelCommand(args.slice(1), {
+      out: (text) => { stdout.write(text); },
+      call: (name, input) => callCloudToolAwaiting(name, input),
+      origin: async () => gatewayOrigin(await currentInstance()),
+      ensureDaemon: async () => { if (!(await serviceStatus()).active) await installDeviceRelayService(); },
+      portInUse: probeLoopback,
+      daemonActive: async () => (await serviceStatus()).active,
+    });
     return;
   }
 
@@ -1068,6 +1083,8 @@ async function main(): Promise<void> {
     const services = superviseServices({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Services stopped: ${error instanceof Error ? error.message : String(error)}`));
     // Web-page shares approved with `frely service share --type http --background`: frpc runs here, outside the command sandbox, until the link expires.
     const pageShares = supervisePageShares({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Page shares stopped: ${error instanceof Error ? error.message : String(error)}`));
+    // Model endpoints authorized with `frely model serve`: each listens on 127.0.0.1 and adds its own key, until `frely model stop`.
+    const modelEndpoints = superviseModelEndpoints({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Model endpoints stopped: ${error instanceof Error ? error.message : String(error)}`));
     // Scheduled tasks (`frely task local add --cron`): the clock lives here; each run is a detached worker that does not depend on this connection.
     const taskShares = providerOnly ? Promise.resolve() : superviseTaskShares({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Shared tasks stopped: ${error instanceof Error ? error.message : String(error)}`));
     const tasks = providerOnly ? Promise.resolve() : superviseTasks({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Tasks stopped: ${error instanceof Error ? error.message : String(error)}`));
@@ -1101,6 +1118,7 @@ async function main(): Promise<void> {
       const cleanup = (async () => {
         await services;
         await pageShares;
+        await modelEndpoints;
         await tasks;
         await reminders;
         await taskShares;
