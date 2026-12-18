@@ -43,5 +43,15 @@ test("a denied approval creates nothing", async () => {
 
 test("a failure Frely answers in plain text is shown, not hidden behind a generic message", async () => {
   const controller = { async call() { return { isError: true, content: [{ type: "text", text: "Unknown tool: frely_call" }] }; } };
-  await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), /Frely could not open the share: Unknown tool: frely_call/u);
+  await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), (error: Error) => error.message === "Frely could not open the share (no error code): Unknown tool: frely_call");
+});
+
+test("a JSON failure shows both Frely's error code and its reason", async () => {
+  const controller = { async call() { return failure({ code: "relay_allowance_exhausted", message: "This week's relay allowance is used up." }); } };
+  await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), (error: Error) => error.message === "Frely could not open the share (relay_allowance_exhausted): This week's relay allowance is used up.");
+});
+
+test("a failure with only a code still says that Frely gave no reason", async () => {
+  const controller = { async call() { return failure({ code: "device_offline" }); } };
+  await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), (error: Error) => error.message === "Frely could not open the share (device_offline): Frely gave no reason.");
 });
