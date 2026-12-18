@@ -1,6 +1,6 @@
 # frely-cli 本地免 key 调用大模型：方案
 
-状态：方案，等待决策，不含代码。2026-12-18。
+状态：决策已定（2026-12-18，wyatt）：D4 本地令牌可选、默认不设；D7 默认一台设备一个授权，可以另建多个；其余按推荐。
 
 ## 目标
 
@@ -14,7 +14,7 @@
 
 | 能力 / 模块 | 现状 | 处理 |
 | --- | --- | --- |
-| 本地模型代理 `src/agent/local/model-proxy.ts` | 只放行模型端点（chat/completions、responses、embeddings、messages、count_tokens、models），丢掉应用带来的认证头，出口时加真实 key；已支持 loopback TCP | 复用；扩展 Host / Origin 校验（D4）和到期提示（D5） |
+| 本地模型代理 `src/agent/local/model-proxy.ts` | 只放行模型端点（chat/completions、responses、embeddings、messages、count_tokens、models），丢掉应用带来的认证头，出口时加真实 key；已支持 loopback TCP | 复用；扩展 Host / Origin 校验、可选本地令牌（D4）和到期提示（D5） |
 | 网关路由 `src/task/model-route.ts` 的 `gatewayRoute` | 指向 Frely 网关，带并发槽 | 复用 |
 | 本机 Provider 路由（同文件 `localRoute`） | 本机模型直连，不经网关 | 视 D6 |
 | 安全存储 `credential-store` / `readApiKey` | 按网关 origin 存 key | 复用存储层；新开独立条目，不和 `frely agent key` 混用 |
@@ -48,12 +48,12 @@
 - 方案 A（推荐）：放进后台服务常驻，固定端口（默认 `127.0.0.1:4141`，可改），关终端不中断；`frely model stop` 停止并吊销 key。应用的 base URL 长期不变。代价是后台服务多一项状态管理。
 - 方案 B：前台命令，Ctrl-C 即停。实现最少，生命周期一目了然；但关终端或重启后要重新运行（不需重新授权，key 未到期时仍在安全存储里）。
 
-### D4 本机其它进程能否调用（推荐：不设本地令牌，加 Host / Origin 校验）
+### D4 本机其它进程能否调用（已定：本地令牌可选，默认不设；Host / Origin 校验始终开启）
 
 只监听 127.0.0.1；拒绝带浏览器 `Origin` 的请求，拒绝 `Host` 不是 `127.0.0.1` / `localhost` 的请求（防网页通过 DNS rebinding 偷用）；应用随便填一个占位 key（SDK 要求非空）。
 
-- 同意：真正免 key。风险是本机任意进程（包括恶意依赖包）能在授权期内花到上限为止，这由 D1、D2 的时长和上限兜底。
-- 不同意（每个应用配一个本地访问令牌）：多一层保护，但又回到"给应用配 key"，只是这把 key 出了本机无效。
+- 默认（不设令牌）：真正免 key。风险是本机任意进程（包括恶意依赖包）能在授权期内花到上限为止，这由 D1、D2 的时长和上限兜底。
+- 可选 `--local-token`：serve 时生成一个随机本地令牌（只在本机有效，存安全存储，`frely model status` 可查看），代理只接受带这个令牌的请求。多一层保护，代价是应用要配这个令牌。
 
 ### D5 到期、花完、停止（定下即可，不是分叉）
 
@@ -64,18 +64,18 @@
 - 同意不带：只走 Frely 网关，所有调用都计入这把 key 的上限和用量，"授权 = 时长 + 上限"的语义清楚。
 - 不同意（带上）：复用 `localRoute`，本机模型免费直连；但这部分不受上限约束、也不进 key 用量。
 
-### D7 一台电脑一个授权，还是每个应用一个（推荐第一版一台电脑一个）
+### D7 一台电脑一个授权，还是每个应用一个（已定：默认一台设备一个，可以另建多个）
 
-- 同意：一个端口、一把 key，最简单；多个应用共用一个上限，用量不分应用。
-- 不同意（`--name <应用>` 各开端口、各签一把 key）：每个应用独立上限和用量，端口和 key 管理变多。以后可加，不影响第一版命令。
+- 默认：不带 `--name` 时是这台设备的默认授权，一个端口（4141）、一把 key，多个应用共用一个上限。
+- 另建：`frely model serve --name <名称>` 再建一个授权，各签一把 key、各开一个端口（默认从 4142 起找空闲端口，可用 `--port` 指定），独立上限和用量。`status` 列出全部，`stop [--name <名称>]` 停一个，`stop --all` 全停。
 
-## 第一版范围（按推荐决策）
+## 第一版范围（按已定决策）
 
-- CLI：`frely model serve [--hours N | --until <时间>] [--limit <USD>] [--period <USD>/<时长>] [--port N]`、`frely model status`、`frely model stop`。`serve` 成功后输出：
+- CLI：`frely model serve [--name <名称>] [--hours N | --until <时间>] [--limit <USD>] [--period <USD>/<时长>] [--port N] [--local-token]`、`frely model status`、`frely model stop [--name <名称> | --all]`。默认授权 `serve` 成功后输出：
   - `OPENAI_BASE_URL=http://127.0.0.1:4141/v1`
   - `ANTHROPIC_BASE_URL=http://127.0.0.1:4141`
 - 服务端（friday-relay）：只做 D2 的 `keys.create` 入参扩展和审批摘要。
-- 测试：沿用代理已有测试；新增"未批准不开端口""到期 401 透传""Origin / Host 拒绝""stop 后 key 吊销"。
+- 测试：沿用代理已有测试；新增"未批准不开端口""到期 401 透传""Origin / Host 拒绝""本地令牌开启时无令牌拒绝""多个授权各自端口和 key""stop 后 key 吊销"。
 
 ## 其他路径简述
 
