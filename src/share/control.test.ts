@@ -22,7 +22,7 @@ test("the first call asks for the owner's approval, the share is created once af
   const written: string[] = [];
   const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, (text) => { written.push(text); });
   assert.equal(result.id, grant.id);
-  assert.deepEqual(calls.map((call) => call.name), ["frely_call", "permission_status", "frely_call"]);
+  assert.deepEqual(calls.map((call) => call.name), ["frely_api_call", "permission_status", "frely_api_call"]);
   assert.deepEqual(calls[0]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 } });
   assert.deepEqual(calls[2]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600, approvalCode: "CDEFGHJK" } });
   assert.match(written.join(""), /https:\/\/frely\.cloud\/device\?g=CDEFGHJK/u);
@@ -39,4 +39,9 @@ test("a denied approval creates nothing", async () => {
   };
   await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), /not approved/u);
   assert.equal(created, 1);
+});
+
+test("a failure Frely answers in plain text is shown, not hidden behind a generic message", async () => {
+  const controller = { async call() { return { isError: true, content: [{ type: "text", text: "Unknown tool: frely_call" }] }; } };
+  await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), /Frely could not open the share: Unknown tool: frely_call/u);
 });
