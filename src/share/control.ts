@@ -41,15 +41,23 @@ export async function createShareViaApproval(controller: Pick<Controller, "call"
   return parseShareGrant(result.structuredContent ?? (typeof text === "string" ? JSON.parse(text) : null));
 }
 
+/** Every share failure names Frely's error code and its reason, so the owner can tell what went wrong. */
 function shareFailure(result: CallResult): string {
   const text = Array.isArray(result.content) ? (result.content as Array<{ type?: unknown; text?: unknown }>).find((part) => part.type === "text")?.text : undefined;
+  let code: string | undefined, reason: string | undefined;
   try {
     const error = (JSON.parse(String(text)) as { error?: { code?: unknown; message?: unknown } }).error;
-    if (error?.code === "confirmation_required") return "The share was not approved. Run frely service share --type http again and approve it in your browser.";
-    if (typeof error?.message === "string") return error.message;
-    if (typeof error?.code === "string") return `Frely could not open the share (${error.code}).`;
-  } catch { /* Not a JSON failure: Frely answered in plain text, shown below. */ }
-  return typeof text === "string" && text.trim().length > 0 ? `Frely could not open the share: ${text.trim()}` : "Frely could not open the share.";
+    if (typeof error?.code === "string") code = error.code;
+    if (typeof error?.message === "string" && error.message.trim().length > 0) reason = error.message.trim();
+  } catch { /* Not a JSON failure: Frely answered in plain text. */ }
+  if (code === undefined && reason === undefined && typeof text === "string" && text.trim().length > 0) reason = text.trim();
+  if (code === "confirmation_required") return "The share was not approved (confirmation_required). Run frely service share --type http again and approve it in your browser.";
+  return describeFailure("Frely could not open the share", code, reason);
+}
+
+/** "<what> (<code>): <reason>", leaving out what Frely did not send. */
+export function describeFailure(what: string, code: string | undefined, reason: string | undefined): string {
+  return `${what} (${code ?? "no error code"}): ${reason ?? "Frely gave no reason."}`;
 }
 
 export async function accountShareControl(): Promise<ShareControl> {
@@ -95,5 +103,6 @@ async function relayFetch(relayUrl: string, credential: AuthCredential, path: st
 function publicError(payload: unknown, status: number): string {
   const root = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
   const error = root.error && typeof root.error === "object" && !Array.isArray(root.error) ? root.error as Record<string, unknown> : root;
-  return typeof error.message === "string" ? error.message : `Frely share request failed with HTTP ${status}.`;
+  const code = typeof error.code === "string" ? `HTTP ${status}, ${error.code}` : `HTTP ${status}`;
+  return describeFailure("Frely share request failed", code, typeof error.message === "string" && error.message.trim().length > 0 ? error.message.trim() : undefined);
 }
