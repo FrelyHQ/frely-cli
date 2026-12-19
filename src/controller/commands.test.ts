@@ -11,9 +11,9 @@ import { EXIT } from "./client.js";
 
 const text = (value: unknown, extra: Partial<ToolResult> = {}): ToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...extra });
 
-async function run(args: string[], reply: (name: string, input: Record<string, unknown>) => ToolResult) {
+async function run(args: string[], reply: (name: string, input: Record<string, unknown>) => ToolResult, supportsPairing = true) {
   const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
-  const fake: Controller = { instructions: () => "Call list_devices first.", tools: async () => [{ name: "process", description: "Run things" }, { name: "read", annotations: { readOnlyHint: true } }], call: async (name, input) => { calls.push({ name, input }); return reply(name, input); }, close: async () => undefined };
+  const fake: Controller = { instructions: () => "Call list_devices first.", tools: async () => [{ name: "process", description: "Run things" }, { name: "read", annotations: { readOnlyHint: true } }, { name: "list_devices", inputSchema: { properties: supportsPairing ? { prefillPairing: {} } : {} } }], call: async (name, input) => { calls.push({ name, input }); return reply(name, input); }, close: async () => undefined };
   const restore = useControllerOpener(async () => fake);
   let out = "", err = "";
   try {
@@ -27,6 +27,24 @@ test("devices prints a table", async () => {
   assert.equal(result.code, EXIT.ok);
   assert.match(result.out, /box\tonline\tactive\t\/home\/a/u);
   assert.match(result.out, /old\toffline\tnone\t-/u);
+});
+
+test("device add uses token-free setup unless a pending prefill is explicitly requested", async () => {
+  const reply = () => text({ devices: [], setup: "Approve in Frely", setupCommands: [{ label: "macOS", command: "frely link on" }] });
+  const normal = await run(["devices", "--add"], reply);
+  assert.deepEqual(normal.calls[0], { name: "list_devices", input: { addDevice: true } });
+  assert.match(normal.out, /Approve in Frely/u);
+  assert.match(normal.out, /frely link on/u);
+  const optedIn = await run(["devices", "--add", "--prefill"], reply);
+  assert.deepEqual(optedIn.calls[0], { name: "list_devices", input: { addDevice: true, prefillPairing: true } });
+  assert.equal((await run(["devices", "--prefill"], reply)).code, EXIT.cli);
+  const legacy = await run(["devices", "--add"], () => text({ devices: [] }), false);
+  assert.deepEqual(legacy.calls[0], { name: "list_devices", input: {} });
+  assert.match(legacy.out, /frely link on/u);
+  const legacyPrefill = await run(["devices", "--add", "--prefill"], reply, false);
+  assert.equal(legacyPrefill.code, EXIT.tool);
+  assert.deepEqual(legacyPrefill.calls, []);
+
 });
 
 test("run sends the command and ends with 2 when the remote command failed", async () => {

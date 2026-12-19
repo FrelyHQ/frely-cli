@@ -22,7 +22,7 @@ test("the first call asks for the owner's approval, the share is created once af
   const written: string[] = [];
   const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, (text) => { written.push(text); });
   assert.equal(result.id, grant.id);
-  assert.deepEqual(calls.map((call) => call.name), ["frely_call", "permission_status", "frely_call"]);
+  assert.deepEqual(calls.map((call) => call.name), ["frely_api_call", "permission_status", "frely_api_call"]);
   assert.deepEqual(calls[0]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 } });
   assert.deepEqual(calls[2]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600, approvalCode: "CDEFGHJK" } });
   assert.match(written.join(""), /https:\/\/frely\.cloud\/device\?g=CDEFGHJK/u);
@@ -74,7 +74,7 @@ test("a resumed approval code waits first, then repeats shares.create with the c
   };
   const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), label: "127.0.0.1:3000", approvalCode: "CDEFGHJK" }, () => undefined);
   assert.equal(result.id, grant.id);
-  assert.deepEqual(calls.map((call) => call.name), ["permission_status", "frely_call"]);
+  assert.deepEqual(calls.map((call) => call.name), ["permission_status", "frely_api_call"]);
   assert.deepEqual(calls[1]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), label: "127.0.0.1:3000", approvalCode: "CDEFGHJK" } });
 });
 
@@ -91,4 +91,9 @@ test("a denied or expired approval is a structured ShareApprovalError", async ()
       (error: unknown) => error instanceof ShareApprovalError && error.status === status,
     );
   }
+});
+
+test("a failure Frely answers in plain text is shown, not hidden behind a generic message", async () => {
+  const controller = { async call() { return { isError: true, content: [{ type: "text", text: "Unknown tool: frely_call" }] }; } };
+  await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), /Frely could not open the share: Unknown tool: frely_call/u);
 });

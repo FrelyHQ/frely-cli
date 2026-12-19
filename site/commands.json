@@ -13,6 +13,6 @@
   "codexConnect": "codex mcp add frelymcp --url \"https://mcp.frely.cloud/mcp\"",
   "installOnlyUnix": "curl -fsSL https://frely.cloud/install.sh | sh",
   "installOnlyWindows": "curl.exe -fsSLo \"$env:TEMP\\frely-install.ps1\" https://frely.cloud/install.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:TEMP\\frely-install.ps1\"",
-  "login": "frely login --email <you@example.com>",
+  "login": "frely login",
   "skillInstall": "frely agent setup"
 }
