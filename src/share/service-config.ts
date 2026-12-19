@@ -22,8 +22,8 @@ export interface ServiceGrant {
 
 export type ServiceType = "mcp" | "a2a";
 
-/** A registered service as `register` and `list` return it. The local port is never part of it. */
-export interface ServiceShareRecord { readonly id: string; readonly deviceId: string; readonly type: ServiceType; readonly label: string; readonly createdAt: string }
+/** A registered service as `register` and `list` return it. The local port is never part of it, except that `services.register` echoes the approved `url` back once; it is checked against the proposal and never stored. */
+export interface ServiceShareRecord { readonly id: string; readonly deviceId: string; readonly type: ServiceType; readonly label: string; readonly createdAt: string; readonly url?: string }
 
 const HOST = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]{2,45}\])$/u;
 const SECRET = /^[A-Za-z0-9_-]{20,128}$/u;
@@ -55,15 +55,22 @@ export function parseServiceGrant(value: unknown): ServiceGrant {
   };
 }
 
-/** Checks a `register` / `list` row. */
+/** Checks a `register` / `list` row. The account route names the id `id`; `services.register` names it `serviceShareId` (and echoes the approved `url`). Both are read, and if both ids are present they must agree. */
 export function parseServiceRecord(value: unknown): ServiceShareRecord {
   const fail = (): never => { throw new Error("Frely returned an invalid service."); };
   if (!value || typeof value !== "object" || Array.isArray(value)) return fail();
   const row = value as Record<string, unknown>;
-  if (typeof row.id !== "string" || !SERVICE_SHARE_ID.test(row.id) || typeof row.deviceId !== "string" || row.deviceId.length > 64) return fail();
+  if (row.serviceShareId !== undefined && row.id !== undefined && row.serviceShareId !== row.id) return fail();
+  const id = row.serviceShareId ?? row.id;
+  if (typeof id !== "string" || !SERVICE_SHARE_ID.test(id) || typeof row.deviceId !== "string" || !row.deviceId || row.deviceId.length > 64) return fail();
   if (row.type !== "mcp" && row.type !== "a2a") return fail();
   if (typeof row.label !== "string" || row.label.length < 1 || row.label.length > 60) return fail();
-  return { id: row.id, deviceId: row.deviceId, type: row.type, label: row.label, createdAt: typeof row.createdAt === "string" ? row.createdAt : "" };
+  if (row.url !== undefined && (typeof row.url !== "string" || !row.url || row.url.length > 2048)) return fail();
+  return {
+    id, deviceId: row.deviceId, type: row.type, label: row.label,
+    createdAt: typeof row.createdAt === "string" ? row.createdAt : "",
+    ...(typeof row.url === "string" ? { url: row.url } : {}),
+  };
 }
 
 /**

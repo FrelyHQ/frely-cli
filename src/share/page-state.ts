@@ -201,6 +201,42 @@ export async function completePendingPageShare(id: string, share: PageShare): Pr
   });
 }
 
+/** The outcome of landing an owner-confirmed grant directly (see `landPageShare`). */
+export type LandPageShareResult =
+  | { readonly outcome: "landed" }
+  | { readonly outcome: "existing-active"; readonly share: PageShare; readonly sameGrant: boolean };
+
+/**
+ * Lands an http/folder share whose grant the relay already minted after the owner's web confirmation, in a single write. A grant this
+ * device already holds (a claim retry) and an active share with the same target and parameters both answer with the existing share, so
+ * the caller revokes the duplicate grant instead of connecting a second one. A pending share for the same target is cancelled as a
+ * tombstone, so its own approval, if it lands later, revokes itself instead of going live beside this one; a denied/expired/failed
+ * record for the same target is dropped, as the share it described is now active.
+ */
+export async function landPageShare(share: PageShare): Promise<LandPageShareResult> {
+  return mutate<LandPageShareResult>((state) => {
+    const now = Date.now();
+    const same = state.shares.find((candidate) => candidate.grant.id === share.grant.id && Date.parse(candidate.grant.expiresAt) > now);
+    if (same) return { state, result: { outcome: "existing-active", share: same, sameGrant: true }, write: false };
+    const active = share.dedupKey
+      ? state.shares.find((candidate) => candidate.dedupKey === share.dedupKey && Date.parse(candidate.grant.expiresAt) > now)
+      : undefined;
+    if (active) return { state, result: { outcome: "existing-active", share: active, sameGrant: false }, write: false };
+    return {
+      state: {
+        version: 1,
+        shares: [...state.shares.filter((candidate) => candidate.grant.id !== share.grant.id), share],
+        pending: state.pending.flatMap((pending) => {
+          if (pending.dedupKey !== share.dedupKey) return [pending];
+          if (pending.status === "pending_approval") return [{ ...pending, status: "cancelled" as const, updatedAt: new Date().toISOString() }];
+          return pending.status === "cancelled" ? [pending] : [];
+        }),
+      },
+      result: { outcome: "landed" }, write: true,
+    };
+  });
+}
+
 /**
  * Removes a pending share that is still waiting, once its outcome has landed elsewhere (an MCP/A2A registration saved as a local service).
  * False when it was stopped (or vanished) while the owner approved: the caller then undoes what landed and nothing goes live.
@@ -257,7 +293,7 @@ async function readState(): Promise<State> {
         ...(typeof row.root === "string" && row.root ? { root: row.root } : {}),
         ...(typeof row.label === "string" && row.label ? { label: row.label } : {}),
         ...(isShareOrigin(row.origin) ? { origin: row.origin } : {}),
-        ...(row.visibility === "self" || row.visibility === "team" || row.visibility === "link" ? { visibility: row.visibility } : {}),
+        ...(row.visibility === "self" || row.visibility === "team" || row.visibility === "link" || row.visibility === "users" ? { visibility: row.visibility } : {}),
         ...(typeof row.dedupKey === "string" && row.dedupKey ? { dedupKey: row.dedupKey } : {}),
         ...(typeof row.createdAt === "string" && row.createdAt ? { createdAt: row.createdAt } : {}),
         ...(typeof row.lastError === "string" && row.lastError ? { lastError: row.lastError.slice(0, 500) } : {}),
@@ -290,7 +326,7 @@ function parsePending(entry: unknown): PendingPageShare | undefined {
   return {
     id: row.id, kind: row.kind, status: row.status, dedupKey: row.dedupKey,
     origin: isShareOrigin(row.origin) ? row.origin : "agent",
-    visibility: row.visibility === "team" || row.visibility === "link" ? row.visibility : "self",
+    visibility: row.visibility === "team" || row.visibility === "link" || row.visibility === "users" ? row.visibility : "self",
     ...(port !== undefined ? { port } : {}),
     ...(service ? { host: row.host as string, ...(row.protocol === "https" ? { protocol: "https" as const } : {}) } : {}),
     ...(typeof row.root === "string" && row.root ? { root: row.root } : {}),

@@ -15,16 +15,27 @@ import { listLocalServices, saveLocalService } from "./service-state.js";
 
 const signal = new AbortController().signal;
 const proof = (action: string, type: string, url: string) => ({ [PORT_SHARE_META_KEY]: { approvalId: "psh_1", action, type, url } });
+/** A proof in the relay's own shape: `{ approvalId, action, type?, url? | port? | path? | id? }`. */
+const proofWith = (fields: Record<string, unknown>) => ({ [PORT_SHARE_META_KEY]: { approvalId: "psh_1", ...fields } });
 
 function grantFor(n: number, folder = false): ShareGrant {
   const id = `frps_${n.toString(16).padStart(24, "0")}`;
   const subdomain = `s${n.toString(16).padStart(14, "0")}`;
+  const expiresAt = new Date(Date.now() + 3600_000).toISOString();
   return {
-    id, url: `https://${subdomain}.share.example.test/`, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    id, url: `https://${subdomain}.share.example.test/`, expiresAt,
     node: "n", bandwidthBytesPerSecond: 1048576, remainingBytes: 5 * 1048576,
-    ...(folder ? { folder: { code: "AbC123xYz9", url: "https://frely.cloud/f/AbC123xYz9", visibility: "team" } } : { share: { visibility: "team" } }),
+    ...(folder
+      ? { folder: { code: "AbC123xYz9", url: "https://frely.cloud/f/AbC123xYz9", visibility: "team", expiresAt } }
+      : { share: { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "team", expiresAt } }),
     frpc: { serverAddr: "frps.example.com", serverPort: 7000, user: id, token: `frs_${"T".repeat(43)}`, proxyName: "share", subdomain },
   };
+}
+
+/** The grant as the relay's claim path hands it to the device: the `shares.create` result, a frps session plus `share{code,url,visibility,expiresAt}` for http and folder alike. */
+function relayGrantFor(n: number): Record<string, unknown> {
+  const grant = grantFor(n);
+  return { ...grant, share: { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "team", expiresAt: grant.expiresAt } };
 }
 
 type Mode = "approve" | "deny" | "expire" | "direct" | "hold";
@@ -67,7 +78,8 @@ class FakeAgentRegister implements AgentServiceRegisterControl {
   async register(input: AgentServiceRegisterInput) {
     this.calls.push(input);
     const n = ++this.counter;
-    const record = { id: `svcs_${n.toString(16).padStart(24, "0")}`, deviceId: "dev", type: input.type, label: input.label, createdAt: new Date().toISOString() };
+    // The relay's record: `serviceShareId`, with the approved url echoed back once.
+    const record = { id: `svcs_${n.toString(16).padStart(24, "0")}`, deviceId: "dev", type: input.type, label: input.label, url: `${input.url}/`, createdAt: new Date().toISOString() };
     if (input.approvalCode) {
       if (this.mode === "deny") throw new ShareApprovalError("denied", "The service registration was not approved (denied).");
       return record;
@@ -143,6 +155,9 @@ async function listRows(f: Fixture, type?: string): Promise<Row[]> {
   const result = await f.hub.handle({ action: "list", ...(type ? { type } : {}) }, undefined, signal) as { shares: Row[] };
   return result.shares;
 }
+async function ownerList(f: Fixture, type?: string): Promise<{ shares: Row[]; pending: Row[] }> {
+  return await f.hub.handle({ action: "list", ...(type ? { type } : {}) }, proofWith({ action: "list" }), signal) as { shares: Row[]; pending: Row[] };
+}
 async function waitFor(check: () => Promise<boolean>, what: string): Promise<void> {
   for (let waited = 0; waited < 10_000; waited += 25) {
     if (await check()) return;
@@ -151,10 +166,11 @@ async function waitFor(check: () => Promise<boolean>, what: string): Promise<voi
   assert.fail(`timed out waiting for ${what}`);
 }
 
-test("services.register protocol: exact target/type/label, confirmation, repeat with the code; denied registers nothing", async () => {
+test("services.register protocol: exact url/type/label, confirmation, repeat with the code, serviceShareId; denied registers nothing", async () => {
   const failure = (error: object) => ({ isError: true, content: [{ type: "text", text: JSON.stringify({ error }) }] });
   const needsApproval = failure({ code: "confirmation_required", approvalCode: "JKLMNPQR", url: "https://frely.cloud/device?g=JKLMNPQR", expiresAt: new Date(Date.now() + 60_000).toISOString(), summary: "Register MCP service docs-mcp at http://127.0.0.1:8123" });
-  const record = { id: `svcs_${"ab".repeat(12)}`, deviceId: "drd_x", type: "mcp", label: "docs-mcp", createdAt: "2026-12-20T00:00:00.000Z" };
+  // The relay's return: `serviceShareId` (not `id`), with the approved url echoed back.
+  const record = { serviceShareId: `svcs_${"ab".repeat(12)}`, deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123", createdAt: "2026-12-20T00:00:00.000Z" };
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const controller = {
     async call(name: string, args: Record<string, unknown>) {
@@ -165,14 +181,27 @@ test("services.register protocol: exact target/type/label, confirmation, repeat 
   };
   const approvals: unknown[] = [];
   const result = await registerServiceViaApproval(controller, {
-    deviceId: "drd_x", type: "mcp", label: "docs-mcp", target: "http://127.0.0.1:8123",
+    deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123",
     onApproval: (info) => { approvals.push(info); },
   });
-  assert.deepEqual(result, record);
+  assert.deepEqual(result, {
+    id: record.serviceShareId, deviceId: "drd_x", type: "mcp", label: "docs-mcp",
+    url: "http://127.0.0.1:8123", createdAt: "2026-12-20T00:00:00.000Z",
+  });
   assert.deepEqual(calls.map((call) => call.name), ["frely_api_call", "permission_status", "frely_api_call"]);
-  assert.deepEqual(calls[0]!.args, { tool: "services.register", arguments: { deviceId: "drd_x", type: "mcp", label: "docs-mcp", target: "http://127.0.0.1:8123" } });
-  assert.deepEqual(calls[2]!.args, { tool: "services.register", arguments: { deviceId: "drd_x", type: "mcp", label: "docs-mcp", target: "http://127.0.0.1:8123", approvalCode: "JKLMNPQR" } });
+  assert.deepEqual(calls[0]!.args, { tool: "services.register", arguments: { deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123" } });
+  assert.deepEqual(calls[2]!.args, { tool: "services.register", arguments: { deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123", approvalCode: "JKLMNPQR" } });
   assert.equal(approvals.length, 1);
+  // A record that names the id `id` instead (the account route's shape) is read the same way.
+  const legacy = {
+    async call(name: string) {
+      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      return { structuredContent: { id: record.serviceShareId, deviceId: "drd_x", type: "mcp", label: "docs-mcp", createdAt: record.createdAt }, content: [] };
+    },
+  };
+  assert.equal((await registerServiceViaApproval(legacy, {
+    deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123", approvalCode: "JKLMNPQR",
+  })).id, record.serviceShareId);
 
   let registers = 0;
   const denying = {
@@ -183,7 +212,7 @@ test("services.register protocol: exact target/type/label, confirmation, repeat 
     },
   };
   await assert.rejects(
-    registerServiceViaApproval(denying, { deviceId: "drd_x", type: "a2a", label: "agent", target: "http://127.0.0.1:9000" }),
+    registerServiceViaApproval(denying, { deviceId: "drd_x", type: "a2a", label: "agent", url: "http://127.0.0.1:9000" }),
     (error: unknown) => error instanceof ShareApprovalError && error.status === "denied",
   );
   assert.equal(registers, 1, "the registration is never repeated after a denial");
@@ -206,8 +235,8 @@ test("agent mcp share: pending_approval with the link, dedup, active after appro
   // The approval request carries the exact target, type and label, and never the bearer register route.
   assert.equal(f.agentRegister.calls.length, 1);
   assert.deepEqual(
-    { type: f.agentRegister.calls[0]!.type, label: f.agentRegister.calls[0]!.label, target: f.agentRegister.calls[0]!.target },
-    { type: "mcp", label: "docs-mcp", target: "http://127.0.0.1:8123" },
+    { type: f.agentRegister.calls[0]!.type, label: f.agentRegister.calls[0]!.label, url: f.agentRegister.calls[0]!.url },
+    { type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123" },
   );
   assert.deepEqual(f.bearerRegisters, []);
   // Same target and label: the existing pending share, no second approval.
@@ -227,6 +256,10 @@ test("agent mcp share: pending_approval with the link, dedup, active after appro
   assert.ok(typeof rows[0]!.createdAt === "string");
   assert.deepEqual((await listLocalServices()).map((s) => [s.type, s.label, s.port, s.background, s.origin]),
     [["mcp", "docs-mcp", 8123, true, "agent"]]);
+  // The landed record is keyed by the registration's serviceShareId and kept connected in the background, the same landing as an
+  // owner registration: the daemon opens its services session (stcp) from exactly this record.
+  assert.match(rows[0]!.id as string, /^svcs_[0-9a-f]{24}$/u);
+  assert.equal((await listLocalServices())[0]!.serviceShareId, rows[0]!.id);
   // Dedup against the active service too.
   const activeAgain = await f.hub.handle({ action: "share", type: "mcp", url: "http://127.0.0.1:8123", label: "docs-mcp" }, undefined, signal) as Row;
   assert.equal(activeAgain.id, rows[0]!.id);
@@ -250,7 +283,7 @@ test("agent mcp/a2a: non-loopback refused unread, dead port asks for no approval
   const active = await f.hub.handle({ action: "share", type: "a2a", url: "https://127.0.0.1:9443", label: "local-agent" }, undefined, signal) as Row;
   assert.equal(active.status, "active");
   assert.equal(active.target, "https://127.0.0.1:9443");
-  assert.equal(f.agentRegister.calls[0]!.target, "https://127.0.0.1:9443");
+  assert.equal(f.agentRegister.calls[0]!.url, "https://127.0.0.1:9443");
   assert.deepEqual((await listLocalServices()).map((s) => [s.host, s.port, s.protocol]), [[undefined, 9443, "https"]]);
 }));
 
@@ -294,7 +327,7 @@ test("a pending agent registration persisted before a restart resumes from its a
   await f.hub.resumePending(signal);
   assert.equal(f.agentRegister.calls.length, 1);
   assert.equal(f.agentRegister.calls[0]!.approvalCode, "JKLMNPQR");
-  assert.equal(f.agentRegister.calls[0]!.target, "http://127.0.0.1:8123");
+  assert.equal(f.agentRegister.calls[0]!.url, "http://127.0.0.1:8123");
   const rows = await listRows(f, "mcp");
   assert.deepEqual(rows.map((row) => [row.status, row.origin, row.label]), [["active", "agent", "docs-mcp"]]);
 }));
@@ -372,17 +405,33 @@ test("owner folder share: any absolute path under the folder safety rules, origi
   assert.deepEqual(rows.map((row) => [row.origin, row.target, row.url]), [["owner", root, "https://frely.cloud/f/AbC123xYz9"]]);
 }));
 
-test("grant claim: the web-confirmed approval code is claimed through shares.create; a grant cannot be injected", () => withHub(async (f) => {
-  // No argument can carry a grant or its internals, on either channel.
+test("grant claim: the web-confirmed approval code is claimed through shares.create; an agent cannot inject a grant", () => withHub(async (f) => {
+  // An agent argument can never carry a grant, for any type or action; neither can an owner model/mcp/a2a share, a probe, or a
+  // grant's internals beside it. Only an owner http/folder share may carry the relay-minted grant (the next tests).
   for (const args of [
-    { action: "share", type: "http", port: 3000, grant: grantFor(7) },
-    { action: "share", type: "http", port: 3000, frpc: { token: "x" } },
-    { action: "share", type: "folder", path: f.outside, url: "https://example.test/" },
+    { action: "share", type: "http", port: 3000, grant: relayGrantFor(7) },
+    { action: "share", type: "folder", path: "docs", grant: relayGrantFor(7) },
+    { action: "share", type: "mcp", port: 8123, grant: relayGrantFor(7) },
+    { action: "probe", type: "http", port: 3000, grant: relayGrantFor(7) },
+    { action: "list", grant: relayGrantFor(7) },
+    { action: "stop", id: "frps_x", grant: relayGrantFor(7) },
+    { action: "share", type: "http", port: 3000, ttlSeconds: 7200 },
   ]) {
-    const target = args.type === "http" ? "http://127.0.0.1:3000" : f.outside;
-    await assert.rejects(f.hub.handle(args, proof("share", args.type, target), signal), /is not used/u);
+    await assert.rejects(f.hub.handle(args, undefined, signal), /is not used/u, JSON.stringify(args.action));
+  }
+  for (const [args, meta] of [
+    [{ action: "share", type: "mcp", url: "http://127.0.0.1:8123", grant: relayGrantFor(7) }, proof("share", "mcp", "http://127.0.0.1:8123")],
+    [{ action: "probe", type: "http", port: 3000, grant: relayGrantFor(7) }, proofWith({ action: "probe", type: "http", port: 3000 })],
+    [{ action: "share", type: "http", port: 3000, frpc: { token: "x" } }, proof("share", "http", "http://127.0.0.1:3000")],
+    [{ action: "share", type: "folder", path: f.outside, url: "https://example.test/" }, proof("share", "folder", f.outside)],
+    [{ action: "share", type: "http", port: 3000, grant: relayGrantFor(7), approvalCode: "CDEFGHJK" }, proofWith({ action: "share", type: "http", port: 3000 })],
+  ] as const) {
+    await assert.rejects(f.hub.handle(args, meta, signal), /is not used|only used|either grant or approvalCode/u);
   }
   assert.equal(f.share.created.length, 0, "nothing was created");
+  assert.deepEqual(f.share.revoked, [relayGrantFor(7).id],
+    "only the proof-valid share that carried both a grant and an approval code revokes its minted grant; refused injections never touch one");
+  assert.equal((await listRows(f)).filter((row) => row.type === "http" || row.type === "folder").length, 0, "nothing went live");
   // The web page confirmed shares.create and hands the device the code to claim: the grant still comes from the repeat.
   const active = await f.hub.handle(
     { action: "share", type: "http", port: 3000, label: "preview", approvalCode: "cdefghjk" },
@@ -434,6 +483,263 @@ test("list rows carry what the management view aggregates: type, status, origin,
   const pending = rows.find((row) => row.type === "folder")!;
   assert.equal(pending.approvalUrl, "https://frely.cloud/device?g=CDEFGHJK");
   assert.equal(pending.background, true);
+  assert.equal(pending.pending, true);
+  assert.equal(pending.path, f.workspace);
+  const http = rows.find((row) => row.type === "http")!;
+  assert.equal(http.port, 4000);
+  assert.equal(http.shareUrl, "https://frely.cloud/s/AbC123xYz9");
+  assert.equal(http.url, http.shareUrl);
+  // The agent list keeps every row in `shares` and repeats the waiting ones in `pending`.
+  const agentList = await f.hub.handle({ action: "list" }, undefined, signal) as { shares: Row[]; pending: Row[] };
+  assert.deepEqual(agentList.pending.map((row) => row.id), [pending.id]);
+  assert.equal(agentList.shares.length, rows.length);
   assert.ok(!JSON.stringify(rows).includes("frs_"), "list never carries the frps token");
   assert.ok(!JSON.stringify(rows).includes("frpc"), "list never carries grant internals");
+}));
+
+test("owner http grant: the relay-minted grant lands directly under a port proof, dedups, and stops by id proof", () => withHub(async (f) => {
+  // Probe in the relay's proof shape, then the claim: shares.create was confirmed and minted on the web page, so the device is
+  // handed the grant itself and never asks for an approval of its own.
+  assert.deepEqual(
+    await f.hub.handle({ action: "probe", type: "http", port: 3000 }, proofWith({ action: "probe", type: "http", port: 3000 }), signal),
+    { type: "http", target: "127.0.0.1:3000", port: 3000, reachable: true },
+  );
+  const grant = relayGrantFor(21);
+  const active = await f.hub.handle(
+    { action: "share", type: "http", port: 3000, visibility: "team", ttlSeconds: 7200, label: "preview", grant },
+    proofWith({ action: "share", type: "http", port: 3000 }), signal,
+  ) as Row;
+  assert.equal(active.status, "active");
+  assert.equal(active.origin, "owner");
+  assert.equal(active.id, grant.id);
+  assert.equal(active.target, "127.0.0.1:3000");
+  assert.equal(active.port, 3000);
+  assert.equal(active.shareUrl, "https://frely.cloud/s/AbC123xYz9");
+  assert.equal(active.url, active.shareUrl);
+  assert.equal(active.visibility, "team");
+  assert.equal(active.expiresAt, (grant.share as Row).expiresAt);
+  assert.equal(f.share.created.length, 0, "no shares.create round on the device");
+  // A claim retry with the same grant answers with the existing share and revokes nothing.
+  const retry = await f.hub.handle(
+    { action: "share", type: "http", port: 3000, visibility: "team", ttlSeconds: 7200, label: "preview", grant },
+    proofWith({ action: "share", type: "http", port: 3000 }), signal,
+  ) as Row;
+  assert.equal(retry.id, grant.id);
+  assert.match(String(retry.note), /existing share/u);
+  assert.deepEqual(f.share.revoked, []);
+  // A second grant for the same target and parameters (ttlHours spells the same lifetime) also answers with the existing share,
+  // and the duplicate grant is revoked instead of connecting a second session.
+  const duplicate = relayGrantFor(22);
+  const again = await f.hub.handle(
+    { action: "share", type: "http", port: 3000, visibility: "team", ttlHours: 2, label: "preview", grant: duplicate },
+    proof("share", "http", "http://127.0.0.1:3000"), signal,
+  ) as Row;
+  assert.equal(again.id, grant.id);
+  assert.deepEqual(f.share.revoked, [duplicate.id]);
+  // The owner list splits shares and pending; this share is in shares, with no secrets.
+  const listed = await ownerList(f, "http");
+  assert.deepEqual(listed.shares.map((row) => row.id), [grant.id]);
+  assert.deepEqual(listed.pending, []);
+  assert.ok(!JSON.stringify(listed).includes("frs_"), "list never carries the frps token");
+  // Stop binds the exact id: another id's proof is refused and stops nothing, the right one stops and revokes any origin.
+  await assert.rejects(
+    f.hub.handle({ action: "stop", id: grant.id }, proofWith({ action: "stop", id: "frps_other" }), signal), /not confirmed/u,
+  );
+  const stopped = await f.hub.handle({ action: "stop", id: grant.id }, proofWith({ action: "stop", id: grant.id }), signal) as Row;
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.origin, "owner");
+  assert.deepEqual(f.share.revoked, [duplicate.id, grant.id]);
+  assert.deepEqual((await ownerList(f, "http")).shares, []);
+}));
+
+test("owner folder grant: path proof, ttlSeconds in whole days, a waiting pending share is superseded", () => withHub(async (f) => {
+  const root = await realpath(f.outside);
+  assert.deepEqual(
+    await f.hub.handle({ action: "probe", type: "folder", path: f.outside }, proofWith({ action: "probe", type: "folder", path: f.outside }), signal),
+    { type: "folder", target: root, path: root, reachable: true },
+  );
+  // A device-started pending share for the same folder and parameters is already waiting when the web claim lands.
+  const now = new Date().toISOString();
+  await reservePendingPageShare({
+    id: `pend_${"e".repeat(24)}`, kind: "folder", root, label: "Notes", origin: "owner", visibility: "team", folderDays: 3,
+    dedupKey: JSON.stringify(["folder", root, "team", null, 3, "Notes"]), status: "pending_approval",
+    approvalCode: "CDEFGHJK", approvalUrl: "https://frely.cloud/device?g=CDEFGHJK", createdAt: now, updatedAt: now,
+  });
+  const grant = relayGrantFor(23);
+  const active = await f.hub.handle(
+    { action: "share", type: "folder", path: f.outside, visibility: "team", ttlSeconds: 3 * 86_400, label: "Notes", grant },
+    proofWith({ action: "share", type: "folder", path: f.outside }), signal,
+  ) as Row;
+  assert.equal(active.status, "active");
+  assert.equal(active.origin, "owner");
+  assert.equal(active.target, root);
+  assert.equal(active.path, root);
+  assert.equal(active.shareUrl, "https://frely.cloud/s/AbC123xYz9");
+  assert.equal(f.share.created.length, 0, "no shares.create round on the device");
+  const listed = await ownerList(f, "folder");
+  assert.deepEqual(listed.shares.map((row) => row.id), [grant.id]);
+  assert.deepEqual(listed.pending, [], "the superseded pending share leaves the pending list");
+  // A folder that cannot be shared refuses the grant and revokes it, so nothing stays live unsupervised.
+  const orphan = relayGrantFor(24);
+  await assert.rejects(f.hub.handle(
+    { action: "share", type: "folder", path: homedir(), visibility: "self", grant: orphan },
+    proofWith({ action: "share", type: "folder", path: homedir() }), signal,
+  ), /too broad/u);
+  assert.deepEqual(f.share.revoked, [orphan.id]);
+}));
+
+test("owner grant validation: malformed or expired grants land nothing and are revoked", () => withHub(async (f) => {
+  const share = (grant: Record<string, unknown>) => f.hub.handle(
+    { action: "share", type: "http", port: 3000, visibility: "team", grant },
+    proofWith({ action: "share", type: "http", port: 3000 }), signal,
+  );
+  const badUrl = relayGrantFor(31);
+  (badUrl.share as Row).url = "http://frely.cloud/s/AbC123xYz9";
+  await assert.rejects(share(badUrl), /invalid share session/u);
+  const badCode = relayGrantFor(32);
+  (badCode.share as Row).code = "not a code!";
+  await assert.rejects(share(badCode), /invalid share session/u);
+  const expired = relayGrantFor(33);
+  expired.expiresAt = new Date(Date.now() - 1000).toISOString();
+  (expired.share as Row).expiresAt = expired.expiresAt;
+  await assert.rejects(share(expired), /has expired/u);
+  const folderLink = { ...grantFor(34, true) } as unknown as Record<string, unknown>;
+  await assert.rejects(share(folderLink), /invalid share session/u, "a folder link does not land as an http share");
+  assert.deepEqual(f.share.revoked, [badUrl.id, badCode.id, expired.id, folderLink.id]);
+  assert.deepEqual(await listRows(f, "http"), [], "nothing went live");
+  // A proof for another port never reaches the grant at all: it is neither landed nor revoked.
+  const other = relayGrantFor(35);
+  await assert.rejects(f.hub.handle(
+    { action: "share", type: "http", port: 3000, grant: other },
+    proofWith({ action: "share", type: "http", port: 3001 }), signal,
+  ), /not confirmed/u);
+  assert.ok(!f.share.revoked.includes(other.id as string));
+  // The web page may name the users who may open a share: that audience arrives with the grant and lands as-is, while an agent
+  // can never choose it.
+  const named = relayGrantFor(36);
+  (named.share as Row).visibility = "users";
+  const active = await f.hub.handle(
+    { action: "share", type: "http", port: 3002, visibility: "users", grant: named },
+    proofWith({ action: "share", type: "http", port: 3002 }), signal,
+  ) as Row;
+  assert.deepEqual([active.status, active.visibility, active.origin], ["active", "users", "owner"]);
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", port: 3003, visibility: "users" }, undefined, signal), /visibility must be/u);
+}));
+
+test("owner ttlSeconds: exact conversion, same bounds, refused spellings revoke the grant", () => withHub(async (f) => {
+  // Without a grant, ttlSeconds drives the device-started approval exactly as ttlHours would.
+  f.share.mode = "hold";
+  const pending = await f.hub.handle(
+    { action: "share", type: "http", port: 3000, visibility: "team", ttlSeconds: 7200 },
+    proofWith({ action: "share", type: "http", port: 3000 }), signal,
+  ) as Row;
+  assert.equal(pending.status, "pending_approval");
+  assert.equal(f.share.created[0]!.ttlSeconds, 7200);
+  const again = await f.hub.handle(
+    { action: "share", type: "http", port: 3000, visibility: "team", ttlHours: 2 },
+    proofWith({ action: "share", type: "http", port: 3000 }), signal,
+  ) as Row;
+  assert.equal(again.id, pending.id, "ttlSeconds: 7200 and ttlHours: 2 are the same share");
+  assert.equal(f.share.created.length, 1);
+  await waitFor(async () => f.share.gates.length === 1, "the approval wait to start");
+  f.share.gates.shift()!();
+  await waitFor(async () => (await listRows(f, "http"))[0]?.status === "active", "the share to become active");
+  // Folder ttlSeconds in whole days asks shares.create for folderDays, as ttlDays would.
+  f.share.mode = "direct";
+  const folder = await f.hub.handle(
+    { action: "share", type: "folder", path: f.outside, visibility: "team", ttlSeconds: 7 * 86_400 },
+    proofWith({ action: "share", type: "folder", path: f.outside }), signal,
+  ) as Row;
+  assert.equal(folder.status, "active");
+  assert.equal(f.share.created[1]!.folderDays, 7);
+  // Out-of-bounds or ambiguous lifetimes are refused, never rounded or clamped into a different share.
+  for (const args of [
+    { action: "share", type: "http", port: 3001, ttlSeconds: 59 },
+    { action: "share", type: "http", port: 3001, ttlSeconds: 86_401 },
+    { action: "share", type: "http", port: 3001, ttlSeconds: 1.5 },
+    { action: "share", type: "http", port: 3001, ttlSeconds: 7200, ttlHours: 2 },
+    { action: "share", type: "folder", path: f.outside, ttlSeconds: 36 * 3600 },
+    { action: "share", type: "folder", path: f.outside, ttlSeconds: 31 * 86_400 },
+    { action: "share", type: "folder", path: f.outside, ttlSeconds: 86_400, ttlDays: 2 },
+  ]) {
+    const meta = args.type === "http"
+      ? proofWith({ action: "share", type: "http", port: 3001 })
+      : proofWith({ action: "share", type: "folder", path: f.outside });
+    await assert.rejects(f.hub.handle(args, meta, signal), /ttlSeconds|either ttlHours/u, JSON.stringify(args));
+  }
+  // With a minted grant attached, the same refusal revokes the grant instead of leaving it live unsupervised.
+  const orphan = relayGrantFor(51);
+  await assert.rejects(f.hub.handle(
+    { action: "share", type: "http", port: 3001, ttlSeconds: 86_401, grant: orphan },
+    proofWith({ action: "share", type: "http", port: 3001 }), signal,
+  ), /ttlSeconds/u);
+  assert.deepEqual(f.share.revoked, [orphan.id]);
+}));
+
+test("owner proof shapes: port or canonical url, path or url, list alone, stop by id; mismatches refused", () => withHub(async (f) => {
+  const probeHttp = (meta: unknown) => f.hub.handle({ action: "probe", type: "http", port: 3000 }, meta, signal);
+  assert.equal(((await probeHttp(proofWith({ action: "probe", type: "http", port: 3000 }))) as Row).reachable, true);
+  assert.equal(((await probeHttp(proof("probe", "http", "http://127.0.0.1:3000"))) as Row).reachable, true);
+  assert.equal(((await probeHttp(proofWith({ action: "probe", type: "http", port: 3000, url: "http://127.0.0.1:3000" }))) as Row).reachable, true);
+  for (const meta of [
+    proofWith({ action: "probe", type: "http", port: 3001 }),
+    proof("probe", "http", "http://127.0.0.1:3001"),
+    proof("probe", "http", "http://localhost:3000"),
+    proofWith({ action: "probe", type: "http", port: 3000, url: "http://127.0.0.1:3001" }),
+    proofWith({ action: "probe", type: "http", path: "/tmp" }),
+    proofWith({ action: "probe", type: "http" }),
+    proofWith({ action: "share", type: "http", port: 3000 }),
+    proofWith({ action: "probe", type: "folder", port: 3000 }),
+  ]) {
+    await assert.rejects(probeHttp(meta), /not confirmed/u);
+  }
+  const probeFolder = (meta: unknown) => f.hub.handle({ action: "probe", type: "folder", path: f.outside }, meta, signal);
+  assert.equal(((await probeFolder(proofWith({ action: "probe", type: "folder", path: f.outside }))) as Row).reachable, true);
+  assert.equal(((await probeFolder(proof("probe", "folder", f.outside))) as Row).reachable, true);
+  await assert.rejects(probeFolder(proofWith({ action: "probe", type: "folder", path: f.workspace })), /not confirmed/u);
+  await assert.rejects(probeFolder(proofWith({ action: "probe", type: "folder", path: f.outside, url: f.workspace })), /not confirmed/u);
+  // List binds the action alone; a target field on it, or a share proof replayed as list, is refused.
+  assert.deepEqual(await ownerList(f, "http"), { shares: [], pending: [] });
+  await assert.rejects(f.hub.handle({ action: "list" }, proofWith({ action: "list", port: 3000 }), signal), /not confirmed/u);
+  await assert.rejects(f.hub.handle({ action: "list" }, proofWith({ action: "share", type: "http", port: 3000 }), signal), /not confirmed/u);
+  await assert.rejects(f.hub.handle({ action: "stop", id: "x" }, proofWith({ action: "list" }), signal), /not confirmed/u);
+  await assert.rejects(f.hub.handle({ action: "stop", id: "x" }, proofWith({ action: "stop" }), signal), /not confirmed/u);
+}));
+
+test("owner list and stop: disjoint shares/pending, stop reaches any origin", () => withHub(async (f) => {
+  const now = new Date().toISOString();
+  await savePageShare({
+    port: 4000, rewriteHost: false, grant: grantFor(41), kind: "http", label: "cli-preview",
+    origin: "cli", visibility: "self", createdAt: now,
+  });
+  await saveLocalService({
+    serviceShareId: `svcs_${"cd".repeat(12)}`, type: "a2a", label: "agent", port: 9000,
+    createdAt: now, background: true, origin: "agent",
+  });
+  await reservePendingPageShare({
+    id: `pend_${"f".repeat(24)}`, kind: "http", port: 3000, origin: "agent", visibility: "team", ttlHours: 8,
+    dedupKey: JSON.stringify(["http", 3000, "team", 8, false, ""]), status: "pending_approval",
+    approvalCode: "CDEFGHJK", approvalUrl: "https://frely.cloud/device?g=CDEFGHJK", createdAt: now, updatedAt: now,
+  });
+  const listed = await ownerList(f);
+  assert.deepEqual(listed.pending.map((row) => [row.id, row.status, row.pending]), [[`pend_${"f".repeat(24)}`, "pending_approval", true]]);
+  assert.deepEqual(listed.shares.map((row) => [row.type, row.status, row.origin]).sort(), [
+    ["a2a", "active", "agent"], ["http", "active", "cli"], ["model", "active", "owner"],
+  ]);
+  const http = listed.shares.find((row) => row.type === "http")!;
+  assert.equal(http.shareUrl, "https://frely.cloud/s/AbC123xYz9");
+  assert.equal(http.port, 4000);
+  // Stop a cli share and an agent service from the owner channel; both keep their origin in the answer.
+  const stoppedHttp = await f.hub.handle({ action: "stop", id: http.id }, proofWith({ action: "stop", id: http.id }), signal) as Row;
+  assert.deepEqual([stoppedHttp.status, stoppedHttp.origin], ["stopped", "cli"]);
+  assert.deepEqual(f.share.revoked, [http.id]);
+  const serviceId = `svcs_${"cd".repeat(12)}`;
+  const stoppedService = await f.hub.handle({ action: "stop", id: serviceId }, proofWith({ action: "stop", id: serviceId }), signal) as Row;
+  assert.deepEqual([stoppedService.status, stoppedService.origin], ["stopped", "agent"]);
+  assert.deepEqual((await listLocalServices()).map((s) => s.background), [false]);
+  // Stopping the pending share cancels it; it leaves both lists.
+  const pendingId = `pend_${"f".repeat(24)}`;
+  const cancelled = await f.hub.handle({ action: "stop", id: pendingId }, proofWith({ action: "stop", id: pendingId }), signal) as Row;
+  assert.equal(cancelled.status, "cancelled");
+  assert.deepEqual((await ownerList(f)).pending, []);
 }));

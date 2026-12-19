@@ -7,8 +7,8 @@ export interface ShareGrant {
   readonly bandwidthBytesPerSecond: number;
   readonly remainingBytes: number;
   /** Set for a folder share: the `/f/<code>` link people open it through. The raw share address is not a way in. */
-  /** Set for a web-page share: who may open it (after signing in to Frely). */
-  readonly share?: { readonly visibility: string };
+  /** Set for a web-page share (and, from the relay's claim path, a folder share too): the share link people open it through, who may open it (after signing in to Frely), and when that link ends. Older grants carry only the visibility. */
+  readonly share?: { readonly code?: string; readonly url?: string; readonly visibility: string; readonly expiresAt?: string };
   readonly folder?: { readonly code: string; readonly url: string; readonly visibility: string; /** When the link itself ends; later than `expiresAt` for a link that lasts days. */ readonly expiresAt?: string };
   readonly frpc: {
     readonly serverAddr: string;
@@ -28,8 +28,10 @@ export function parseShareGrant(value: unknown): ShareGrant {
   if (!value || typeof value !== "object" || Array.isArray(value)) return fail();
   const grant = value as Record<string, unknown>, frpc = grant.frpc as Record<string, unknown> | undefined;
   if (typeof grant.id !== "string" || !/^frps_[0-9a-f]{24}$/u.test(grant.id)) return fail();
-  if (typeof grant.url !== "string" || typeof grant.expiresAt !== "string" || typeof grant.node !== "string") return fail();
-  if (typeof grant.bandwidthBytesPerSecond !== "number" || typeof grant.remainingBytes !== "number") return fail();
+  if (typeof grant.url !== "string" || typeof grant.expiresAt !== "string" || Number.isNaN(Date.parse(grant.expiresAt))) return fail();
+  if (typeof grant.node !== "string" || !grant.node || grant.node.length > 64) return fail();
+  if (typeof grant.bandwidthBytesPerSecond !== "number" || !Number.isFinite(grant.bandwidthBytesPerSecond) || grant.bandwidthBytesPerSecond < 0) return fail();
+  if (typeof grant.remainingBytes !== "number" || !Number.isFinite(grant.remainingBytes) || grant.remainingBytes < 0) return fail();
   if (!frpc || typeof frpc !== "object") return fail();
   const { serverAddr, serverPort, user, token, proxyName, subdomain } = frpc;
   if (typeof serverAddr !== "string" || !HOST.test(serverAddr)) return fail();
@@ -39,15 +41,32 @@ export function parseShareGrant(value: unknown): ShareGrant {
   let link: URL;
   try { link = new URL(grant.url); } catch { return fail(); }
   if (link.protocol !== "https:" || !link.hostname.startsWith(`${subdomain}.`)) return fail();
+  const httpsUrl = (value: unknown): value is string => {
+    if (typeof value !== "string") return false;
+    try { return new URL(value).protocol === "https:"; } catch { return false; }
+  };
+  const visibility = (value: unknown): value is string => value === "self" || value === "team" || value === "link" || value === "users";
   let folder: ShareGrant["folder"];
   if (grant.folder !== undefined) {
     const f = grant.folder as Record<string, unknown> | null;
-    if (!f || typeof f.code !== "string" || !/^[0-9A-Za-z]{10}$/u.test(f.code) || typeof f.url !== "string" || typeof f.visibility !== "string") return fail();
-    try { if (new URL(f.url).protocol !== "https:") return fail(); } catch { return fail(); }
-    folder = { code: f.code, url: f.url, visibility: f.visibility, ...(typeof f.expiresAt === "string" && !Number.isNaN(Date.parse(f.expiresAt)) ? { expiresAt: f.expiresAt } : {}) };
+    if (!f || typeof f !== "object" || Array.isArray(f) || typeof f.code !== "string" || !/^[0-9A-Za-z]{10}$/u.test(f.code) || !httpsUrl(f.url) || !visibility(f.visibility)) return fail();
+    if (f.expiresAt !== undefined && (typeof f.expiresAt !== "string" || Number.isNaN(Date.parse(f.expiresAt)))) return fail();
+    folder = { code: f.code, url: f.url, visibility: f.visibility, ...(typeof f.expiresAt === "string" ? { expiresAt: f.expiresAt } : {}) };
   }
-  const shareInfo = grant.share as Record<string, unknown> | null | undefined;
-  const share = shareInfo && typeof shareInfo.visibility === "string" ? { visibility: shareInfo.visibility } : undefined;
+  let share: ShareGrant["share"];
+  if (grant.share !== undefined) {
+    const s = grant.share as Record<string, unknown> | null;
+    if (!s || typeof s !== "object" || Array.isArray(s) || !visibility(s.visibility)) return fail();
+    if (s.code !== undefined && (typeof s.code !== "string" || !/^[0-9A-Za-z_-]{1,64}$/u.test(s.code))) return fail();
+    if (s.url !== undefined && !httpsUrl(s.url)) return fail();
+    if (s.expiresAt !== undefined && (typeof s.expiresAt !== "string" || Number.isNaN(Date.parse(s.expiresAt)))) return fail();
+    share = {
+      visibility: s.visibility,
+      ...(typeof s.code === "string" ? { code: s.code } : {}),
+      ...(typeof s.url === "string" ? { url: s.url } : {}),
+      ...(typeof s.expiresAt === "string" ? { expiresAt: s.expiresAt } : {}),
+    };
+  }
   return { id: grant.id, url: grant.url, expiresAt: grant.expiresAt, node: grant.node, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes, ...(folder ? { folder } : {}), ...(share ? { share } : {}), frpc: { serverAddr, serverPort, user, token, proxyName, subdomain } };
 }
 

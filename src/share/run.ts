@@ -324,9 +324,9 @@ function describe(reason: string | undefined): string {
 }
 
 function announce(grant: ShareGrant, options: ShareOptions, write: (text: string) => void): void {
-  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.folder?.expiresAt ?? grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
-  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.url}\n`);
-  write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.folder?.expiresAt ?? grant.expiresAt}.\n`);
+  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.share?.url ?? grant.url, expiresAt: grant.folder?.expiresAt ?? grant.share?.expiresAt ?? grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
+  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.share?.url ?? grant.url}\n`);
+  write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.folder?.expiresAt ?? grant.share?.expiresAt ?? grant.expiresAt}.\n`);
   const who: Record<string, string> = { self: "Only you", team: "Members of your Teams", users: "The users named for it", link: "Anyone who has the address" };
   const visibility = grant.folder?.visibility ?? grant.share?.visibility ?? "self";
   write(`${who[visibility] ?? who.self} can open it${visibility === "link" ? "" : ", after signing in to Frely"}, and only while this command keeps running and the computer is online. Press Ctrl+C to stop.\n`);

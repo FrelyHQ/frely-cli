@@ -72,8 +72,8 @@ export async function runBackgroundShare(options: ShareOptions, deps: Background
     await removePageShare(grant.id).catch(() => undefined);
     throw error;
   }
-  const url = grant.folder?.url ?? grant.url;
-  const expiresAt = grant.folder?.expiresAt ?? grant.expiresAt;
+  const url = grant.folder?.url ?? grant.share?.url ?? grant.url;
+  const expiresAt = grant.folder?.expiresAt ?? grant.share?.expiresAt ?? grant.expiresAt;
   const visibility = grant.folder?.visibility ?? grant.share?.visibility ?? options.folderVisibility ?? "self";
   if (options.json) {
     deps.write(`${JSON.stringify({ id: grant.id, type: record.kind, url, expiresAt, visibility, background: true, ...(options.label !== undefined ? { label: options.label } : {}), ...(folder ? { root } : { port: options.port }) })}\n`);

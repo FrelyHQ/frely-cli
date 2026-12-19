@@ -24,7 +24,14 @@ export interface ShareListRow {
   readonly label?: string;
   /** What is shared, as this computer sees it: `127.0.0.1:<port>`, a folder path, or an endpoint URL. */
   readonly target?: string;
+  /** The link people open an http/folder share through (the same address as `url`, named as the relay's management view expects). */
+  readonly shareUrl?: string;
   readonly url?: string;
+  /** Http and MCP/A2A shares: the local port. Folder shares: the absolute folder path. */
+  readonly port?: number;
+  readonly path?: string;
+  /** True while the share is still waiting for the owner's approval. */
+  readonly pending?: boolean;
   readonly visibility?: string;
   readonly expiresAt?: string;
   readonly background?: boolean;
@@ -54,13 +61,14 @@ async function defaultConfigureUrl(providerId: string): Promise<string | undefin
 
 export function pageShareRow(share: PageShare): ShareListRow {
   const kind = share.kind ?? "http";
+  const shareUrl = share.grant.folder?.url ?? share.grant.share?.url ?? share.grant.url;
   return {
     id: share.grant.id, type: kind, status: "active", origin: share.origin ?? "cli",
     ...(share.label ? { label: share.label } : {}),
-    ...(kind === "folder" ? (share.root ? { target: share.root } : {}) : { target: `127.0.0.1:${share.port}` }),
-    url: share.grant.folder?.url ?? share.grant.url,
+    ...(kind === "folder" ? (share.root ? { target: share.root, path: share.root } : {}) : { target: `127.0.0.1:${share.port}`, port: share.port }),
+    url: shareUrl, shareUrl,
     visibility: share.grant.folder?.visibility ?? share.grant.share?.visibility ?? share.visibility ?? "self",
-    expiresAt: share.grant.folder?.expiresAt ?? share.grant.expiresAt,
+    expiresAt: share.grant.folder?.expiresAt ?? share.grant.share?.expiresAt ?? share.grant.expiresAt,
     background: true,
     // The tunnel is not currently connected; the share is still approved and the daemon is retrying, so say why.
     ...(share.lastError ? { error: share.lastError } : {}),
@@ -76,9 +84,10 @@ export function pendingShareRow(pending: PendingPageShare, now: number = Date.no
     status: expired ? "expired" : pending.status === "cancelled" ? "failed" : pending.status,
     origin: pending.origin,
     ...(pending.label ? { label: pending.label } : {}),
-    ...(pending.kind === "folder" ? (pending.root ? { target: pending.root } : {})
-      : service ? { target: serviceTargetUrl({ protocol: pending.protocol ?? "http", host: pending.host ?? "127.0.0.1", port: pending.port! }) }
-      : { target: `127.0.0.1:${pending.port}` }),
+    ...(pending.kind === "folder" ? (pending.root ? { target: pending.root, path: pending.root } : {})
+      : service ? { target: serviceTargetUrl({ protocol: pending.protocol ?? "http", host: pending.host ?? "127.0.0.1", port: pending.port! }), port: pending.port! }
+      : { target: `127.0.0.1:${pending.port}`, port: pending.port! }),
+    ...(pending.status === "pending_approval" && !expired ? { pending: true } : {}),
     ...(service ? {} : { visibility: pending.visibility }),
     background: true,
     createdAt: pending.createdAt,
@@ -118,7 +127,7 @@ export async function listAllShares(type?: PortShareType, deps: ShareRegistryDep
       rows.push({
         id: service.serviceShareId, type: service.type, status: service.background ? "active" : "stopped",
         origin: service.origin ?? "cli", label: service.label,
-        target: serviceTargetUrl(serviceTargetOf(service)), background: service.background,
+        target: serviceTargetUrl(serviceTargetOf(service)), port: service.port, background: service.background,
         ...(service.createdAt ? { createdAt: service.createdAt } : {}),
       });
     }

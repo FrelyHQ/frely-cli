@@ -9,8 +9,9 @@ import {
   type FolderVisibility, type ShareApprovalInfo, type ShareControl, type ShareCreateInput,
 } from "./control.js";
 import { rootRefusal } from "./folder-server.js";
+import { parseShareGrant, type ShareGrant } from "./frpc-config.js";
 import {
-  completePendingPageShare, completePendingShare, listPageShares, listPendingPageShares, reservePendingPageShare, updatePendingPageShare,
+  completePendingPageShare, completePendingShare, landPageShare, listPageShares, listPendingPageShares, reservePendingPageShare, updatePendingPageShare,
   type PageShare, type PendingPageShare,
 } from "./page-state.js";
 import {
@@ -27,19 +28,25 @@ import { listAllShares, pageShareRow, pendingShareRow, stopShareById, type Share
  * The daemon's unified `port_share` tool: one entry for everything this computer shares — a model, an MCP or A2A service, a loopback web
  * page (http) and a read-only folder — dispatched to the existing backends, whose records stay separate.
  *
- * Two channels. With the owner's web confirmation in `_meta` (bound to action, type and the exact target) it is the owner channel:
- * model, MCP and A2A endpoints at any address this computer can reach, an http share on a loopback port, and a folder share on any
- * absolute path that passes the folder server's own refusals. Without a proof it is the agent channel, held to what an AI client may
- * choose by itself: http is a loopback port number only, folder is a workspace-relative path only, model/MCP/A2A are loopback only. A
- * non-loopback target from an agent is refused, probe included, before anything connects to it.
+ * Two channels. With the owner's web confirmation in `_meta` (bound to the action and its exact target: a URL, a loopback port, an
+ * absolute folder path, or a share id for stop) it is the owner channel: model, MCP and A2A endpoints at any address this computer can
+ * reach, an http share on a loopback port, a folder share on any absolute path that passes the folder server's own refusals, and
+ * list/stop over every share. Without a proof it is the agent channel, held to what an AI client may choose by itself: http is a
+ * loopback port number only, folder is a workspace-relative path only, model/MCP/A2A are loopback only. A non-loopback target from an
+ * agent is refused, probe included, before anything connects to it.
  *
- * Agent http/folder/MCP/A2A shares and owner http/folder shares need the owner's browser approval — `shares.create` for a link grant,
- * `services.register` for an MCP/A2A registration — which outlasts a tool call, so share is two-phase: the target is probed and validated
- * first, then the call returns `pending_approval` with the approval link at once while the daemon keeps waiting in the background, saves
- * the grant or registration when it lands and supervises the share. The pending share is persisted, so a daemon restart resumes the wait;
- * the caller polls `list` instead of sharing again. A link grant only ever comes from the confirm-level `shares.create` repeat (initiated
- * here, or claimed with an `approvalCode` the web page already confirmed); the device cannot create one with its bearer credential, and
- * no argument can inject a grant.
+ * Agent http/folder/MCP/A2A shares need the owner's browser approval — `shares.create` for a link grant, `services.register` for an
+ * MCP/A2A registration — which outlasts a tool call, so share is two-phase: the target is probed and validated first, then the call
+ * returns `pending_approval` with the approval link at once while the daemon keeps waiting in the background, saves the grant or
+ * registration when it lands and supervises the share. The pending share is persisted, so a daemon restart resumes the wait; the caller
+ * polls `list` instead of sharing again. The device cannot create a grant or a registration with its bearer credential.
+ *
+ * An owner http/folder share arrives one of two ways. The relay's claim path has already had the owner confirm `shares.create` on the
+ * web page and minted the grant there, so it hands the device the grant itself (`grant`, the `shares.create` result) under a proof
+ * bound to the exact port or path; the device validates the grant, saves it and supervises it with the existing shares
+ * heartbeat/revoke. Without a grant the device starts the same pending approval flow as an agent share (or claims it with an
+ * `approvalCode` the web page already confirmed). A grant is accepted only on the owner channel, only for an http/folder share: an
+ * agent argument can never inject one.
  */
 export interface PortShareHub {
   handle(args: Record<string, unknown>, meta: unknown, signal: AbortSignal, context?: { workspaceRoot?: string }): Promise<unknown>;
@@ -86,8 +93,9 @@ function onlyArgs(args: Record<string, unknown>, allowed: readonly string[], wha
 function labelOf(args: Record<string, unknown>): string | undefined {
   return args.label === undefined ? undefined : parseShareLabel(optionalText(args, "label", 200));
 }
-function visibilityOf(args: Record<string, unknown>): FolderVisibility {
+function visibilityOf(args: Record<string, unknown>, owner = false): FolderVisibility {
   const value = args.visibility ?? "self";
+  if (owner && value === "users") return "users";
   const found = FOLDER_VISIBILITIES.find((candidate) => candidate === value);
   if (!found) throw new Error("visibility must be self (only the owner), team (the owner's Teams) or link (anyone with the address, if the platform allows public shares).");
   return found;
@@ -102,6 +110,37 @@ function ttlHoursOf(args: Record<string, unknown>, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 24) throw new Error("ttlHours must be more than 0 and at most 24.");
   return value;
 }
+
+/**
+ * A link lifetime in the pending share's own terms, from `ttlHours`, a folder's `ttlDays`, or the owner channel's `ttlSeconds`. The
+ * bounds are the same however it is spelled: at most 24 hours, or a folder link of a whole number of days from 2 to 30. `ttlSeconds`
+ * converts exactly (7200 is `ttlHours: 2`, 259200 is `ttlDays: 3`), so the same share spelled either way dedups to the same pending
+ * or active share; a folder lifetime between 24 hours and 2 days, or a part-day beyond that, is refused rather than rounded.
+ */
+function ttlOf(args: Record<string, unknown>, kind: "http" | "folder"): { ttlHours?: number; folderDays?: number } {
+  const present = ["ttlHours", "ttlDays", "ttlSeconds"].filter((name) => args[name] !== undefined);
+  if (present.length > 1) {
+    throw new Error(kind === "folder"
+      ? "Use either ttlHours (up to 24), ttlDays (2 to 30) or ttlSeconds, not more than one."
+      : "Use either ttlHours (up to 24) or ttlSeconds, not both.");
+  }
+  if (args.ttlDays !== undefined) {
+    if (typeof args.ttlDays !== "number" || !Number.isInteger(args.ttlDays) || args.ttlDays < 2 || args.ttlDays > 30) throw new Error("ttlDays must be a whole number from 2 to 30.");
+    return { folderDays: args.ttlDays };
+  }
+  if (args.ttlSeconds !== undefined) {
+    const seconds = args.ttlSeconds;
+    if (typeof seconds === "number" && Number.isInteger(seconds) && seconds >= 60 && seconds <= 86_400) return { ttlHours: seconds / 3600 };
+    if (kind === "folder" && typeof seconds === "number" && Number.isInteger(seconds) && seconds % 86_400 === 0 && seconds / 86_400 >= 2 && seconds / 86_400 <= 30) {
+      return { folderDays: seconds / 86_400 };
+    }
+    throw new Error(kind === "folder"
+      ? "ttlSeconds must be 60 to 86400 (up to 24 hours), or a whole number of days from 2 to 30 days."
+      : "ttlSeconds must be 60 to 86400 (up to 24 hours).");
+  }
+  return { ttlHours: ttlHoursOf(args, 8) };
+}
+
 function modelsOf(args: Record<string, unknown>): string[] | undefined {
   if (args.models === undefined) return undefined;
   if (!Array.isArray(args.models)) throw new Error("models must be an array of model ids.");
@@ -116,6 +155,17 @@ function approvalCodeOf(args: Record<string, unknown>): string | undefined {
   const value = args.approvalCode;
   if (typeof value !== "string" || !/^[A-Za-z]{8}$/u.test(value)) throw new Error("approvalCode is invalid.");
   return value.toUpperCase();
+}
+
+/**
+ * The grant the relay minted for an owner http/folder share, when it sends one: only for `share`, and never together with an
+ * `approvalCode` (that claims a grant through `shares.create` instead of carrying one). The shape is checked when it lands.
+ */
+function grantArgOf(args: Record<string, unknown>, action: "probe" | "share", approvalCode: string | undefined): unknown {
+  if (args.grant === undefined) return undefined;
+  if (action !== "share") throw new Error("grant is only used for an owner-confirmed http or folder share.");
+  if (approvalCode) throw new Error("Use either grant or approvalCode, not both.");
+  return args.grant;
 }
 
 export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
@@ -184,7 +234,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
           log(`Port share ${pending.id} was stopped while waiting for approval; its grant was revoked.`);
           return;
         }
-        log(`Port share ${pending.kind} ${pending.kind === "folder" ? pending.root : `127.0.0.1:${pending.port}`} is active: ${grant.folder?.url ?? grant.url}`);
+        log(`Port share ${pending.kind} ${pending.kind === "folder" ? pending.root : `127.0.0.1:${pending.port}`} is active: ${grant.folder?.url ?? grant.share?.url ?? grant.url}`);
       } catch (error) {
         const status = error instanceof ShareApprovalError ? (error.status === "denied" ? "denied" : "expired") : "failed";
         await updatePendingPageShare(pending.id, {
@@ -214,7 +264,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
         if (!isLoopbackTarget(target)) throw new Error(`Agents may only share loopback endpoints on this device; ${serviceTargetUrl(target)} is not loopback.`);
         const control = await (options.agentServiceControl ?? accountAgentServiceRegisterControl)();
         const record = await control.register({
-          type, label, target: serviceTargetUrl(target),
+          type, label, url: serviceTargetUrl(target),
           ...(approvalCode ? { approvalCode } : {}),
           onApproval: async (info) => {
             await updatePendingPageShare(pending.id, {
@@ -229,7 +279,11 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
           await control.remove(record.id).catch(() => undefined);
           log(`Port share ${pending.id} ${why}; its registration was removed.`);
         };
-        if (record.type !== type || record.label !== label) { await undo("came back with a different type or label than approved"); throw new Error("Frely registered a different service than the owner approved; it was removed."); }
+        // The echoed url is compared in canonical form, so a trailing slash or a spelled-out default port is the same target; a
+        // different address than the owner approved undoes the registration.
+        let returnedUrl: string | undefined;
+        try { returnedUrl = record.url === undefined ? undefined : serviceTargetUrl(parseServiceTarget(record.url)); } catch { returnedUrl = ""; }
+        if (record.type !== type || record.label !== label || (returnedUrl !== undefined && returnedUrl !== serviceTargetUrl(target))) { await undo("came back with a different type, label or url than approved"); throw new Error("Frely registered a different service than the owner approved; it was removed."); }
         const current = (await listPendingPageShares()).find((candidate) => candidate.id === pending.id);
         if (!current || current.status !== "pending_approval") { await undo("was stopped while waiting for approval"); return; }
         try { await saveRegisteredServiceShare({ type, label, target, background: true, origin: pending.origin }, record); }
@@ -341,6 +395,85 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
     }, approvalCode);
   }
 
+  /**
+   * The share list. The owner channel (the relay's management view) gets `shares` and `pending` as disjoint lists: shares still
+   * waiting for approval are in `pending`, everything else — active, and denied/expired/failed outcomes — in `shares`. The agent
+   * channel keeps every row in `shares` as before (its callers poll there for the outcome) and carries the same waiting rows again
+   * in `pending`.
+   */
+  async function listResult(type: PortShareType | undefined, split: boolean): Promise<unknown> {
+    const rows = await listAllShares(type, registryDeps);
+    const pending = rows.filter((row) => row.status === "pending_approval");
+    return { shares: split ? rows.filter((row) => row.status !== "pending_approval") : rows, pending };
+  }
+
+  /** Revokes a grant the relay minted but this device will not land, when its id can be read; best effort, the caller still fails. */
+  async function revokeGrantQuietly(raw: unknown): Promise<void> {
+    const id = raw && typeof raw === "object" ? (raw as Record<string, unknown>).id : undefined;
+    if (typeof id !== "string" || !/^frps_[0-9a-f]{24}$/u.test(id)) return;
+    await (await shareControl()).revoke(id).catch(() => undefined);
+  }
+
+  /**
+   * Checks a grant the relay minted for an owner share before it is saved: the full session shape (`parseShareGrant`, including the
+   * share link's code, url and expiry when present), no folder link on an http share, and nothing already expired. A grant without a
+   * share link is the older `shares.create` shape and still lands; its session address is the link.
+   */
+  function parseOwnerGrant(raw: unknown, kind: "http" | "folder"): ShareGrant {
+    const grant = parseShareGrant(raw);
+    if (kind === "http" && grant.folder) throw new Error("Frely returned an invalid share session.");
+    const now = Date.now();
+    const linkExpiresAt = grant.folder?.expiresAt ?? grant.share?.expiresAt;
+    if (Date.parse(grant.expiresAt) <= now || (linkExpiresAt !== undefined && Date.parse(linkExpiresAt) <= now)) {
+      throw new Error("The share grant from Frely has expired; nothing was shared. Share it again from the Frely web page.");
+    }
+    return grant;
+  }
+
+  /**
+   * Lands a grant the relay already minted after the owner's web confirmation: validated, saved as an owner page share and supervised
+   * like every other http/folder share (the existing shares heartbeat/revoke). A claim retry with the same grant, or a second grant
+   * for a share that is already active with the same target and parameters, answers with the existing share and revokes the
+   * duplicate. A grant that cannot land is revoked instead of being left live with nothing supervising it. The target need not be
+   * listening yet: the grant exists, so the share is kept and the link works once the service starts.
+   */
+  async function landOwnerGrant(input: {
+    kind: "http" | "folder"; port?: number; root?: string; label?: string; visibility: FolderVisibility;
+    ttlHours?: number; folderDays?: number; rewriteHost?: boolean; grant: unknown; reachable?: boolean;
+  }): Promise<unknown> {
+    const rawId = input.grant && typeof input.grant === "object" ? (input.grant as Record<string, unknown>).id : undefined;
+    if (typeof rawId === "string") {
+      const existing = (await listPageShares()).find((share) => share.grant.id === rawId);
+      if (existing) return { ...pageShareRow(existing), note: "Already shared with the same target and parameters; this is the existing share, not a new one." };
+    }
+    let grant: ShareGrant;
+    try { grant = parseOwnerGrant(input.grant, input.kind); }
+    catch (error) { await revokeGrantQuietly(input.grant); throw error; }
+    const dedupKey = input.kind === "http"
+      ? JSON.stringify(["http", input.port, input.visibility, input.ttlHours ?? 8, input.rewriteHost === true, input.label ?? ""])
+      : JSON.stringify(["folder", input.root, input.visibility, input.ttlHours ?? null, input.folderDays ?? null, input.label ?? ""]);
+    const record: PageShare = {
+      port: input.kind === "http" ? input.port! : 0, rewriteHost: input.rewriteHost === true, grant, kind: input.kind,
+      ...(input.root ? { root: input.root } : {}),
+      ...(input.label ? { label: input.label } : {}),
+      origin: "owner", visibility: input.visibility, dedupKey, createdAt: new Date().toISOString(),
+    };
+    let landed: Awaited<ReturnType<typeof landPageShare>>;
+    try { landed = await landPageShare(record); }
+    catch (error) { await (await shareControl()).revoke(grant.id).catch(() => undefined); throw error; }
+    if (landed.outcome === "existing-active") {
+      if (!landed.sameGrant) await (await shareControl()).revoke(grant.id).catch(() => undefined);
+      return { ...pageShareRow(landed.share), note: "Already shared with the same target and parameters; this is the existing share, not a new one." };
+    }
+    log(`Port share ${input.kind} ${input.kind === "folder" ? input.root : `127.0.0.1:${input.port}`} is active: ${grant.folder?.url ?? grant.share?.url ?? grant.url}`);
+    return {
+      ...pageShareRow(record),
+      note: input.reachable === false
+        ? `The owner approved and the share is active, but nothing is listening on 127.0.0.1:${input.port} yet; the link works once the service starts.`
+        : "The owner approved and the share is active.",
+    };
+  }
+
   /** The landed row of an MCP/A2A service with this exact type, target and label, when it is kept connected. */
   async function activeServiceRow(type: "mcp" | "a2a", target: ServiceTarget, label: string): Promise<Record<string, unknown> | undefined> {
     const service = (await listLocalServices()).find((candidate) => candidate.type === type && candidate.label === label
@@ -394,10 +527,28 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
     return real;
   }
 
-  /** The owner channel: the web page's confirmed shares. Model/MCP/A2A are unchanged; http/folder go through the pending approval flow. */
+  /** The owner channel's list/stop, for the relay's share management view: the proof binds the action, and for stop the exact share id. Stopping is not origin-restricted, as on the agent channel. */
+  async function handleOwnerListStop(args: Record<string, unknown>, meta: unknown, action: "list" | "stop"): Promise<unknown> {
+    if (action === "list") {
+      onlyArgs(args, ["action", "type", "device"], "an owner-confirmed list");
+      const type = args.type as PortShareType | undefined;
+      if (type !== undefined && !PORT_SHARE_TYPES.includes(type)) throw new Error("type must be one of model, mcp, a2a, http, folder.");
+      requirePortShareProof(meta, { action });
+      return listResult(type, true);
+    }
+    onlyArgs(args, ["action", "type", "id", "device"], "an owner-confirmed stop");
+    const type = args.type as PortShareType | undefined;
+    if (type !== undefined && !PORT_SHARE_TYPES.includes(type)) throw new Error("type must be one of model, mcp, a2a, http, folder.");
+    const id = text(args, "id", 128);
+    requirePortShareProof(meta, { action, id });
+    return stopShareById(id, { ...registryDeps, shareControl, ...(type ? { type } : {}) });
+  }
+
+  /** The owner channel: the web page's confirmed shares. Model/MCP/A2A are unchanged; http/folder land a relay-minted grant or go through the pending approval flow. */
   async function handleOwner(args: Record<string, unknown>, meta: unknown, signal: AbortSignal): Promise<unknown> {
     const action = args.action;
-    if (action !== "probe" && action !== "share") throw new Error("action must be one of probe, share.");
+    if (action === "list" || action === "stop") return handleOwnerListStop(args, meta, action);
+    if (action !== "probe" && action !== "share") throw new Error("action must be one of probe, share, list, stop.");
     const type = args.type as PortShareType;
     if (!OWNER_PORT_SHARE_TYPES.includes(type)) throw new Error("type must be one of model, mcp, a2a, http, folder.");
     if (type === "http" || type === "folder") return handleOwnerPage(args, meta, action, type);
@@ -424,52 +575,77 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
   }
 
   /**
-   * The owner channel for http/folder: the web page confirmed the exact target (a loopback port, or an absolute folder path), and the
-   * link grant still comes only from the confirm-level `shares.create` — either claimed here with the `approvalCode` the web page had
-   * the owner confirm, or initiated by the device, which returns `pending_approval` with the approval link for the owner to finish.
-   * The landed share is a page-share record with origin `owner`, supervised like every other http/folder share. No argument can carry
-   * a grant: anything but the target and its parameters is refused.
+   * The owner channel for http/folder: the web page confirmed the exact target (a loopback port, or an absolute folder path). With a
+   * `grant` the relay has already minted the link grant there and the device lands it directly; without one the grant still comes
+   * from the confirm-level `shares.create`, claimed with the `approvalCode` the web page had the owner confirm or initiated by the
+   * device, which returns `pending_approval` with the approval link for the owner to finish. Either way the landed share is a
+   * page-share record with origin `owner`, supervised like every other http/folder share.
    */
   async function handleOwnerPage(args: Record<string, unknown>, meta: unknown, action: "probe" | "share", type: "http" | "folder"): Promise<unknown> {
     const now = new Date().toISOString();
+    // Once the proof checks out, a share that carries a minted grant but cannot land — an out-of-bounds lifetime, a folder that
+    // cannot be shared, an argument this device does not take — revokes that grant instead of leaving it live unsupervised. A proof
+    // that does not check out never touches the grant.
+    const revokeOnFailure = async (error: unknown): Promise<never> => {
+      if (action === "share" && args.grant !== undefined) await revokeGrantQuietly(args.grant);
+      throw error;
+    };
     if (type === "http") {
-      onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "rewriteHost", "approvalCode", "device"], `an owner-confirmed http ${action}`);
+      if (args.grant === undefined) onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "ttlSeconds", "rewriteHost", "approvalCode", "grant", "device"], `an owner-confirmed http ${action}`);
       const port = portOf(args);
-      requirePortShareProof(meta, { action, type, url: `http://127.0.0.1:${port}` });
-      const label = labelOf(args);
-      const visibility = visibilityOf(args);
-      const ttlHours = ttlHoursOf(args, 8);
-      if (args.rewriteHost !== undefined && typeof args.rewriteHost !== "boolean") throw new Error("rewriteHost must be a boolean.");
-      const rewriteHost = args.rewriteHost === true;
-      const approvalCode = approvalCodeOf(args);
-      const reachable = await (options.probePort ?? probeLoopback)(port);
+      requirePortShareProof(meta, { action, type, port });
+      let label: string | undefined, visibility!: FolderVisibility, ttlHours: number | undefined;
+      let rewriteHost = false, approvalCode: string | undefined, grant: unknown;
+      try {
+        onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "ttlSeconds", "rewriteHost", "approvalCode", "grant", "device"], `an owner-confirmed http ${action}`);
+        label = labelOf(args);
+        visibility = visibilityOf(args, true);
+        ttlHours = ttlOf(args, "http").ttlHours;
+        if (args.rewriteHost !== undefined && typeof args.rewriteHost !== "boolean") throw new Error("rewriteHost must be a boolean.");
+        rewriteHost = args.rewriteHost === true;
+        approvalCode = approvalCodeOf(args);
+        grant = grantArgOf(args, action, approvalCode);
+      } catch (error) { return revokeOnFailure(error); }
+      let reachable: boolean;
+      try { reachable = await (options.probePort ?? probeLoopback)(port); }
+      catch (error) {
+        if (grant === undefined) throw error;
+        reachable = false;
+      }
       if (action === "probe") return { type, target: `127.0.0.1:${port}`, port, reachable };
+      if (grant !== undefined) {
+        return landOwnerGrant({ kind: "http", port, ...(label ? { label } : {}), visibility, ttlHours: ttlHours!, rewriteHost, grant, reachable });
+      }
       if (!reachable) throw new Error(`Nothing is listening on 127.0.0.1:${port}. Start the service first, then share it; no approval was asked for.`);
       return sharePage({
         id: `pend_${randomBytes(12).toString("hex")}`, kind: "http", port,
-        ...(label ? { label } : {}), origin: "owner", visibility, ttlHours, ...(rewriteHost ? { rewriteHost } : {}),
+        ...(label ? { label } : {}), origin: "owner", visibility, ttlHours: ttlHours!, ...(rewriteHost ? { rewriteHost } : {}),
         dedupKey: JSON.stringify(["http", port, visibility, ttlHours, rewriteHost, label ?? ""]),
         status: "pending_approval", createdAt: now, updatedAt: now,
       }, approvalCode);
     }
-    onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "approvalCode", "device"], `an owner-confirmed folder ${action}`);
+    if (args.grant === undefined) onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "ttlSeconds", "approvalCode", "grant", "device"], `an owner-confirmed folder ${action}`);
     const path = text(args, "path", 4096);
     // The proof binds the exact path string the owner confirmed; symlinks resolve only after it checks out.
-    requirePortShareProof(meta, { action, type, url: path });
-    const root = await resolveOwnerFolder(path);
-    const label = labelOf(args);
-    const visibility = visibilityOf(args);
-    if (args.ttlHours !== undefined && args.ttlDays !== undefined) throw new Error("Use either ttlHours (up to 24) or ttlDays (2 to 30), not both.");
-    let ttlHours: number | undefined;
-    let folderDays: number | undefined;
-    if (args.ttlDays !== undefined) {
-      if (typeof args.ttlDays !== "number" || !Number.isInteger(args.ttlDays) || args.ttlDays < 2 || args.ttlDays > 30) throw new Error("ttlDays must be a whole number from 2 to 30.");
-      folderDays = args.ttlDays;
-    } else {
-      ttlHours = ttlHoursOf(args, 8);
-    }
-    const approvalCode = approvalCodeOf(args);
+    requirePortShareProof(meta, { action, type, path });
+    let label: string | undefined, visibility!: FolderVisibility, ttlHours: number | undefined, folderDays: number | undefined;
+    let approvalCode: string | undefined, grant: unknown, root!: string;
+    try {
+      onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "ttlSeconds", "approvalCode", "grant", "device"], `an owner-confirmed folder ${action}`);
+      label = labelOf(args);
+      visibility = visibilityOf(args, true);
+      ({ ttlHours, folderDays } = ttlOf(args, "folder"));
+      approvalCode = approvalCodeOf(args);
+      grant = grantArgOf(args, action, approvalCode);
+      root = await resolveOwnerFolder(path);
+    } catch (error) { return revokeOnFailure(error); }
     if (action === "probe") return { type, target: root, path: root, reachable: true };
+    if (grant !== undefined) {
+      return landOwnerGrant({
+        kind: "folder", root, ...(label ? { label } : {}), visibility,
+        ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderDays !== undefined ? { folderDays } : {}), grant,
+      });
+    }
     return sharePage({
       id: `pend_${randomBytes(12).toString("hex")}`, kind: "folder", root,
       ...(label ? { label } : {}), origin: "owner", visibility,
@@ -498,7 +674,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
       onlyArgs(args, ["action", "type", "device"], "list");
       const type = args.type as PortShareType | undefined;
       if (type !== undefined && !PORT_SHARE_TYPES.includes(type)) throw new Error("type must be one of model, mcp, a2a, http, folder.");
-      return { shares: await listAllShares(type, registryDeps) };
+      return listResult(type, false);
     }
     if (action === "stop") {
       onlyArgs(args, ["action", "type", "id", "device"], "stop");
@@ -514,7 +690,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
       const port = portOf(args);
       const label = labelOf(args);
       const visibility = visibilityOf(args);
-      const ttlHours = ttlHoursOf(args, 8);
+      const { ttlHours } = ttlOf(args, "http");
       if (args.rewriteHost !== undefined && typeof args.rewriteHost !== "boolean") throw new Error("rewriteHost must be a boolean.");
       const rewriteHost = args.rewriteHost === true;
       const reachable = await (options.probePort ?? probeLoopback)(port);
@@ -523,7 +699,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
       const now = new Date().toISOString();
       return sharePage({
         id: `pend_${randomBytes(12).toString("hex")}`, kind: "http", port,
-        ...(label ? { label } : {}), origin: "agent", visibility, ttlHours, ...(rewriteHost ? { rewriteHost } : {}),
+        ...(label ? { label } : {}), origin: "agent", visibility, ttlHours: ttlHours!, ...(rewriteHost ? { rewriteHost } : {}),
         dedupKey: JSON.stringify(["http", port, visibility, ttlHours, rewriteHost, label ?? ""]),
         status: "pending_approval", createdAt: now, updatedAt: now,
       });
@@ -534,15 +710,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
       const root = await resolveAgentFolder(text(args, "path", 1024), context);
       const label = labelOf(args);
       const visibility = visibilityOf(args);
-      if (args.ttlHours !== undefined && args.ttlDays !== undefined) throw new Error("Use either ttlHours (up to 24) or ttlDays (2 to 30), not both.");
-      let ttlHours: number | undefined;
-      let folderDays: number | undefined;
-      if (args.ttlDays !== undefined) {
-        if (typeof args.ttlDays !== "number" || !Number.isInteger(args.ttlDays) || args.ttlDays < 2 || args.ttlDays > 30) throw new Error("ttlDays must be a whole number from 2 to 30.");
-        folderDays = args.ttlDays;
-      } else {
-        ttlHours = ttlHoursOf(args, 8);
-      }
+      const { ttlHours, folderDays } = ttlOf(args, "folder");
       if (action === "probe") return { type, target: root, path: root, reachable: true };
       const now = new Date().toISOString();
       return sharePage({

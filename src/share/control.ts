@@ -13,8 +13,8 @@ const APPROVAL_WAIT_MAX_MS = 30 * 60_000;
 
 export interface ShareHeartbeat { readonly active: boolean; readonly reason?: string; readonly remainingBytes: number; readonly expiresAt: string }
 
-/** Who may open a share, after signing in to Frely: only its owner (default), the owner's Team members, or (only where the platform Owner allows public shares) anyone who has the address. */
-export type FolderVisibility = "self" | "team" | "link";
+/** Who may open a share, after signing in to Frely: only its owner (default), the owner's Team members, or (only where the platform Owner allows public shares) anyone who has the address. `users` (the users named for it) is chosen only on the owner's web page and arrives with an owner-confirmed share; an agent or the CLI never chooses it. */
+export type FolderVisibility = "self" | "team" | "link" | "users";
 export const FOLDER_VISIBILITIES: readonly FolderVisibility[] = ["self", "team", "link"];
 
 /** The owner's one-time approval for a share, as the daemon hands it to whoever must show the link (a terminal, or an AI client to pass on). */
