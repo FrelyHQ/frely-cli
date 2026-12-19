@@ -11,10 +11,11 @@ import { isShareOrigin, type ShareOrigin } from "./origin.js";
  * (0600) and a record is dropped as soon as its link has expired. An http share is local-only and always 127.0.0.1:<port>; a folder share
  * names the absolute folder the daemon serves read-only. Records written by older versions (no `kind`) are http shares from the CLI.
  *
- * The same file holds pending shares: an agent-started http/folder share whose owner approval is still outstanding. The approval code and
- * the share's parameters are saved before the link is handed back, so a daemon restart resumes the wait instead of losing the share.
- * Denied, expired and failed pendings stay listed for a day so the agent can see the outcome; a cancelled one is a tombstone that tells a
- * late-arriving grant to revoke itself instead of going live.
+ * The same file holds pending shares: a share whose owner approval is still outstanding — an agent-started http/folder link, an
+ * agent-proposed MCP/A2A registration (loopback target in `host`/`protocol`/`port`), or an owner-started http/folder link from the web page.
+ * The approval code and the share's parameters are saved before the link is handed back, so a daemon restart resumes the wait instead of
+ * losing the share. Denied, expired and failed pendings stay listed for a day so the caller can see the outcome; a cancelled one is a
+ * tombstone that tells a late-arriving grant or registration to undo itself instead of going live.
  */
 export interface PageShare {
   readonly port: number;
@@ -39,8 +40,11 @@ export type PendingShareStatus = "pending_approval" | "denied" | "expired" | "fa
 
 export interface PendingPageShare {
   readonly id: string;
-  readonly kind: "http" | "folder";
+  readonly kind: "http" | "folder" | "mcp" | "a2a";
   readonly port?: number;
+  /** MCP/A2A pendings: the exact loopback target the owner is asked to approve (`protocol://host:port`). */
+  readonly host?: string;
+  readonly protocol?: "http" | "https";
   readonly root?: string;
   readonly label?: string;
   readonly origin: ShareOrigin;
@@ -60,7 +64,7 @@ export interface PendingPageShare {
 
 interface State { version: 1; shares: PageShare[]; pending: PendingPageShare[] }
 
-/** How many agent shares may wait for the owner's approval at once. */
+/** How many shares may wait for the owner's approval at once, across every kind. */
 export const MAX_PENDING_PAGE_SHARES = 8;
 const TERMINAL_RETENTION_MS = 24 * 3600_000;
 
@@ -198,6 +202,21 @@ export async function completePendingPageShare(id: string, share: PageShare): Pr
 }
 
 /**
+ * Removes a pending share that is still waiting, once its outcome has landed elsewhere (an MCP/A2A registration saved as a local service).
+ * False when it was stopped (or vanished) while the owner approved: the caller then undoes what landed and nothing goes live.
+ */
+export async function completePendingShare(id: string): Promise<boolean> {
+  return mutate((state) => {
+    const current = state.pending.find((pending) => pending.id === id);
+    if (!current || current.status !== "pending_approval") return { state, result: false, write: false };
+    return {
+      state: { version: 1, shares: state.shares, pending: state.pending.filter((pending) => pending.id !== id) },
+      result: true, write: true,
+    };
+  });
+}
+
+/**
  * Stops a pending share: a waiting one becomes a cancelled tombstone (so its grant, if the approval lands later, revokes itself), a
  * denied/expired/failed one is dropped. False when there is no such pending share any more (it may have just gone active).
  */
@@ -259,17 +278,21 @@ async function readState(): Promise<State> {
 function parsePending(entry: unknown): PendingPageShare | undefined {
   const row = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
   if (typeof row.id !== "string" || !/^pend_[0-9a-f]{24}$/u.test(row.id)) return undefined;
-  if (row.kind !== "http" && row.kind !== "folder") return undefined;
+  if (row.kind !== "http" && row.kind !== "folder" && row.kind !== "mcp" && row.kind !== "a2a") return undefined;
   if (row.status !== "pending_approval" && row.status !== "denied" && row.status !== "expired" && row.status !== "failed" && row.status !== "cancelled") return undefined;
   if (typeof row.dedupKey !== "string" || !row.dedupKey) return undefined;
   const port = typeof row.port === "number" ? row.port : undefined;
-  if (row.kind === "http" && (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535)) return undefined;
+  if (row.kind !== "folder" && (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535)) return undefined;
+  const service = row.kind === "mcp" || row.kind === "a2a";
+  if (service && (typeof row.host !== "string" || !row.host || row.host.length > 255)) return undefined;
+  if (service && row.protocol !== undefined && row.protocol !== "http" && row.protocol !== "https") return undefined;
   if (row.kind === "folder" && (typeof row.root !== "string" || !row.root)) return undefined;
   return {
     id: row.id, kind: row.kind, status: row.status, dedupKey: row.dedupKey,
     origin: isShareOrigin(row.origin) ? row.origin : "agent",
     visibility: row.visibility === "team" || row.visibility === "link" ? row.visibility : "self",
     ...(port !== undefined ? { port } : {}),
+    ...(service ? { host: row.host as string, ...(row.protocol === "https" ? { protocol: "https" as const } : {}) } : {}),
     ...(typeof row.root === "string" && row.root ? { root: row.root } : {}),
     ...(typeof row.label === "string" && row.label ? { label: row.label } : {}),
     ...(typeof row.ttlHours === "number" && Number.isFinite(row.ttlHours) ? { ttlHours: row.ttlHours } : {}),

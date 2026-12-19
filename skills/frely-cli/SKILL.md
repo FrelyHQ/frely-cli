@@ -40,7 +40,7 @@ Run `frely doctor --json` to see whether the CLI is signed in. If not, run `frel
 
 ## Previewing a dev server for the user
 
-When you start a dev server for the user to look at (the log says `Local: http://localhost:3000`, or similar), give them a Frely link instead of a localhost address they may not be able to open. The unified `port_share` device tool is the way when you have it; it also shares a workspace folder read-only (`type=folder`, path relative to the workspace), a loopback model server (`type=model`), and lists/stops every share (`action=list|stop`). Agents may only name loopback ports and workspace folders; registering an MCP/A2A service is the owner's (web page or CLI).
+When you start a dev server for the user to look at (the log says `Local: http://localhost:3000`, or similar), give them a Frely link instead of a localhost address they may not be able to open. The unified `port_share` device tool is the way when you have it; it also shares a workspace folder read-only (`type=folder`, path relative to the workspace), a loopback model server (`type=model`), and lists/stops every share (`action=list|stop`). Agents may only name loopback ports and workspace folders; an MCP/A2A service on a loopback port can be proposed the same way (`type=mcp|a2a`, probe first) and is registered only after the owner approves the exact target and label.
 
 1. Take the port from the server's own log. Never guess a port, and never share a port you did not start for this task.
 2. Probe first: `port_share` with `action=probe, type=http, port=<port>`. Then `action=share` with the same port (add `ttlHours` or `visibility=team|link` only if the user asked; defaults are 8 hours and owner-only).

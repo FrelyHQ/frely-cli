@@ -12,7 +12,7 @@ import { listLocalServices, saveLocalService, serviceTargetOf } from "./service-
 
 /**
  * The one list/stop view over every share on this computer, whatever backend keeps it: model Providers, registered MCP/A2A services,
- * http page shares, folder shares and agent shares still waiting for the owner's approval. Rows are built field by field from a
+ * http page shares, folder shares and shares still waiting for the owner's approval (agent- or owner-started, any type). Rows are built field by field from a
  * whitelist, so a grant's frps token and other session internals can never reach a caller. `origin` says who created the share; records
  * from before origins were kept read as `cli`. Stopping is not origin-restricted: an agent may stop a share the owner or the CLI made.
  */
@@ -34,6 +34,8 @@ export interface ShareListRow {
   readonly approvalExpiresAt?: string;
   readonly ttlHours?: number;
   readonly folderDays?: number;
+  /** When the share (or its pending approval) was created, when the record knows; the management view sorts and ages rows by it. */
+  readonly createdAt?: string;
   readonly error?: string;
   readonly configureUrl?: string;
 }
@@ -62,18 +64,24 @@ export function pageShareRow(share: PageShare): ShareListRow {
     background: true,
     // The tunnel is not currently connected; the share is still approved and the daemon is retrying, so say why.
     ...(share.lastError ? { error: share.lastError } : {}),
+    ...(share.createdAt ? { createdAt: share.createdAt } : {}),
   };
 }
 
 export function pendingShareRow(pending: PendingPageShare, now: number = Date.now()): ShareListRow {
   const expired = pending.status === "pending_approval" && pending.approvalExpiresAt !== undefined && Date.parse(pending.approvalExpiresAt) <= now;
+  const service = pending.kind === "mcp" || pending.kind === "a2a";
   return {
     id: pending.id, type: pending.kind,
     status: expired ? "expired" : pending.status === "cancelled" ? "failed" : pending.status,
     origin: pending.origin,
     ...(pending.label ? { label: pending.label } : {}),
-    ...(pending.kind === "folder" ? (pending.root ? { target: pending.root } : {}) : { target: `127.0.0.1:${pending.port}` }),
-    visibility: pending.visibility,
+    ...(pending.kind === "folder" ? (pending.root ? { target: pending.root } : {})
+      : service ? { target: serviceTargetUrl({ protocol: pending.protocol ?? "http", host: pending.host ?? "127.0.0.1", port: pending.port! }) }
+      : { target: `127.0.0.1:${pending.port}` }),
+    ...(service ? {} : { visibility: pending.visibility }),
+    background: true,
+    createdAt: pending.createdAt,
     ...(pending.status === "pending_approval" && pending.approvalUrl ? { approvalUrl: pending.approvalUrl } : {}),
     ...(pending.status === "pending_approval" && pending.approvalCode ? { approvalCode: pending.approvalCode } : {}),
     ...(pending.approvalExpiresAt ? { approvalExpiresAt: pending.approvalExpiresAt } : {}),
@@ -100,7 +108,7 @@ export async function listAllShares(type?: PortShareType, deps: ShareRegistryDep
       rows.push({
         id: provider.providerId, type: "model", status: provider.pending ? "pending_approval" : "active",
         origin: provider.origin ?? "cli", label: provider.name, target: provider.baseUrl,
-        models: [...provider.models], ...(configureUrl ? { configureUrl } : {}),
+        models: [...provider.models], ...(provider.createdAt ? { createdAt: provider.createdAt } : {}), ...(configureUrl ? { configureUrl } : {}),
       });
     }
   }
@@ -111,6 +119,7 @@ export async function listAllShares(type?: PortShareType, deps: ShareRegistryDep
         id: service.serviceShareId, type: service.type, status: service.background ? "active" : "stopped",
         origin: service.origin ?? "cli", label: service.label,
         target: serviceTargetUrl(serviceTargetOf(service)), background: service.background,
+        ...(service.createdAt ? { createdAt: service.createdAt } : {}),
       });
     }
   }
@@ -119,10 +128,10 @@ export async function listAllShares(type?: PortShareType, deps: ShareRegistryDep
       const row = pageShareRow(share);
       if (!type || row.type === type) rows.push(row);
     }
-    for (const pending of await listPendingPageShares().catch(() => [])) {
-      if (pending.status === "cancelled") continue;
-      if (!type || pending.kind === type) rows.push(pendingShareRow(pending));
-    }
+  }
+  for (const pending of await listPendingPageShares().catch(() => [])) {
+    if (pending.status === "cancelled") continue;
+    if (!type || pending.kind === type) rows.push(pendingShareRow(pending));
   }
   return rows;
 }
@@ -156,7 +165,7 @@ export async function stopShareById(id: string, deps: ShareRegistryDeps & { shar
         id, type: pending.kind, origin: pending.origin, ...(pending.label ? { label: pending.label } : {}),
         status: pending.status === "pending_approval" ? "cancelled" : "already_ended",
         note: pending.status === "pending_approval"
-          ? "The pending share is cancelled. If the owner approves it anyway, the grant is revoked and nothing goes live."
+          ? "The pending share is cancelled. If the owner approves it anyway, the grant or registration is undone and nothing goes live."
           : `The share had already ended (${pending.status}); its record is cleared.`,
       };
     }
