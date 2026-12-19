@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import test from "node:test";
-import { describeFrpcExit, parseShareArguments, runShare, waitForTunnel, type FrpcProcess, type ShareDeps } from "./run.js";
+import { describeFrpcExit, httpShareLabel, parseFolderShareArguments, parseShareArguments, runShare, waitForTunnel, type FrpcProcess, type ShareDeps } from "./run.js";
 import { frpcConfigToml, sandboxProxyUrl, type ShareGrant } from "./frpc-config.js";
 import type { ShareControl, ShareHeartbeat } from "./control.js";
 
@@ -219,4 +219,17 @@ test("inside the sandbox frpc is sent through the sandbox proxy; outside nothing
   assert.equal(sandboxProxyUrl({ SANDBOX_RUNTIME: "1", HTTPS_PROXY: "not a url", ALL_PROXY: "socks5h://localhost:9" }), "socks5h://localhost:9");
   assert.match(frpcConfigToml(grant(), 45678, env), /transport\.proxyURL = "http:\/\/u:p@localhost:51234"/u);
   assert.doesNotMatch(frpcConfigToml(grant(), 45678, {}), /proxyURL/u);
+});
+
+test("arguments: --label and folder --background", () => {
+  assert.deepEqual(parseShareArguments(["3000", "--label", " preview "]), { port: 3000, label: "preview", rewriteHost: false, json: false });
+  assert.equal(parseShareArguments(["3000", "--label=preview"]).label, "preview");
+  assert.throws(() => parseShareArguments(["3000", "--label", ""]), /--label/u);
+  assert.throws(() => parseShareArguments(["3000", "--label", "x".repeat(61)]), /--label/u);
+  assert.equal(httpShareLabel(3000, "preview"), "127.0.0.1:3000 — preview");
+  assert.equal(httpShareLabel(3000), "127.0.0.1:3000");
+  const folder = parseFolderShareArguments(["docs", "--background", "--label", "Docs", "--visibility", "team", "--ttl", "3d", "--json"]);
+  assert.deepEqual([folder.folder, folder.background, folder.label, folder.folderVisibility, folder.folderDays, folder.json], ["docs", true, "Docs", "team", 3, true]);
+  assert.equal(parseFolderShareArguments(["docs"]).background, undefined);
+  assert.throws(() => parseFolderShareArguments(["docs", "--label"]), /--label/u);
 });

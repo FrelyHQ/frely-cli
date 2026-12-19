@@ -2,12 +2,13 @@ import { DEFAULT_LOCAL_MODEL_URLS, fetchLocalModelIds, LocalModelAuthError, prob
 import { shareLocalProvider } from "./share.js";
 import { isSupportedLocalModelName, listLocalProviders, normalizeLocalOpenAiBaseUrl, normalizeLoopbackOpenAiBaseUrl } from "./state.js";
 import { readConfig } from "../auth.js";
+import type { ShareOrigin } from "../share/origin.js";
 
 /** The daemon's side of the `local_models` device tool: it probes and shares from the daemon process, never from the command sandbox. */
 export interface LocalModelsHub {
   /** `confirmed`: the owner confirmed `url` on the Frely web page, so it may be any address this computer can reach; otherwise only loopback is probed. */
   list(url: string | undefined, signal: AbortSignal, options?: { confirmed?: boolean }): Promise<unknown>;
-  share(input: { url: string; models?: string[]; name?: string; creator?: boolean; slot?: string; confirmed?: boolean }, signal: AbortSignal): Promise<unknown>;
+  share(input: { url: string; models?: string[]; name?: string; creator?: boolean; slot?: string; confirmed?: boolean; origin?: ShareOrigin }, signal: AbortSignal): Promise<unknown>;
 }
 
 const PROBE_TIMEOUT_MS = 2_000;
@@ -36,7 +37,7 @@ export interface LocalModelsHubOptions {
 export function createLocalModelsHub(options: LocalModelsHubOptions = {}): LocalModelsHub {
   return {
     async list(url, signal, listOptions = {}) {
-      const shared = (await listLocalProviders()).map((provider) => ({ providerId: provider.providerId, name: provider.name, url: provider.baseUrl, models: provider.models, ...(provider.pending ? { pending: true } : {}) }));
+      const shared = (await listLocalProviders()).filter((provider) => !provider.localOnly).map((provider) => ({ providerId: provider.providerId, name: provider.name, url: provider.baseUrl, models: provider.models, origin: provider.origin ?? "cli", ...(provider.pending ? { pending: true } : {}) }));
       if (url) {
         const confirmed = listOptions.confirmed === true;
         const normalized = confirmed ? normalizeLocalOpenAiBaseUrl(url) : normalizeLoopbackOpenAiBaseUrl(url);
@@ -55,7 +56,7 @@ export function createLocalModelsHub(options: LocalModelsHubOptions = {}): Local
       signal.throwIfAborted();
       const invalid = input.models?.find((model) => !isSupportedLocalModelName(model));
       if (invalid !== undefined) throw new Error(`Model name "${invalid}" is not supported: no whitespace, no leading or trailing "/", no "//".`);
-      const result = await (options.share ?? shareLocalProvider)({ driver: "openai-compatible", url: input.url, ...(input.models?.length ? { models: input.models } : {}), ...(input.name ? { name: input.name } : {}), ...(input.creator ? { creator: true } : {}), ...(input.slot ? { slot: input.slot } : {}), ...(input.confirmed ? { lan: true } : {}), installService: false }, () => undefined);
+      const result = await (options.share ?? shareLocalProvider)({ driver: "openai-compatible", url: input.url, ...(input.models?.length ? { models: input.models } : {}), ...(input.name ? { name: input.name } : {}), ...(input.creator ? { creator: true } : {}), ...(input.slot ? { slot: input.slot } : {}), ...(input.confirmed ? { lan: true } : {}), installService: false, origin: input.origin ?? "agent" }, () => undefined);
       if (result.needsKey) {
         // The server wants an API key: the Provider is prepared without models, and the key is set on Frely's web page (never through this tool).
         return { providerId: result.provider.providerId, slot: result.slot, models: [], ...(result.resumed ? { resumed: true } : {}), needsKey: true, configureUrl: result.configureUrl, notice: SHARE_NOTICE };

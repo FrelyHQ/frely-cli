@@ -1,65 +1,272 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { FolderVisibility } from "./control.js";
 import { parseShareGrant, type ShareGrant } from "./frpc-config.js";
+import { isShareOrigin, type ShareOrigin } from "./origin.js";
 
 /**
- * A web-page share (`frely service share --type http --background`) that the owner approved and the background service keeps connected.
- * The session grant holds the frps token, so the file is private (0600) and a record is dropped as soon as its link has expired.
- * The port is local-only and always 127.0.0.1: nothing here lets a client choose another address.
+ * A web-page or folder share the owner approved and the background service keeps connected (`frely service share --type http|folder
+ * --background`, or an agent's `port_share` once the owner approved it). The session grant holds the frps token, so the file is private
+ * (0600) and a record is dropped as soon as its link has expired. An http share is local-only and always 127.0.0.1:<port>; a folder share
+ * names the absolute folder the daemon serves read-only. Records written by older versions (no `kind`) are http shares from the CLI.
+ *
+ * The same file holds pending shares: an agent-started http/folder share whose owner approval is still outstanding. The approval code and
+ * the share's parameters are saved before the link is handed back, so a daemon restart resumes the wait instead of losing the share.
+ * Denied, expired and failed pendings stay listed for a day so the agent can see the outcome; a cancelled one is a tombstone that tells a
+ * late-arriving grant to revoke itself instead of going live.
  */
 export interface PageShare {
   readonly port: number;
   readonly rewriteHost: boolean;
   readonly grant: ShareGrant;
+  readonly kind?: "http" | "folder";
+  /** Folder shares: the absolute folder served read-only. */
+  readonly root?: string;
+  readonly label?: string;
+  readonly origin?: ShareOrigin;
+  readonly visibility?: FolderVisibility;
+  /** Same target and parameters as a pending share: a repeated share returns this one instead of asking again. */
+  readonly dedupKey?: string;
+  readonly createdAt?: string;
 }
 
-interface State { version: 1; shares: PageShare[] }
+export type PendingShareStatus = "pending_approval" | "denied" | "expired" | "failed" | "cancelled";
+
+export interface PendingPageShare {
+  readonly id: string;
+  readonly kind: "http" | "folder";
+  readonly port?: number;
+  readonly root?: string;
+  readonly label?: string;
+  readonly origin: ShareOrigin;
+  readonly visibility: FolderVisibility;
+  readonly ttlHours?: number;
+  readonly folderDays?: number;
+  readonly rewriteHost?: boolean;
+  readonly dedupKey: string;
+  readonly status: PendingShareStatus;
+  readonly approvalCode?: string;
+  readonly approvalUrl?: string;
+  readonly approvalExpiresAt?: string;
+  readonly error?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+interface State { version: 1; shares: PageShare[]; pending: PendingPageShare[] }
+
+/** How many agent shares may wait for the owner's approval at once. */
+export const MAX_PENDING_PAGE_SHARES = 8;
+const TERMINAL_RETENTION_MS = 24 * 3600_000;
 
 export function pageShareStatePath(): string {
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "frely", "page-shares.json");
+}
+
+/** In-process listeners (the daemon's supervisor) told the moment a record changes, so a stop aborts frpc at once instead of at the next poll. */
+const listeners = new Set<() => void>();
+export function onPageSharesChanged(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function notifyChanged(): void {
+  for (const listener of listeners) { try { listener(); } catch { /* a listener never breaks a write */ } }
+}
+
+/** Writes in this process are serialized: the hub, the supervisor and a stop must not clobber each other's read-modify-write. */
+let writeQueue: Promise<unknown> = Promise.resolve();
+function mutate<T>(work: (state: State) => { state: State; result: T; write: boolean }): Promise<T> {
+  const run = writeQueue.then(async () => {
+    const current = await readState();
+    const { state, result, write } = work(current);
+    if (write) await writeState(prune(state));
+    return result;
+  });
+  writeQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function prune(state: State): State {
+  const now = Date.now();
+  return {
+    version: 1,
+    shares: state.shares.filter((share) => Date.parse(share.grant.expiresAt) > now),
+    pending: state.pending.filter((pending) => pending.status === "pending_approval" || now - Date.parse(pending.updatedAt) < TERMINAL_RETENTION_MS),
+  };
 }
 
 export async function listPageShares(now: number = Date.now()): Promise<PageShare[]> {
   return (await readState()).shares.filter((share) => Date.parse(share.grant.expiresAt) > now);
 }
 
-export async function savePageShare(share: PageShare): Promise<void> {
-  const state = await readState();
-  const shares = state.shares.filter((candidate) => candidate.grant.id !== share.grant.id && Date.parse(candidate.grant.expiresAt) > Date.now());
-  shares.push(share);
-  await writeState({ version: 1, shares });
+export async function listPendingPageShares(): Promise<PendingPageShare[]> {
+  return [...(await readState()).pending];
 }
 
-export async function removePageShare(sessionId: string): Promise<void> {
-  const state = await readState();
-  const shares = state.shares.filter((share) => share.grant.id !== sessionId);
-  if (shares.length !== state.shares.length) await writeState({ version: 1, shares });
+export async function savePageShare(share: PageShare): Promise<void> {
+  await mutate((state) => ({
+    state: { version: 1, pending: state.pending, shares: [...state.shares.filter((candidate) => candidate.grant.id !== share.grant.id), share] },
+    result: undefined, write: true,
+  }));
+}
+
+export async function removePageShare(sessionId: string): Promise<boolean> {
+  return mutate((state) => {
+    const shares = state.shares.filter((share) => share.grant.id !== sessionId);
+    return { state: { version: 1, shares, pending: state.pending }, result: shares.length !== state.shares.length, write: shares.length !== state.shares.length };
+  });
+}
+
+export type ReservePendingResult =
+  | { readonly outcome: "reserved"; readonly pending: PendingPageShare }
+  | { readonly outcome: "existing-pending"; readonly pending: PendingPageShare }
+  | { readonly outcome: "existing-active"; readonly share: PageShare }
+  | { readonly outcome: "limit"; readonly limit: number };
+
+/**
+ * Saves a pending share unless the same target and parameters are already active or waiting (the caller then returns that one), or too
+ * many shares already wait for approval. One read-modify-write, so two shares racing in this process cannot both reserve.
+ */
+export async function reservePendingPageShare(pending: PendingPageShare, limit: number = MAX_PENDING_PAGE_SHARES): Promise<ReservePendingResult> {
+  return mutate<ReservePendingResult>((state) => {
+    const now = Date.now();
+    const active = state.shares.find((share) => share.dedupKey === pending.dedupKey && Date.parse(share.grant.expiresAt) > now);
+    if (active) return { state, result: { outcome: "existing-active", share: active }, write: false };
+    const waiting = state.pending.find((candidate) => candidate.dedupKey === pending.dedupKey && candidate.status === "pending_approval"
+      && !(candidate.approvalExpiresAt && Date.parse(candidate.approvalExpiresAt) <= now));
+    if (waiting) return { state, result: { outcome: "existing-pending", pending: waiting }, write: false };
+    if (state.pending.filter((candidate) => candidate.status === "pending_approval").length >= limit) {
+      return { state, result: { outcome: "limit", limit }, write: false };
+    }
+    return { state: { version: 1, shares: state.shares, pending: [...state.pending, pending] }, result: { outcome: "reserved", pending }, write: true };
+  });
+}
+
+/** Records the approval link/code on a pending share, or its final denied/expired/failed outcome. A cancelled tombstone is left alone. */
+export async function updatePendingPageShare(id: string, patch: Partial<Pick<PendingPageShare, "status" | "approvalCode" | "approvalUrl" | "approvalExpiresAt" | "error">>): Promise<PendingPageShare | undefined> {
+  return mutate((state) => {
+    const current = state.pending.find((pending) => pending.id === id);
+    if (!current || current.status === "cancelled") return { state, result: current, write: false };
+    const updated: PendingPageShare = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    return {
+      state: { version: 1, shares: state.shares, pending: state.pending.map((pending) => pending.id === id ? updated : pending) },
+      result: updated, write: true,
+    };
+  });
+}
+
+/**
+ * Turns an approved pending share into an active one in a single write. False when the pending share was stopped (or vanished) while the
+ * owner approved: the caller then revokes the grant and nothing goes live.
+ */
+export async function completePendingPageShare(id: string, share: PageShare): Promise<boolean> {
+  return mutate((state) => {
+    const current = state.pending.find((pending) => pending.id === id);
+    if (!current || current.status !== "pending_approval") return { state, result: false, write: false };
+    return {
+      state: {
+        version: 1,
+        shares: [...state.shares.filter((candidate) => candidate.grant.id !== share.grant.id), share],
+        pending: state.pending.filter((pending) => pending.id !== id),
+      },
+      result: true, write: true,
+    };
+  });
+}
+
+/**
+ * Stops a pending share: a waiting one becomes a cancelled tombstone (so its grant, if the approval lands later, revokes itself), a
+ * denied/expired/failed one is dropped. False when there is no such pending share any more (it may have just gone active).
+ */
+export async function cancelPendingPageShare(id: string): Promise<PendingPageShare | undefined> {
+  return mutate((state) => {
+    const current = state.pending.find((pending) => pending.id === id);
+    if (!current) return { state, result: undefined, write: false };
+    if (current.status !== "pending_approval") {
+      return { state: { version: 1, shares: state.shares, pending: state.pending.filter((pending) => pending.id !== id) }, result: current, write: true };
+    }
+    const cancelled: PendingPageShare = { ...current, status: "cancelled", updatedAt: new Date().toISOString() };
+    return {
+      state: { version: 1, shares: state.shares, pending: state.pending.map((pending) => pending.id === id ? cancelled : pending) },
+      result: cancelled, write: true,
+    };
+  });
 }
 
 async function readState(): Promise<State> {
   const raw = await readFile(pageShareStatePath(), "utf8").catch(() => null);
-  if (!raw) return { version: 1, shares: [] };
+  if (!raw) return { version: 1, shares: [], pending: [] };
   let value: unknown;
-  try { value = JSON.parse(raw); } catch { return { version: 1, shares: [] }; }
-  const record = value as { version?: unknown; shares?: unknown } | null;
-  if (!record || record.version !== 1 || !Array.isArray(record.shares)) return { version: 1, shares: [] };
+  try { value = JSON.parse(raw); } catch { return { version: 1, shares: [], pending: [] }; }
+  const record = value as { version?: unknown; shares?: unknown; pending?: unknown } | null;
+  if (!record || record.version !== 1 || !Array.isArray(record.shares)) return { version: 1, shares: [], pending: [] };
   const shares: PageShare[] = [];
   for (const entry of record.shares) {
     const row = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
     const port = Number(row.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-    try { shares.push({ port, rewriteHost: row.rewriteHost === true, grant: parseShareGrant(row.grant) }); } catch { /* a damaged record is dropped */ }
+    if (!Number.isInteger(port) || port < 0 || port > 65535) continue;
+    const kind = row.kind === "folder" ? "folder" as const : row.kind === "http" ? "http" as const : undefined;
+    if (kind === "folder" && (typeof row.root !== "string" || !row.root)) continue;
+    if (kind !== "folder" && port < 1) continue;
+    try {
+      shares.push({
+        port, rewriteHost: row.rewriteHost === true, grant: parseShareGrant(row.grant),
+        ...(kind ? { kind } : {}),
+        ...(typeof row.root === "string" && row.root ? { root: row.root } : {}),
+        ...(typeof row.label === "string" && row.label ? { label: row.label } : {}),
+        ...(isShareOrigin(row.origin) ? { origin: row.origin } : {}),
+        ...(row.visibility === "self" || row.visibility === "team" || row.visibility === "link" ? { visibility: row.visibility } : {}),
+        ...(typeof row.dedupKey === "string" && row.dedupKey ? { dedupKey: row.dedupKey } : {}),
+        ...(typeof row.createdAt === "string" && row.createdAt ? { createdAt: row.createdAt } : {}),
+      });
+    } catch { /* a damaged record is dropped */ }
   }
-  return { version: 1, shares };
+  const pending: PendingPageShare[] = [];
+  if (Array.isArray(record.pending)) {
+    for (const entry of record.pending) {
+      const parsed = parsePending(entry);
+      if (parsed) pending.push(parsed);
+    }
+  }
+  return { version: 1, shares, pending };
+}
+
+function parsePending(entry: unknown): PendingPageShare | undefined {
+  const row = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+  if (typeof row.id !== "string" || !/^pend_[0-9a-f]{24}$/u.test(row.id)) return undefined;
+  if (row.kind !== "http" && row.kind !== "folder") return undefined;
+  if (row.status !== "pending_approval" && row.status !== "denied" && row.status !== "expired" && row.status !== "failed" && row.status !== "cancelled") return undefined;
+  if (typeof row.dedupKey !== "string" || !row.dedupKey) return undefined;
+  const port = typeof row.port === "number" ? row.port : undefined;
+  if (row.kind === "http" && (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535)) return undefined;
+  if (row.kind === "folder" && (typeof row.root !== "string" || !row.root)) return undefined;
+  return {
+    id: row.id, kind: row.kind, status: row.status, dedupKey: row.dedupKey,
+    origin: isShareOrigin(row.origin) ? row.origin : "agent",
+    visibility: row.visibility === "team" || row.visibility === "link" ? row.visibility : "self",
+    ...(port !== undefined ? { port } : {}),
+    ...(typeof row.root === "string" && row.root ? { root: row.root } : {}),
+    ...(typeof row.label === "string" && row.label ? { label: row.label } : {}),
+    ...(typeof row.ttlHours === "number" && Number.isFinite(row.ttlHours) ? { ttlHours: row.ttlHours } : {}),
+    ...(typeof row.folderDays === "number" && Number.isInteger(row.folderDays) ? { folderDays: row.folderDays } : {}),
+    ...(row.rewriteHost === true ? { rewriteHost: true } : {}),
+    ...(typeof row.approvalCode === "string" && /^[A-Za-z]{8}$/u.test(row.approvalCode) ? { approvalCode: row.approvalCode.toUpperCase() } : {}),
+    ...(typeof row.approvalUrl === "string" && row.approvalUrl ? { approvalUrl: row.approvalUrl } : {}),
+    ...(typeof row.approvalExpiresAt === "string" && row.approvalExpiresAt ? { approvalExpiresAt: row.approvalExpiresAt } : {}),
+    ...(typeof row.error === "string" && row.error ? { error: row.error } : {}),
+    createdAt: typeof row.createdAt === "string" && row.createdAt ? row.createdAt : new Date(0).toISOString(),
+    updatedAt: typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date(0).toISOString(),
+  };
 }
 
 async function writeState(state: State): Promise<void> {
   const path = pageShareStatePath();
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await chmod(dirname(path), 0o700).catch(() => undefined);
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const temp = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   await rename(temp, path);
   await chmod(path, 0o600).catch(() => undefined);
+  notifyChanged();
 }

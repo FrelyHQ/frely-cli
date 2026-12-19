@@ -96,13 +96,14 @@ test("local_models is listed only when the daemon injects a hub, and its actions
   try {
     const tool = (await withHub.client.listTools()).tools.find((candidate) => candidate.name === "local_models");
     assert.ok(tool);
+    assert.match(tool.description ?? "", /port_share type=model/u);
     assert.match(tool.description ?? "", /Provider slot/u);
     assert.match(tool.description ?? "", /models_list/u);
     assert.deepEqual([tool.annotations?.readOnlyHint, tool.annotations?.openWorldHint], [false, true]);
     await withHub.client.callTool({ name: "local_models", arguments: { action: "list", url: "http://127.0.0.1:1234/v1" } });
     const shared = await withHub.client.callTool({ name: "local_models", arguments: { action: "share", url: "http://127.0.0.1:1234/v1", models: [" a/b ", ""], name: "Mine" } });
     assert.deepEqual(JSON.parse((shared.content as Array<{ text: string }>)[0]!.text), { providerId: "prv_x", slot: "personal", models: ["a/b"], notice: "n" });
-    assert.deepEqual(calls, [["list", "http://127.0.0.1:1234/v1"], ["share", { url: "http://127.0.0.1:1234/v1", models: ["a/b"], name: "Mine" }]]);
+    assert.deepEqual(calls, [["list", "http://127.0.0.1:1234/v1"], ["share", { url: "http://127.0.0.1:1234/v1", origin: "agent", models: ["a/b"], name: "Mine" }]]);
     const noUrl = await withHub.client.callTool({ name: "local_models", arguments: { action: "share" } });
     assert.equal(noUrl.isError, true);
     const badAction = await withHub.client.callTool({ name: "local_models", arguments: { action: "drop" } });
@@ -128,5 +129,50 @@ test("an endpoint that wants a key is reported with the web page to set it on, a
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("port_share is listed only when the daemon injects a hub, and calls reach it with the workspace root", async () => {
+  const root = await mkdtemp(join(tmpdir(), "frely-cli-port-share-mcp-"));
+  const calls: unknown[] = [];
+  const hub = {
+    async handle(args: Record<string, unknown>, _meta: unknown, _signal: AbortSignal, context?: { workspaceRoot?: string }) {
+      calls.push([args, context?.workspaceRoot]);
+      return { shares: [] };
+    },
+    async resumePending() { return undefined; },
+  };
+  const connect = async (withHub: boolean) => {
+    const server = await createMcpServer(root, withHub ? { portShare: hub } : {});
+    const client = new Client({ name: "t", version: "1" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return { client, server };
+  };
+  const plain = await connect(false);
+  assert.ok(!(await plain.client.listTools()).tools.some((tool) => tool.name === "port_share"));
+  const refused = await plain.client.callTool({ name: "port_share", arguments: { action: "list" } });
+  assert.equal(refused.isError, true);
+  await plain.client.close(); await plain.server.close();
+  const withHub = await connect(true);
+  try {
+    const tool = (await withHub.client.listTools()).tools.find((candidate) => candidate.name === "port_share");
+    assert.ok(tool);
+    assert.match(tool.description ?? "", /probe first/u);
+    assert.match(tool.description ?? "", /pending_approval/u);
+    assert.match(tool.description ?? "", /Do not share the same target again/u);
+    const properties = (tool.inputSchema as { properties: Record<string, { enum?: string[] }> }).properties;
+    assert.deepEqual(properties.action?.enum, ["probe", "share", "list", "stop"]);
+    assert.deepEqual(properties.type?.enum, ["model", "mcp", "a2a", "http", "folder"]);
+    assert.ok(!("device" in properties), "the relay adds the device; the schema does not repeat it");
+    const listed = await withHub.client.callTool({ name: "port_share", arguments: { action: "list" } });
+    assert.deepEqual(JSON.parse((listed.content as Array<{ text: string }>)[0]!.text), { shares: [] });
+    assert.equal(calls.length, 1);
+    const [args, workspaceRoot] = calls[0] as [Record<string, unknown>, string];
+    assert.deepEqual(args, { action: "list" });
+    assert.ok(workspaceRoot.endsWith(root.split("/").pop()!));
+  } finally {
+    await withHub.client.close(); await withHub.server.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,8 +1,14 @@
+import { watch, type FSWatcher } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import { startGateway } from "./gateway.js";
 import { ensureFrpc } from "./frpc.js";
 import { accountShareControl, type ShareControl } from "./control.js";
-import { listPageShares, removePageShare, savePageShare, type PageShare } from "./page-state.js";
-import { probeLoopback, runShare, spawnFrpcProcess, type ShareDeps, type ShareOptions } from "./run.js";
+import { startFolderServer } from "./folder-server.js";
+import {
+  listPageShares, onPageSharesChanged, pageShareStatePath, removePageShare, savePageShare, type PageShare,
+} from "./page-state.js";
+import { httpShareLabel, probeLoopback, runShare, spawnFrpcProcess, type ShareDeps, type ShareOptions } from "./run.js";
 
 const POLL_MS = 10_000;
 const MIB = 1024 * 1024;
@@ -15,36 +21,71 @@ export interface BackgroundShareDeps {
   /** Installs / restarts the background service so it picks the share up. */
   readonly installDaemon: () => Promise<void>;
   readonly write: (text: string) => void;
+  /** Folder shares: validates the folder (and resolves its real path) exactly as the serving folder server will. */
+  readonly validateFolder?: (root: string) => Promise<string>;
 }
 
 /**
- * `frely service share --type http --port <n> --background`: asks Frely for the share (the owner approves in the browser; this waits), saves it, and hands
- * it to the background service, which runs frpc outside the command sandbox and keeps it until the link expires. The command then exits with the link.
- * Only 127.0.0.1:<port> can ever be shared this way.
+ * `frely service share --type http --port <n> --background` and `--type folder <path> --background`: asks Frely for the share (the owner
+ * approves in the browser; this waits), saves it, and hands it to the background service, which runs frpc (and, for a folder, the
+ * read-only file server) outside the command sandbox and keeps it until the link expires. The command then exits with the link. An http
+ * share is only ever 127.0.0.1:<port>; a folder share only the folder named here.
  */
 export async function runBackgroundShare(options: ShareOptions, deps: BackgroundShareDeps): Promise<number> {
-  if (!(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
+  const folder = options.folder !== undefined;
+  let root: string | undefined;
+  if (folder) {
+    root = await (deps.validateFolder ?? validateFolderRoot)(options.folder!);
+  } else if (!(await deps.probe(options.port))) {
+    throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
+  }
   const control = await deps.control();
-  const grant = await control.create({
-    ttlSeconds: Math.round((options.ttlHours ?? BACKGROUND_DEFAULT_TTL_HOURS) * 3600),
+  const grant = await control.create(folder
+    ? {
+        ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : { ttlSeconds: Math.round((options.ttlHours ?? BACKGROUND_DEFAULT_TTL_HOURS) * 3600) }),
+        folderLabel: options.label ?? (basename(root!) || "folder"), folderPath: root!,
+        ...(options.label !== undefined ? { label: options.label } : {}),
+        ...(options.folderVisibility !== undefined ? { folderVisibility: options.folderVisibility } : {}),
+      }
+    : {
+        ttlSeconds: Math.round((options.ttlHours ?? BACKGROUND_DEFAULT_TTL_HOURS) * 3600),
+        label: httpShareLabel(options.port, options.label),
+        ...(options.folderVisibility !== undefined ? { visibility: options.folderVisibility } : {}),
+      });
+  const record: PageShare = {
+    port: folder ? 0 : options.port, rewriteHost: options.rewriteHost === true, grant,
+    kind: folder ? "folder" : "http",
+    ...(root !== undefined ? { root } : {}),
+    ...(options.label !== undefined ? { label: options.label } : {}),
+    origin: "cli",
     ...(options.folderVisibility !== undefined ? { visibility: options.folderVisibility } : {}),
-  });
+    createdAt: new Date().toISOString(),
+  };
   try {
-    await savePageShare({ port: options.port, rewriteHost: options.rewriteHost === true, grant });
+    await savePageShare(record);
     await deps.installDaemon();
   } catch (error) {
     await control.revoke(grant.id).catch(() => undefined);
     await removePageShare(grant.id).catch(() => undefined);
     throw error;
   }
-  const visibility = grant.share?.visibility ?? "self";
-  if (options.json) deps.write(`${JSON.stringify({ id: grant.id, url: grant.url, expiresAt: grant.expiresAt, visibility, background: true })}\n`);
-  else {
-    deps.write(`Sharing http://127.0.0.1:${options.port} (kept connected by the background service)\n  ${grant.url}\n`);
-    deps.write(`Visibility: ${visibility}${visibility === "link" ? "" : " (visitors sign in to Frely)"}. Expires ${grant.expiresAt}. ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC).\n`);
-    deps.write("It works only while the service on that port and this computer are online. Run the command again after it expires.\n");
+  const url = grant.folder?.url ?? grant.url;
+  const expiresAt = grant.folder?.expiresAt ?? grant.expiresAt;
+  const visibility = grant.folder?.visibility ?? grant.share?.visibility ?? options.folderVisibility ?? "self";
+  if (options.json) {
+    deps.write(`${JSON.stringify({ id: grant.id, type: record.kind, url, expiresAt, visibility, background: true, ...(options.label !== undefined ? { label: options.label } : {}), ...(folder ? { root } : { port: options.port }) })}\n`);
+  } else {
+    deps.write(`Sharing ${folder ? `folder ${root} (read only)` : `http://127.0.0.1:${options.port}`} (kept connected by the background service)\n  ${url}\n`);
+    deps.write(`Visibility: ${visibility}${visibility === "link" ? "" : " (visitors sign in to Frely)"}. Expires ${expiresAt}. ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC).\n`);
+    deps.write(`It works only while ${folder ? "this computer is" : "the service on that port and this computer are"} online. Stop it with \`frely service stop ${grant.id}\`; run the command again after it expires.\n`);
   }
   return 0;
+}
+
+/** Starts the folder server once to apply its refusals (too broad, credentials, not a folder) and learn the real path, then closes it. */
+async function validateFolderRoot(folder: string): Promise<string> {
+  const server = await startFolderServer({ root: folder });
+  try { return server.root; } finally { await server.close().catch(() => undefined); }
 }
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -56,24 +97,92 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Runs inside the device daemon: every approved page share that has not expired is connected once; when it ends (expiry, revoke, allowance) its record is removed. */
+interface RunningShare { readonly abort: AbortController; readonly done: Promise<void>; readonly key: string }
+
+function shareKey(share: PageShare): string {
+  return JSON.stringify([share.kind ?? "http", share.port, share.root ?? "", share.rewriteHost, share.grant.expiresAt]);
+}
+
+/**
+ * Runs inside the device daemon: every approved http/folder share that has not expired is connected once (a folder share starts its
+ * read-only file server first, then frpc), and the set is reconciled whenever the state file changes, so deleting a record — a stop —
+ * aborts its frpc and folder server at once instead of at the next poll. A share that ends on its own (expiry, revoke, allowance) has
+ * its record removed; a daemon shutdown keeps records and grants, so shares reconnect after a restart.
+ */
 export async function supervisePageShares(options: { signal: AbortSignal; log: (text: string) => void; pollMs?: number; list?: () => Promise<PageShare[]>; deps?: Partial<ShareDeps> }): Promise<void> {
-  const running = new Map<string, Promise<void>>();
-  /** A session that has ended is never connected again, even if a list read before its record was removed still shows it. */
+  const running = new Map<string, RunningShare>();
+  /** A session that has ended on its own is never connected again, even if a list read before its record was removed still shows it. */
   const ended = new Set<string>();
-  while (!options.signal.aborted) {
-    const shares = await (options.list ?? listPageShares)().catch(() => []);
-    for (const share of shares) {
-      const id = share.grant.id;
-      if (running.has(id) || ended.has(id)) continue;
-      const run = runShare({ port: share.port, rewriteHost: share.rewriteHost, json: true, grant: share.grant }, {
-        control: accountShareControl, ensureFrpc: () => ensureFrpc({ log: () => undefined }), startGateway, spawnFrpc: spawnFrpcProcess, probe: probeLoopback,
-        write: (text) => options.log(`Page share ${share.grant.url}: ${text.trimEnd()}`), signal: options.signal, ...options.deps,
-      }).then((code) => { options.log(`Page share ${share.grant.url} ended (${code}).`); }, (error) => { options.log(`Page share ${share.grant.url}: ${error instanceof Error ? error.message : String(error)}`); })
-        .finally(async () => { ended.add(id); await removePageShare(id).catch(() => undefined); running.delete(id); });
-      running.set(id, run);
+  let reconciling: Promise<void> | undefined;
+  let reconcileAgain = false;
+
+  const start = (share: PageShare): void => {
+    const id = share.grant.id;
+    const abort = new AbortController();
+    const onParent = () => abort.abort();
+    options.signal.addEventListener("abort", onParent, { once: true });
+    const kind = share.kind ?? "http";
+    const done = runShare({
+      port: share.port, rewriteHost: share.rewriteHost, json: true, grant: share.grant, keepGrantOnAbort: true,
+      ...(kind === "folder" && share.root ? { folder: share.root } : {}),
+      ...(share.label ? { label: share.label } : {}),
+    }, {
+      control: accountShareControl, ensureFrpc: () => ensureFrpc({ log: () => undefined }), startGateway, spawnFrpc: spawnFrpcProcess, probe: probeLoopback,
+      write: (text) => options.log(`Page share ${share.grant.url}: ${text.trimEnd()}`), signal: abort.signal, ...options.deps,
+    }).then((code) => { options.log(`Page share ${share.grant.url} ended (${code}).`); }, (error) => { options.log(`Page share ${share.grant.url}: ${error instanceof Error ? error.message : String(error)}`); })
+      .finally(async () => {
+        options.signal.removeEventListener("abort", onParent);
+        running.delete(id);
+        if (options.signal.aborted) return; // daemon shutdown: keep the record and grant for the next start
+        if (abort.signal.aborted) return; // stopped by deleting the record: the stop already revoked the grant
+        ended.add(id);
+        await removePageShare(id).catch(() => undefined);
+      });
+    running.set(id, { abort, done, key: shareKey(share) });
+  };
+
+  const reconcile = async (): Promise<void> => {
+    const wanted = await (options.list ?? listPageShares)().catch(() => []);
+    const wantedById = new Map(wanted.map((share) => [share.grant.id, share]));
+    for (const [id, entry] of [...running]) {
+      const current = wantedById.get(id);
+      if (!current || shareKey(current) !== entry.key) {
+        entry.abort.abort();
+        await entry.done;
+      }
     }
-    await abortableSleep(options.pollMs ?? POLL_MS, options.signal);
+    if (options.signal.aborted) return;
+    for (const share of wanted) {
+      if (running.has(share.grant.id) || ended.has(share.grant.id)) continue;
+      start(share);
+    }
+  };
+  const scheduleReconcile = (): void => {
+    if (reconciling) { reconcileAgain = true; return; }
+    reconciling = (async () => {
+      do { reconcileAgain = false; await reconcile(); } while (reconcileAgain && !options.signal.aborted);
+    })().catch((error) => options.log(`Page shares: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => { reconciling = undefined; });
+  };
+
+  const offChanged = onPageSharesChanged(scheduleReconcile);
+  let watcher: FSWatcher | undefined;
+  try {
+    const dir = dirname(pageShareStatePath());
+    await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    watcher = watch(dir, (_event, filename) => { if (!filename || String(filename).startsWith("page-shares.json")) scheduleReconcile(); });
+    watcher.on("error", () => undefined);
+  } catch { /* the poll below still reconciles */ }
+  try {
+    while (!options.signal.aborted) {
+      scheduleReconcile();
+      await reconciling;
+      await abortableSleep(options.pollMs ?? POLL_MS, options.signal);
+    }
+  } finally {
+    offChanged();
+    watcher?.close();
+    for (const entry of running.values()) entry.abort.abort();
+    await Promise.all([...running.values()].map((entry) => entry.done));
   }
-  await Promise.all([...running.values()]);
 }

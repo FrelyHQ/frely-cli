@@ -1,15 +1,17 @@
 import { isLoopbackHost } from "../provider/state.js";
 
 /**
- * The shared half of "device port share": a model, MCP or A2A endpoint that this computer can reach (this computer, a LAN or Tailscale
- * address, a host name, or a public https address only this computer may use) is registered with Frely, and this computer forwards to that
- * one confirmed address and nothing else. Model shares forward through the Device Relay and finish as a Provider; MCP and A2A shares forward
- * through frp. Both use the same target rules, the same confirmation and the same web entry (the relay-made `port_share` tool).
+ * The shared half of "device port share", the one `port_share` tool for everything this computer shares: a model, MCP or A2A endpoint, a
+ * loopback web page (http) and a read-only folder. Two channels reach it. The owner's web page confirms an exact URL (see
+ * `requirePortShareProof`), so model/MCP/A2A shares may name any address this computer can reach. An AI client has no proof and is held to
+ * loopback (or a workspace folder), with the owner's browser approval for http and folder links.
  */
-export type PortShareType = "model" | "mcp" | "a2a";
-export const PORT_SHARE_TYPES: readonly PortShareType[] = ["model", "mcp", "a2a"];
+export type PortShareType = "model" | "mcp" | "a2a" | "http" | "folder";
+export const PORT_SHARE_TYPES: readonly PortShareType[] = ["model", "mcp", "a2a", "http", "folder"];
+/** The types the owner's web page can confirm today; http and folder from the web page are a later phase. */
+export const OWNER_PORT_SHARE_TYPES: readonly PortShareType[] = ["model", "mcp", "a2a"];
 
-/** Relay-made, never listed: the owner's port share from the Frely web page. */
+/** The unified share tool, listed by the daemon; the owner's web calls arrive through the relay with a proof in `_meta`. */
 export const PORT_SHARE_TOOL = "port_share";
 /** The owner's web confirmation, bound to one action, type and exact URL; the relay strips this key from client calls. */
 export const PORT_SHARE_META_KEY = "frely/port-share";
@@ -49,7 +51,12 @@ export function isLoopbackTarget(target: Pick<ServiceTarget, "host">): boolean {
 
 export interface PortShareProofExpectation { readonly action: string; readonly type: PortShareType; readonly url: string }
 
-/** Checks that the call carries the owner's web confirmation for exactly this action, type and URL. A call without it (an AI client's) is refused. */
+/** Whether the call carries an owner web confirmation at all. Its presence selects the owner channel; a wrong proof is refused, never downgraded to the agent channel. */
+export function hasPortShareProof(meta: unknown): boolean {
+  return Boolean(meta && typeof meta === "object" && (meta as Record<string, unknown>)[PORT_SHARE_META_KEY]);
+}
+
+/** Checks that the call carries the owner's web confirmation for exactly this action, type and URL. */
 export function requirePortShareProof(meta: unknown, expected: PortShareProofExpectation): void {
   const proof = meta && typeof meta === "object" ? (meta as Record<string, unknown>)[PORT_SHARE_META_KEY] as Record<string, unknown> | undefined : undefined;
   if (!proof || typeof proof.approvalId !== "string" || !proof.approvalId || proof.action !== expected.action || proof.type !== expected.type || proof.url !== expected.url) {

@@ -22,11 +22,16 @@ export interface ShareOptions {
   /** Who may open a shared folder (`--visibility self|team|link`); only the owner when absent. */
   readonly folderVisibility?: FolderVisibility;
   readonly rewriteHost?: boolean;
+  /** `--label <text>`: shown on the approval page and in share lists. */
+  readonly label?: string;
   readonly json?: boolean;
   /** `--background` (web page share): the owner's approval is obtained here, then the background service keeps the share connected; see `page-share.ts`. */
   readonly background?: boolean;
   /** A session already opened (and approved) by `frely service share --background`; `runShare` then uses it instead of asking Frely for one. */
   readonly grant?: ShareGrant;
+  /** The daemon supervising an approved share: an abort (daemon restart, or the record was stopped and revoked elsewhere) disconnects frpc
+   * without revoking the grant, so the share can reconnect after a restart. Foreground shares revoke on Ctrl+C as before. */
+  readonly keepGrantOnAbort?: boolean;
 }
 
 /** `stderr` is frpc's own log tail (stdout and stderr together): frpc logs to stdout, so the reason for an exit is there. `onOutput` hands over each chunk of it. */
@@ -91,9 +96,16 @@ const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_FAILURES = 3;
 const MIB = 1024 * 1024;
 
+/** A share label from `--label`: 1 to 60 characters, no control characters. */
+export function parseShareLabel(value: string | undefined): string {
+  const label = (value ?? "").trim();
+  if (label.length < 1 || label.length > 60 || /[\u0000-\u001f\u007f]/u.test(label)) throw new Error("--label must be 1 to 60 characters.");
+  return label;
+}
+
 /** `frely service share --type folder <path> [--ttl 8h|24h|2d..30d]`: the arguments after the type words. */
 export function parseFolderShareArguments(args: readonly string[]): ShareOptions {
-  let folder: string | undefined, ttlHours = FOLDER_DEFAULT_TTL_HOURS, folderDays: number | undefined, folderVisibility: FolderVisibility | undefined, json = false;
+  let folder: string | undefined, ttlHours = FOLDER_DEFAULT_TTL_HOURS, folderDays: number | undefined, folderVisibility: FolderVisibility | undefined, label: string | undefined, json = false, background = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--ttl" || arg.startsWith("--ttl=")) {
@@ -108,21 +120,24 @@ export function parseFolderShareArguments(args: readonly string[]): ShareOptions
       const found = FOLDER_VISIBILITIES.find((candidate) => candidate === value);
       if (!found) throw new Error(VISIBILITY_ERROR);
       folderVisibility = found;
-    } else if (arg === "--json") json = true;
+    } else if (arg === "--label" || arg.startsWith("--label=")) {
+      label = parseShareLabel(arg === "--label" ? args[++i] : arg.slice("--label=".length));
+    } else if (arg === "--background") background = true;
+    else if (arg === "--json") json = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.\n${folderShareUsage()}`);
     else if (folder === undefined) folder = arg;
     else throw new Error(`Usage: ${folderShareUsage()}`);
   }
   if (folder === undefined) throw new Error(`Usage: ${folderShareUsage()}`);
-  return { port: 0, folder, ttlHours, ...(folderDays !== undefined ? { folderDays } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), json };
+  return { port: 0, folder, ttlHours, ...(folderDays !== undefined ? { folderDays } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), ...(label !== undefined ? { label } : {}), ...(background ? { background } : {}), json };
 }
 
 export function folderShareUsage(): string {
-  return "frely service share --type folder <path> [--ttl 8h|24h|2d..30d] [--visibility self|team|link] [--json]";
+  return "frely service share --type folder <path> [--ttl 8h|24h|2d..30d] [--visibility self|team|link] [--label <text>] [--background] [--json]";
 }
 
 export function parseShareArguments(args: readonly string[]): ShareOptions {
-  let port: number | undefined, ttlHours: number | undefined, folderVisibility: FolderVisibility | undefined;
+  let port: number | undefined, ttlHours: number | undefined, folderVisibility: FolderVisibility | undefined, label: string | undefined;
   let rewriteHost = false, json = false, background = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -134,6 +149,8 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
       const found = FOLDER_VISIBILITIES.find((candidate) => candidate === value);
       if (!found) throw new Error(VISIBILITY_ERROR);
       folderVisibility = found;
+    } else if (arg === "--label" || arg.startsWith("--label=")) {
+      label = parseShareLabel(arg === "--label" ? args[++i] : arg.slice("--label=".length));
     } else if (arg === "--rewrite-host") rewriteHost = true;
     else if (arg === "--background") background = true;
     else if (arg === "--json") json = true;
@@ -144,7 +161,7 @@ export function parseShareArguments(args: readonly string[]): ShareOptions {
     } else throw new Error(`Usage: ${shareUsage()}`);
   }
   if (port === undefined) throw new Error(`Usage: ${shareUsage()}`);
-  return { port, ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), rewriteHost, json, ...(background ? { background } : {}) };
+  return { port, ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderVisibility !== undefined ? { folderVisibility } : {}), ...(label !== undefined ? { label } : {}), rewriteHost, json, ...(background ? { background } : {}) };
 }
 
 /** A web page share's `--ttl`: hours (`2`, `0.5`, `8h`) or days (`7d`), at most 30 days like a folder share. */
@@ -156,7 +173,15 @@ export function parseHttpTtlHours(value: string): number {
 }
 
 export function shareUsage(): string {
-  return "frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--rewrite-host] [--background] [--json]\n       frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]";
+  return "frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--label <text>] [--rewrite-host] [--background] [--json]\n       frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]";
+}
+
+/**
+ * The label an http share carries to the approval page: built by the daemon/CLI around the exact loopback target, so the owner always
+ * sees which port they are approving; a caller-chosen label only ever appears as a suffix.
+ */
+export function httpShareLabel(port: number, label?: string): string {
+  return label ? `127.0.0.1:${port} — ${label}` : `127.0.0.1:${port}`;
 }
 
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
@@ -172,7 +197,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = options.grant ?? await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: basename(folderServer!.root) || "folder", folderPath: folderServer!.root } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
+    grant = options.grant ?? await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: options.label ?? (basename(folderServer!.root) || "folder"), folderPath: folderServer!.root, ...(options.label !== undefined ? { label: options.label } : {}) } : options.label !== undefined ? { label: httpShareLabel(options.port, options.label) } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
   } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
   interface Tunnel { grant: ShareGrant; gateway: Awaited<ReturnType<typeof startGateway>>; frpc: FrpcProcess; directory: string; configTimer: ReturnType<typeof setTimeout> }
   let current: Tunnel | undefined;
@@ -200,7 +225,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
     t.frpc.kill();
     await t.gateway.close().catch(() => undefined);
     await rm(t.directory, { recursive: true, force: true }).catch(() => undefined);
-    await control.revoke(t.grant.id).catch(() => undefined);
+    if (!(options.keepGrantOnAbort && deps.signal.aborted)) await control.revoke(t.grant.id).catch(() => undefined);
   };
   try {
     current = await openTunnel(grant);
@@ -231,7 +256,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
     if (expiry) clearTimeout(expiry);
     await closeTunnel(current);
     await folderServer?.close().catch(() => undefined);
-    if (!current) await control.revoke(grant.id).catch(() => undefined);
+    if (!current && !(options.keepGrantOnAbort && deps.signal.aborted)) await control.revoke(grant.id).catch(() => undefined);
   }
 }
 

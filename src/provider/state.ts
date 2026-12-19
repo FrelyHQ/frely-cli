@@ -1,6 +1,7 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { isShareOrigin, type ShareOrigin } from "../share/origin.js";
 
 export interface LocalProviderBinding {
   providerId: string;
@@ -20,6 +21,8 @@ export interface LocalProviderBinding {
   hasKey?: boolean;
   /** Calls the endpoint may serve at once, for local tasks and remote buyers together. Default: 1 on loopback, 6 elsewhere. */
   maxConcurrent?: number;
+  /** Who shared it; absent on bindings saved by older versions (read as `cli`). */
+  origin?: ShareOrigin;
 }
 
 export const LOCAL_ONLY_PROVIDER_ID = /^lcl_[0-9a-f]{24}$/u;
@@ -149,6 +152,7 @@ function parseProvider(value: unknown): LocalProviderBinding {
     ...(record.localOnly === true ? { localOnly: true } : {}),
     ...(record.hasKey === true ? { hasKey: true } : {}),
     ...(typeof record.maxConcurrent === "number" ? { maxConcurrent: record.maxConcurrent } : {}),
+    ...(isShareOrigin(record.origin) ? { origin: record.origin } : {}),
   };
   validateProvider(provider);
   return provider;
