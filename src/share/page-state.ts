@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { FolderVisibility } from "./control.js";
@@ -266,7 +266,15 @@ async function writeState(state: State): Promise<void> {
   await chmod(dirname(path), 0o700).catch(() => undefined);
   const temp = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-  await rename(temp, path);
+  // On Windows a rename onto a file another reader has open fails briefly (EPERM/EBUSY/EACCES): list polls read this file while a
+  // denial or an ended share's removal is being recorded, and one failed rename would lose that outcome for good. Retry, as the run stores do.
+  for (let attempt = 0; ; attempt += 1) {
+    try { await rename(temp, path); break; } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 50 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) { await rm(temp, { force: true }).catch(() => undefined); throw error; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
   await chmod(path, 0o600).catch(() => undefined);
   notifyChanged();
 }

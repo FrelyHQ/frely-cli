@@ -153,7 +153,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
             await updatePendingPageShare(pending.id, {
               approvalCode: info.approvalCode, approvalUrl: info.approvalUrl,
               ...(info.expiresAt ? { approvalExpiresAt: info.expiresAt } : {}),
-            }).catch(() => undefined);
+            }).catch((error) => { log(`Port share ${pending.id}: could not record its approval link: ${error instanceof Error ? error.message : String(error)}`); });
             onApproval?.(info);
           },
         });
@@ -172,15 +172,10 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
         }
         log(`Port share ${pending.kind} ${pending.kind === "folder" ? pending.root : `127.0.0.1:${pending.port}`} is active: ${grant.folder?.url ?? grant.url}`);
       } catch (error) {
-        if (error instanceof ShareApprovalError) {
-          await updatePendingPageShare(pending.id, {
-            status: error.status === "denied" ? "denied" : "expired", error: error.message,
-          }).catch(() => undefined);
-        } else {
-          await updatePendingPageShare(pending.id, {
-            status: "failed", error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-          }).catch(() => undefined);
-        }
+        const status = error instanceof ShareApprovalError ? (error.status === "denied" ? "denied" : "expired") : "failed";
+        await updatePendingPageShare(pending.id, {
+          status, error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        }).catch((writeError) => { log(`Port share ${pending.id}: could not record its ${status} outcome: ${writeError instanceof Error ? writeError.message : String(writeError)}`); });
         log(`Port share ${pending.id} did not start: ${error instanceof Error ? error.message : String(error)}`);
       }
     })().finally(() => { completing.delete(pending.id); });
@@ -230,14 +225,20 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
     const completion = completePending(reserved.pending, undefined, (info) => { approval = info; announce(); });
     const waitMs = options.approvalWaitMs ?? 25_000;
     await Promise.race([completion, announced, new Promise((done) => { const timer = setTimeout(done, waitMs); timer.unref?.(); })]);
+    if (approval) {
+      // The link is out: answer with the pending share as announced, even if the owner has already denied (or approved) it in the
+      // meantime. Re-reading the record here races that outcome — the same call would answer pending_approval, denied or active
+      // depending on which write landed first — and the outcome is read from list, as the note says.
+      return pendingResult({ ...reserved.pending, approvalUrl: approval.approvalUrl, approvalCode: approval.approvalCode, ...(approval.expiresAt ? { approvalExpiresAt: approval.expiresAt } : {}) });
+    }
     const active = (await listPageShares()).find((share) => share.dedupKey === pending.dedupKey);
     if (active) return { ...pageShareRow(active), note: "The owner approved (or no approval was needed) and the share is active." };
     const current = (await listPendingPageShares()).find((candidate) => candidate.id === pending.id);
-    if (current && current.status !== "pending_approval" && current.status !== "cancelled" && !approval) {
-      // The share failed before any approval was asked for; once a link was issued the outcome is read from list instead.
+    if (current && current.status !== "pending_approval" && current.status !== "cancelled") {
+      // No approval link was issued (that case returned above), so this failure is the answer, not an outcome to read from list.
       throw new Error(current.error ?? `The share was not approved (${current.status}).`);
     }
-    return pendingResult(current ?? { ...reserved.pending, ...(approval ? { approvalUrl: approval.approvalUrl, approvalCode: approval.approvalCode, ...(approval.expiresAt ? { approvalExpiresAt: approval.expiresAt } : {}) } : {}) });
+    return pendingResult(current ?? reserved.pending);
   }
 
   async function workspaceRoot(context?: { workspaceRoot?: string }): Promise<string> {

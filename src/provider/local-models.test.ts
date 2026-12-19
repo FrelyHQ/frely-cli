@@ -170,7 +170,12 @@ test("port_share is listed only when the daemon injects a hub, and calls reach i
     assert.equal(calls.length, 1);
     const [args, workspaceRoot] = calls[0] as [Record<string, unknown>, string];
     assert.deepEqual(args, { action: "list" });
-    assert.ok(workspaceRoot.endsWith(root.split("/").pop()!));
+    // The workspace root may be the realpath of root (macOS /var -> /private/var), so compare last segments — splitting on both
+    // separators, because a Windows root is backslash-separated and split("/") would keep the whole path as one segment.
+    const lastSegment = (value: string) => value.split(/[\\/]+/u).filter(Boolean).pop();
+    assert.equal(lastSegment("C:\\Users\\runner\\frely-cli-port-share-mcp-abc"), "frely-cli-port-share-mcp-abc");
+    assert.equal(lastSegment("/tmp/frely-cli-port-share-mcp-abc"), "frely-cli-port-share-mcp-abc");
+    assert.equal(lastSegment(workspaceRoot), lastSegment(root));
   } finally {
     await withHub.client.close(); await withHub.server.close();
     await rm(root, { recursive: true, force: true });

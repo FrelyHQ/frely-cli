@@ -136,7 +136,7 @@ export async function supervisePageShares(options: { signal: AbortSignal; log: (
         if (options.signal.aborted) return; // daemon shutdown: keep the record and grant for the next start
         if (abort.signal.aborted) return; // stopped by deleting the record: the stop already revoked the grant
         ended.add(id);
-        await removePageShare(id).catch(() => undefined);
+        await removePageShare(id).catch((error) => { options.log(`Page share ${share.grant.url}: could not remove its ended record: ${error instanceof Error ? error.message : String(error)}`); });
       });
     running.set(id, { abort, done, key: shareKey(share) });
   };

@@ -101,7 +101,7 @@ async function listRows(f: Fixture, type?: string): Promise<Row[]> {
   return result.shares;
 }
 async function waitFor(check: () => Promise<boolean>, what: string): Promise<void> {
-  for (let waited = 0; waited < 5000; waited += 25) {
+  for (let waited = 0; waited < 10_000; waited += 25) {
     if (await check()) return;
     await new Promise((done) => setTimeout(done, 25));
   }
@@ -173,10 +173,11 @@ test("denied and expired approvals are visible in list and do not block a new sh
   f.share.mode = "deny";
   const denied = await f.hub.handle({ action: "share", type: "http", port: 3000 }, undefined, signal) as Row;
   assert.equal(denied.status, "pending_approval", "the link is returned at once; the outcome is read from list");
-  await waitFor(async () => (await listRows(f, "http"))[0]?.status === "denied", "the denial to be recorded");
+  await waitFor(async () => (await listRows(f, "http")).some((row) => row.id === denied.id && row.status === "denied"), "the denial to be recorded in list");
   f.share.mode = "expire";
-  await f.hub.handle({ action: "share", type: "http", port: 3000 }, undefined, signal);
-  await waitFor(async () => (await listRows(f, "http")).some((row) => row.status === "expired"), "the expiry to be recorded");
+  const expiring = await f.hub.handle({ action: "share", type: "http", port: 3000 }, undefined, signal) as Row;
+  assert.equal(expiring.status, "pending_approval", "the link is returned at once; the outcome is read from list");
+  await waitFor(async () => (await listRows(f, "http")).some((row) => row.id === expiring.id && row.status === "expired"), "the expiry to be recorded in list");
   const rows = await listRows(f, "http");
   assert.deepEqual(rows.map((row) => row.status).sort(), ["denied", "expired"]);
   f.share.mode = "direct";

@@ -63,9 +63,14 @@ test("expired records are ignored, and the daemon connects a live share and remo
     startGateway: (async () => ({ port: 4321, close: async () => undefined })) as never,
     spawnFrpc: (binary: string) => { spawned.push(binary); return { done: Promise.resolve({ code: 1, stderr: "gone" }), kill: () => undefined }; },
   } });
-  for (let i = 0; i < 100 && (await listPageShares()).length > 0; i++) await new Promise((r) => setTimeout(r, 20));
-  abort.abort();
-  await done;
+  try {
+    // Wait for the removal itself, not a fixed number of polls: aborting first would keep the record (a daemon shutdown does), so a
+    // slow Windows runner would fail this test even though the daemon was about to remove it.
+    await waitUntil(async () => (await listPageShares()).length === 0, "the ended share record to be removed");
+  } finally {
+    abort.abort();
+    await done;
+  }
   assert.deepEqual(spawned, ["frpc"]);
   assert.equal((await listPageShares()).length, 0);
 }));
@@ -118,7 +123,7 @@ test("records from older versions (no kind, no pending) still load as http share
 }));
 
 async function waitUntil(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  for (let waited = 0; waited < 5000; waited += 20) {
+  for (let waited = 0; waited < 10_000; waited += 20) {
     if (await check()) return;
     await new Promise((done) => setTimeout(done, 20));
   }
