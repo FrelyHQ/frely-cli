@@ -43,7 +43,7 @@ jobs:
         id: identity
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: ./scripts/release --validate-tag "$RELEASE_TAG"
+        run: node scripts/release-entry.mjs --validate-tag "$RELEASE_TAG"
 
       - name: Prepare static website
         env:

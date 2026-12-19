@@ -2,7 +2,7 @@
   "schema": "project-governance.release-contract.v1",
   "project": "frely-cli",
   "release_type": "publish",
-  "entrypoint": "./scripts/release",
+  "entrypoint": "gh workflow run release-cut.yml -f version={version}",
   "integration_branch": "main",
   "version": {
     "scheme": "semver",

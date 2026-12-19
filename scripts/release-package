@@ -35,7 +35,7 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/release [--version <semver>] [--dry-run]
+Usage: scripts/release-package [--version <semver>] [--dry-run]  (internal; manual releases use: gh workflow run release-cut.yml -f version=X.Y.Z)
 
 Publish frely-cli through the existing vX.Y.Z GitHub Actions workflow.
 If --version is omitted, the next patch after the latest formal vX.Y.Z release is used.
