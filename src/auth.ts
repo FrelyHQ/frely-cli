@@ -229,9 +229,6 @@ export async function waitEmailDeviceLogin(relayInput: string, challenge: EmailD
   }
 }
 
-/** Device MCP request prepared before an install token is redeemed; `privateKeyPem` never leaves this machine. */
-export interface DeviceMcpRequest { privateKeyPem: string; keyThumbprint: string; workspace: string; days: number }
-
 export async function initEmailDeviceLogin(
   relayInput: string,
   email: string,
@@ -326,42 +323,6 @@ export async function completeEmailDeviceLogin(
 }
 
 /**
- * Pre-login install command: a one-time install token gets this CLI's own device code approved, like
- * the email code does. The token is not a credential and is never stored; the caller polls with finishDeviceLogin.
- */
-export async function redeemInstallToken(
-  relayInput: string | undefined,
-  token: string,
-  mcp?: DeviceMcpRequest,
-): Promise<{ relayUrl: string; device: DeviceCodeResponse; user: PublicUser; mcpPreapproval?: string }> {
-  const relayUrl = normalizeRelayUrl(relayInput);
-  await probeCredentialStore();
-  const unreachable = (error: unknown): never => {
-    if (error instanceof TypeError || (error instanceof Error && error.message === "Frely request timed out.")) {
-      throw new Error(`Could not reach ${new URL(relayUrl).host}. Check this computer's internet connection (and proxy settings), then run the install command again.`);
-    }
-    throw error;
-  };
-  const device = await requestDeviceCode(relayUrl).catch(unreachable);
-  const response = await fetchWithTimeout(`${relayUrl}/api/auth/device/install/redeem`, {
-    method: "POST",
-    headers: { "content-type": "application/json", origin: relayUrl, accept: "application/json" },
-    body: JSON.stringify({
-      token,
-      userCode: device.user_code,
-      ...(mcp ? { mcp: { keyThumbprint: mcp.keyThumbprint, workspace: mcp.workspace, days: mcp.days } } : {}),
-    }),
-    redirect: "error",
-  }).catch(unreachable);
-  const payload = await safeJson(response);
-  debugAuth(`stage=install-redeem status=${response.status}`);
-  if (!response.ok) throw new Error(installTokenError(payload, response.status));
-  const record = objectPayload(payload, "install command");
-  const user = parseUser(record);
-  return { relayUrl, device, user, ...(isString(record.mcpPreapproval) ? { mcpPreapproval: record.mcpPreapproval } : {}) };
-}
-
-/**
  * A gift code and no sign-in or email: the server makes an account that holds only the gift (its email is a placeholder), approves this CLI's own
  * device code for it and claims the code, so no browser or mailbox is needed. The caller polls with finishDeviceLogin. Only a link whose giver
  * allows it works; the error then says to give an email instead.
@@ -418,35 +379,44 @@ export async function attachDeviceCodeMcp(relayUrl: string, userCode: string, mc
   return response?.ok === true;
 }
 
-/** Every install-token failure names the next step. */
-export function installTokenError(payload: unknown, status: number): string {
-  const root = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
-  const error = root.error && typeof root.error === "object" ? root.error as Record<string, unknown> : {};
-  const code = typeof error.code === "string" ? error.code : "";
-  const message = typeof error.message === "string" && error.message ? error.message.replace(/\s*$/u, "") : `Frely rejected the install command (HTTP ${status}).`;
-  const sentence = /[.!?]$/u.test(message) ? message : `${message}.`;
-  if (code === "install_token_invalid") return `${sentence} The install command is invalid, expired or already used. Ask Claude (or the Frely console) for a new install command and run it again.`;
-  if (status === 429 || /rate/u.test(code)) return `${sentence} Wait a few minutes, then ask Claude (or the Frely console) for a new install command if this one has expired.`;
-  return `${sentence} Ask Claude (or the Frely console) for a new install command and run it again.`;
+/** A prefilled code only reserves the account's pending device request. It never approves it or returns credentials. */
+export async function registerPrefilledDevicePairing(
+  details: { relayUrl: string; userCode: string; deviceCode: string },
+  pairingCode: string,
+): Promise<void> {
+  if (!/^fpc_[A-Za-z0-9_-]{16,128}$/u.test(pairingCode)) throw new Error("Invalid prefilled pairing code. Get a new code in Frely, or run the command without --pairing-code.");
+  const response = await fetchWithTimeout(`${details.relayUrl}/api/auth/device/install/redeem`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: details.relayUrl, accept: "application/json" },
+    body: JSON.stringify({ pairingCode, userCode: details.userCode, deviceCode: details.deviceCode }),
+    redirect: "error",
+  });
+  const result = await safeJson(response);
+  if (response.status !== 202 || !result || typeof result !== "object" || !("state" in result) || result.state !== "pending") {
+    if (response.status === 429) throw new Error("Too many pairing attempts. Wait a moment before trying again.");
+    throw new Error("The prefilled pairing code could not register this device. It may be invalid, used or expired. Get a new code in Frely, or run without --pairing-code.");
+  }
 }
 
 export async function loginDevice(
   relayInput?: string,
-  notify?: (details: { verificationUri: string; userCode: string }) => void,
-  options: { openBrowser?: boolean; /** Runs after the device code exists and before the link is shown, e.g. to attach a device MCP request to it. */ beforeNotify?: (details: { relayUrl: string; userCode: string }) => Promise<void> } = {},
+  notify?: (details: { verificationUri: string; verificationPage: string; userCode: string }) => void,
+  options: { openBrowser?: boolean; /** Runs after the device code exists and before the link is shown, e.g. to attach a device MCP request to it. */ beforeNotify?: (details: { relayUrl: string; userCode: string; deviceCode: string }) => Promise<void> } = {},
 ): Promise<{ user: PublicUser; verificationUri: string; userCode: string; sessionBound: boolean }> {
   const relayUrl = normalizeRelayUrl(relayInput);
   await probeCredentialStore();
   const deviceId = localDeviceId((await readConfig().catch(() => null))?.deviceId);
   const device = await requestDeviceCode(relayUrl);
+  await options.beforeNotify?.({ relayUrl, userCode: device.user_code, deviceCode: device.device_code });
   await savePendingDeviceLogin(relayUrl, device);
-  await options.beforeNotify?.({ relayUrl, userCode: device.user_code });
   // One approval link format everywhere (`/device?g=<eight letters>`), built from the relay's own verification page so a stale
   // server response cannot reintroduce another format.
   const approvalLink = new URL(device.verification_uri);
   approvalLink.searchParams.set("g", device.user_code);
   const verificationUri = validateVerificationUrl(approvalLink.toString(), relayUrl);
-  notify?.({ verificationUri, userCode: device.user_code });
+  const pairingPage = new URL(verificationUri);
+  pairingPage.searchParams.delete("g");
+  notify?.({ verificationUri, verificationPage: pairingPage.toString(), userCode: device.user_code });
   if (options.openBrowser !== false) openVerificationUrl(verificationUri);
   const { user, sessionBound } = await finishDeviceLogin(relayUrl, device, deviceId);
   await deletePendingDeviceLogin();

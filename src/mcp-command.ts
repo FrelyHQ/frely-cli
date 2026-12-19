@@ -2,7 +2,7 @@ import { approvalCodeOfLink, formatApprovalCode } from "./approval-code.js";
 import { ensureDefaultWorkspace } from "./default-workspace.js";
 import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { attachDeviceCodeMcp, finishDeviceLogin, localDeviceId, loginDevice, readConfig, redeemInstallToken, requireLogin } from "./auth.js";
+import { attachDeviceCodeMcp, loginDevice, registerPrefilledDevicePairing, requireLogin } from "./auth.js";
 import { clearMcpAuthorization, discardForeignMcpAuthorization, generateMcpKey, isStaleAuthorizationError, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, MCP_DEFAULT_DAYS, parseMcpDays, requireMcpAuthorization, setupMcpAuthorization, takeDeviceCodeMcpPreapproval, type McpAuthorization, type McpMetadata, type McpPreset } from "./mcp-authorization.js";
 import { installMcpService, serviceStatus, startMcpService } from "./service.js";
 import { resetDeviceRegistration } from "./device/control.js";
@@ -203,72 +203,51 @@ export async function startMcp(
   return authorization;
 }
 
-/**
- * Read the pre-login install token and remove it from the environment at once, so the
- * background service and every other child process never inherit it.
- */
-export function takeInstallToken(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const value = env.FRELY_INSTALL_TOKEN?.trim();
-  delete env.FRELY_INSTALL_TOKEN;
-  return value || undefined;
-}
-
 export interface McpStartLoginDeps {
   requireLogin: typeof requireLogin;
   loginDevice: typeof loginDevice;
-  redeemInstallToken: typeof redeemInstallToken;
-  finishDeviceLogin: typeof finishDeviceLogin;
-  readConfig: typeof readConfig;
+  registerPrefilledDevicePairing?: typeof registerPrefilledDevicePairing;
   /** One browser approval for sign-in and device MCP; absent in tests that do not cover it. */
   attachDeviceCodeMcp?: typeof attachDeviceCodeMcp;
   takeDeviceCodeMcpPreapproval?: typeof takeDeviceCodeMcpPreapproval;
 }
 
-type McpStartLoginInput = { installToken?: string; workspace?: string; days?: string; notify: (message: string) => void };
+type McpStartLoginInput = { pairingCode?: string; workspace?: string; days?: string; notify: (message: string) => void };
 
 /**
- * Sign in for `frely link on` when needed. With an install token the server approves this CLI's own
- * device code and preapproves device MCP: no browser and no prompt. The token is the user's explicit choice
- * of account, so it replaces any existing login; without a token a valid login is kept.
- * Returns the MCP setup overrides that go with a preapproval.
+ * Sign in for `frely link on` when needed. A prefilled pairing code still needs the approval
+ * page. A valid login is kept when no new pairing was requested.
  */
 export async function mcpStartLogin(
   input: McpStartLoginInput,
-  deps: McpStartLoginDeps = { requireLogin, loginDevice, redeemInstallToken, finishDeviceLogin, readConfig, attachDeviceCodeMcp, takeDeviceCodeMcpPreapproval },
+  deps: McpStartLoginDeps = { requireLogin, loginDevice, attachDeviceCodeMcp, takeDeviceCodeMcpPreapproval, registerPrefilledDevicePairing },
 ): Promise<{ workspace?: string; days?: string; preset?: McpPreset }> {
   const signedIn = await deps.requireLogin().then((auth) => auth.user, (error: unknown) => {
     if (!(error instanceof Error && /Run `frely login`/u.test(error.message))) throw error;
     return null;
   });
-  if (signedIn && !input.installToken) return {};
+  if (signedIn && !input.pairingCode) return {};
   // The preapproval is bound to the workspace: keep the one an earlier setup on this computer used.
   const earlier = input.workspace ? null : await inspectMcpMetadata().catch(() => null);
   const workspace = input.workspace || earlier?.grant.workspace ? await realpath(resolve(input.workspace || earlier!.grant.workspace)) : await ensureDefaultWorkspace();
   const days = parseMcpDays(input.days ?? process.env.FRELY_MCP_DAYS ?? MCP_DEFAULT_DAYS);
   const mcp = { ...generateMcpKey(), workspace, days };
-  if (!input.installToken) {
-    // MCP authorization needs an account: sign in first (the browser page also creates new accounts). The device MCP request is attached
-    // to the device code, so approving the code on that page also enables device MCP and no second approval link is needed.
-    let attached = false;
-    const { user, userCode } = await deps.loginDevice(undefined, ({ verificationUri, userCode }) => {
-      input.notify(`Sign in to Frely (new accounts can register on the same page):\n${verificationUri}\nDevice code: ${formatApprovalCode(userCode)}\n`
-        + (attached ? `Approving also enables device MCP for ${workspace} (${days} days, key ${mcp.keyThumbprint}).\n` : "") + "Waiting for approval...\n");
-    }, deps.attachDeviceCodeMcp ? {
-      beforeNotify: async ({ relayUrl, userCode }) => { attached = await deps.attachDeviceCodeMcp!(relayUrl, userCode, { keyThumbprint: mcp.keyThumbprint, workspace, days }); },
-    } : {});
-    input.notify(`Logged in as ${user.email}.\n`);
-    const preapproval = attached && deps.takeDeviceCodeMcpPreapproval ? await deps.takeDeviceCodeMcpPreapproval(userCode).catch(() => null) : null;
-    if (!preapproval) return {};
-    return { workspace, days: String(days), preset: { privateKeyPem: mcp.privateKeyPem, preapproval } };
-  }
-  const previous = await deps.readConfig().catch(() => null);
-  const redeemed = await deps.redeemInstallToken(undefined, input.installToken, mcp);
-  const { user } = await deps.finishDeviceLogin(redeemed.relayUrl, redeemed.device, localDeviceId(previous?.deviceId));
-  input.notify(`Signed in to Frely as ${user.email} with the install command.\n`);
-  if (previous && previous.user.email !== user.email) input.notify(`This replaces the earlier sign-in of ${previous.user.email} on this computer.\n`);
-  if (!redeemed.mcpPreapproval) {
-    input.notify("Frely did not preapprove device MCP for this install command; open the approval link below in a browser signed in to Frely.\n");
-    return { workspace, days: String(days) };
-  }
-  return { workspace, days: String(days), preset: { privateKeyPem: mcp.privateKeyPem, preapproval: redeemed.mcpPreapproval } };
+  // MCP authorization needs an account: sign in first (the browser page also creates new accounts). The device MCP request is attached
+  // to the device code, so approving the code on that page also enables device MCP and no second approval link is needed.
+  let attached = false;
+  const { pairingCode } = input;
+  const { user, userCode } = await deps.loginDevice(undefined, ({ verificationPage, userCode }) => {
+    input.notify(`Device code: ${formatApprovalCode(userCode)}\nOn a device signed in to Frely, open ${verificationPage} and enter the code.\n`
+      + (attached ? `Approving also enables device MCP for ${workspace} (${days} days, key ${mcp.keyThumbprint}).\n` : "") + "Waiting for approval...\n");
+  }, {
+    openBrowser: false,
+    beforeNotify: async (details) => {
+      if (pairingCode) await (deps.registerPrefilledDevicePairing ?? registerPrefilledDevicePairing)(details, pairingCode);
+      if (deps.attachDeviceCodeMcp) attached = await deps.attachDeviceCodeMcp(details.relayUrl, details.userCode, { keyThumbprint: mcp.keyThumbprint, workspace, days });
+    },
+  });
+  input.notify(`Logged in as ${user.email}.\n`);
+  const preapproval = attached && deps.takeDeviceCodeMcpPreapproval ? await deps.takeDeviceCodeMcpPreapproval(userCode).catch(() => null) : null;
+  if (!preapproval) return {};
+  return { workspace, days: String(days), preset: { privateKeyPem: mcp.privateKeyPem, preapproval } };
 }

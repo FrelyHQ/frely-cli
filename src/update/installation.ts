@@ -128,8 +128,8 @@ export function manualUpdateCommand(installation: Installation, version: string,
     // Served by the instance (frely.cloud for the hosted one) so the command also works where GitHub is unreachable; the version stays pinned.
     const base = setupUrl;
     command = windows
-      ? `$env:FRELY_CLI_VERSION = ${quote(version)}; $env:FRELY_INSTALL_DIR = ${quote(dirname(installation.entry))}; $env:FRELY_INSTALL_NO_PROFILE = '1'; & ([scriptblock]::Create((Invoke-WebRequest ${quote(base + "/install.ps1")} -UseBasicParsing).Content))`
-      : `curl -fsSL ${quote(base + "/install.sh")} | FRELY_CLI_VERSION=${quote(version)} FRELY_INSTALL_DIR=${quote(dirname(installation.entry))} FRELY_INSTALL_NO_PROFILE=1 sh`;
+      ? `$env:FRELY_CLI_VERSION = ${quote(version)}; $env:FRELY_INSTALL_DIR = ${quote(dirname(installation.entry))}; $env:FRELY_INSTALL_NO_PROFILE = '1'; $env:FRELY_SKIP_INSTALL_LOGIN = '1'; & ([scriptblock]::Create((Invoke-WebRequest ${quote(base + "/install.ps1")} -UseBasicParsing).Content))`
+      : `curl -fsSL ${quote(base + "/install.sh")} | FRELY_CLI_VERSION=${quote(version)} FRELY_INSTALL_DIR=${quote(dirname(installation.entry))} FRELY_INSTALL_NO_PROFILE=1 FRELY_SKIP_INSTALL_LOGIN=1 sh`;
   } else return installation.reason ?? "Update this installation using its original installer.";
   if (windows) {
     const frely = installation.method === "standalone" ? `& ${quote(installation.entry)}` : `& ${quote(process.execPath)} ${quote(installation.entry)}`;

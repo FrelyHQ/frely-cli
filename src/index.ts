@@ -17,7 +17,7 @@ import { runWorkspaceCommand } from "./workspace-command.js";
 import { McpLease } from "./runtime/mcp-lease.js";
 import { join, resolve } from "node:path";
 import { stdin, stdout } from "node:process";
-import { claimGiftAnonymously, currentInstance, inspectAuth, loginDevice, logout, normalizeRelayUrl, requireLogin, initEmailDeviceLogin, completeEmailDeviceLogin, savePendingEmailChallenge, readPendingEmailChallenge, deletePendingEmailChallenge, startOrResumeEmailLogin, waitEmailDeviceLogin, EmailLoginTimeout, localDeviceId, finishDeviceLogin, readConfig, resumeDeviceLogin, openVerificationUrl } from "./auth.js";
+import { claimGiftAnonymously, currentInstance, inspectAuth, loginDevice, logout, normalizeRelayUrl, requireLogin, initEmailDeviceLogin, completeEmailDeviceLogin, savePendingEmailChallenge, readPendingEmailChallenge, deletePendingEmailChallenge, startOrResumeEmailLogin, waitEmailDeviceLogin, EmailLoginTimeout, localDeviceId, finishDeviceLogin, readConfig, resumeDeviceLogin, registerPrefilledDevicePairing, openVerificationUrl } from "./auth.js";
 import { basicCredentialStore as credentialStore } from "./credential-basic.js";
 import { doctor, formatDoctor } from "./diagnostics.js";
 import { ensureDevice } from "./device/control.js";
@@ -78,7 +78,7 @@ import { reportedWorkspaceInfo } from "./runtime/workspace-registry.js";
 import { VERSION } from "./version.js";
 import { runVaultCommand } from "./vault/command.js";
 import { agentHelpView, cliUsage, linkUsage, subcommandUsage } from "./agent-help.js";
-import { grantInactive, mcpStartLogin, normalizeLinkArgs, startMcp, takeInstallToken } from "./mcp-command.js";
+import { grantInactive, mcpStartLogin, normalizeLinkArgs, startMcp } from "./mcp-command.js";
 import { remoteLocked, remoteState, setLinkOnPending, setRemoteLock } from "./remote-lock.js";
 import { watchLinkClaim } from "./link-claim.js";
 import { getKeyBudget, KeyBudgetError, publicKeyBudgetError } from "./key-budget.js";
@@ -695,8 +695,11 @@ async function main(): Promise<void> {
   if (command === "login") {
     if (args.includes("--help") || args.includes("-h")) return usage();
     if (!args.includes("--json") && !args.includes("--quiet") && !args.includes("-q")) for (const note of otherInstallNotes(await otherInstalls().catch(() => []))) process.stderr.write(`${note}\n`);
-    const relay = option(args, "--relay");
-    const noBrowser = args.includes("--no-browser") || process.env.FRELY_NO_BROWSER === "1";
+    let relay = option(args, "--relay");
+    const openBrowser = args.includes("--browser") && !args.includes("--no-browser") && process.env.FRELY_NO_BROWSER !== "1";
+    const pairingCode = option(args, "--pairing-code");
+    if (args.includes("--pairing-code") && (!pairingCode || pairingCode.startsWith("--"))) throw new Error("--pairing-code needs a code.");
+    if (pairingCode && ["--wait", "--email", "--code", "--if-needed"].some((flag) => args.includes(flag))) throw new Error("--pairing-code starts a new pairing and cannot be used with --wait, --email, --code or --if-needed.");
     const email = option(args, "--email");
     const code = option(args, "--code");
     const invite = option(args, "--invite");
@@ -714,7 +717,7 @@ async function main(): Promise<void> {
       stdout.write("Waiting for approval...\n");
       const resumed = await resumeDeviceLogin(relay);
       if (!resumed) {
-        stdout.write("No pending browser login, or it expired. Run `frely login --no-browser` for a new link.\n");
+        stdout.write("No pending device login, or it expired. Run `frely login` for a new pairing code.\n");
         process.exitCode = 1;
         return;
       }
@@ -831,16 +834,25 @@ async function main(): Promise<void> {
       return;
     }
 
-    // Browser-based device login (traditional)
-    const result = await loginDevice(relay, ({ verificationUri, userCode }) => {
-      stdout.write(`Open this URL to authorize Frely CLI:\n${verificationUri}\n`);
+    if (args.includes("--if-needed")) {
+      const saved = await readConfig();
+      relay ??= saved?.relayUrl;
+      const existing = saved?.relayUrl === normalizeRelayUrl(relay) ? await requireLogin().catch((error: unknown) => {
+        if (!(error instanceof Error && /Run `frely login`/u.test(error.message))) throw error;
+        return null;
+      }) : null;
+      if (existing) {
+        stdout.write(`Already signed in as ${existing.user.email}.\n`);
+        return;
+      }
+    }
+
+    const result = await loginDevice(relay, ({ verificationPage, userCode }) => {
       stdout.write(`Device code: ${formatApprovalCode(userCode)}\n`);
-      stdout.write(noBrowser
-        ? "Automatic browser opening is disabled. Open this new URL only in the browser signed in to the account you want to use.\n"
-        : "Opening your default browser. To use another account or browser, press Ctrl+C and run `frely login --no-browser` for a new URL.\n");
+      stdout.write(`On a device signed in to Frely, open ${verificationPage} and enter the code.\n`);
       stdout.write("Waiting for approval...\n");
-      stdout.write("If this command is stopped before the user approves, run `frely login --wait` to keep waiting on the same link.\n");
-    }, { openBrowser: !noBrowser });
+      stdout.write("If interrupted, run `frely login --wait` to resume before the code expires.\n");
+    }, { openBrowser, ...(pairingCode ? { beforeNotify: (details) => registerPrefilledDevicePairing(details, pairingCode) } : {}) });
     const user = result.user;
     stdout.write(`Logged in as ${user.email}.\n`);
     await installStandbyService();
@@ -1164,15 +1176,18 @@ async function main(): Promise<void> {
     for (const note of otherInstallNotes(await otherInstalls().catch(() => []))) process.stderr.write(`${note}\n`);
     await setLinkOnPending(true);
     try {
-    await setRemoteLock(false);
-    // Pre-login install command (start.sh / start.ps1): never inherited by the service, logged or stored.
-    const installToken = takeInstallToken();
+    const pairingCode = option(args, "--pairing-code");
+    if (args.includes("--pairing-code") && (!pairingCode || pairingCode.startsWith("--"))) throw new Error("--pairing-code needs a code.");
+    if (process.env.FRELY_INSTALL_TOKEN) process.stderr.write("Install tokens are retired. Continue with device pairing instead.\n");
+    delete process.env.FRELY_INSTALL_TOKEN;
+    if (!pairingCode) await setRemoteLock(false);
     let workspace = option(args, "--workspace");
     let days = option(args, "--days");
     // --no-browser applies to both the sign-in and the MCP approval page: only the links are printed.
-    if (args.includes("--no-browser") || installToken) process.env.FRELY_NO_BROWSER = "1";
+    if (args.includes("--no-browser")) process.env.FRELY_NO_BROWSER = "1";
     const notify = (message: string) => { process.stderr.write(message); };
-    const login = await mcpStartLogin({ ...(installToken ? { installToken } : {}), ...(workspace ? { workspace } : {}), ...(days ? { days } : {}), notify });
+    const login = await mcpStartLogin({ ...(pairingCode ? { pairingCode } : {}), ...(workspace ? { workspace } : {}), ...(days ? { days } : {}), notify });
+    if (pairingCode) await setRemoteLock(false);
     workspace = login.workspace ?? workspace;
     days = login.days ?? days;
     const authorization = await startMcp({ ...(workspace ? { workspace } : {}), ...(days ? { days } : {}), ...(login.preset ? { preset: login.preset } : {}), notify });
