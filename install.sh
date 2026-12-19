@@ -3,7 +3,7 @@ set -eu
 umask 077
 
 # --quiet (agents): progress goes to a log that is shown only when the install fails. --email ADDRESS: after installing, send the sign-in code mail.
-quiet=0 email=
+quiet=0 email= install_only="${FRELY_SKIP_INSTALL_LOGIN:-0}"
 log="$(mktemp "${TMPDIR:-/tmp}/frely-install-log.XXXXXX")"
 fail() {
   if [ "${quiet:-0}" = 1 ] && [ -s "${log:-}" ]; then tail -n 40 "$log" >&2; fi
@@ -13,9 +13,10 @@ note() { if [ "$quiet" = 1 ]; then printf "$@" >>"$log"; else printf "$@" >&2; f
 while [ $# -gt 0 ]; do
   case "$1" in
     --quiet|-q) quiet=1 ;;
+    --install-only) install_only=1 ;;
     --email) [ $# -ge 2 ] || fail "--email needs an address."; email="$2"; shift ;;
     --email=*) email="${1#--email=}" ;;
-    *) fail "Unknown option: $1 (use --quiet, --email <address>)." ;;
+    *) fail "Unknown option: $1 (use --quiet, --install-only, --email <address>)." ;;
   esac
   shift
 done
@@ -247,4 +248,6 @@ case ":${PATH:-}:" in *":$install_dir:"*) ;; *) note 'This terminal can use %s; 
 if [ -n "$email" ]; then
   if [ "$quiet" = 1 ]; then "$install_dir/frely" login --email "$email" --no-wait --quiet
   else "$install_dir/frely" login --email "$email" --no-wait; fi || fail "Frely was installed, but the sign-in code could not be sent. Run: $install_dir/frely login --email $email --no-wait"
+elif [ "$install_only" != 1 ] && [ "$quiet" != 1 ] && { [ -t 1 ] || [ -t 2 ]; }; then
+  "$install_dir/frely" login --if-needed </dev/null || fail "Frely was installed. Run: $install_dir/frely login"
 fi

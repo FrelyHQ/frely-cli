@@ -1,4 +1,4 @@
-param([switch]$Quiet, [string]$Email)
+param([switch]$Quiet, [string]$Email, [switch]$InstallOnly)
 $ErrorActionPreference = 'Stop'
 # -Quiet (agents): print only the one-line result, warnings and errors. -Email: after installing, send the sign-in code mail.
 function Say([string]$text) { if (-not $Quiet) { Write-Output $text } }
@@ -271,5 +271,8 @@ try {
     $loginArgs = @('login', '--email', $Email, '--no-wait'); if ($Quiet) { $loginArgs += '--quiet' }
     & $target @loginArgs
     if ($LASTEXITCODE -ne 0) { throw "Frely was installed, but the sign-in code could not be sent. Run: `"$target`" login --email $Email --no-wait" }
+  } elseif (-not $InstallOnly -and $env:FRELY_SKIP_INSTALL_LOGIN -ne "1" -and -not $Quiet -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected) {
+    & $target login --if-needed
+    if ($LASTEXITCODE -ne 0) { throw "Frely was installed. Run: `"$target`" login" }
   }
 } finally { Remove-Item -LiteralPath $stage -Recurse -Force }

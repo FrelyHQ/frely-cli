@@ -29,6 +29,17 @@ test("devices prints a table", async () => {
   assert.match(result.out, /old\toffline\tnone\t-/u);
 });
 
+test("device add uses token-free setup unless a pending prefill is explicitly requested", async () => {
+  const reply = () => text({ devices: [], setup: "Approve in Frely", setupCommands: [{ label: "macOS", command: "frely link on" }] });
+  const normal = await run(["devices", "--add"], reply);
+  assert.deepEqual(normal.calls[0], { name: "list_devices", input: { addDevice: true } });
+  assert.match(normal.out, /Approve in Frely/u);
+  assert.match(normal.out, /frely link on/u);
+  const optedIn = await run(["devices", "--add", "--prefill"], reply);
+  assert.deepEqual(optedIn.calls[0], { name: "list_devices", input: { addDevice: true, prefillPairing: true } });
+  assert.equal((await run(["devices", "--prefill"], reply)).code, EXIT.cli);
+});
+
 test("run sends the command and ends with 2 when the remote command failed", async () => {
   const ok = await run(["run", "box", "--cwd", "app", "--timeout", "20", "--", "echo", "hi"], () => text("", { structuredContent: { stdout: "hi\n", stderr: "", exitCode: 0 } }));
   assert.deepEqual(ok.calls[0], { name: "process", input: { device: "box", action: "run", command: "echo hi", cwd: "app", timeoutMs: 20000 } });

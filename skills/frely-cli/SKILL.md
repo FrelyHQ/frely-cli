@@ -13,7 +13,7 @@ Use the installed `frely` CLI. Do not rely on remembered syntax: run `frely help
 | User intent | Command / flow | Details |
 | --- | --- | --- |
 | Check sign-in or registration state | `frely doctor --json` | Preflight |
-| Sign in or register a new address | `frely login --email` → `frely login --code` | Sign in |
+| Sign in or register | `frely login` | Sign in |
 | List, inspect, or call account APIs (API keys, Credit, plans, orders, Creator items) | `frely api list` / `frely api describe` / `frely api call` | Account APIs |
 | Spend Credit, buy something, or change credentials | ask first, then `frely api call` | Confirmation |
 | Install a marketplace Skill, Prompt, or MCP | `frely item install` | Marketplace installs |
@@ -30,7 +30,7 @@ Run `frely doctor --json` once before account operations. Its output is the sour
 
 ## Sign in
 
-Run `frely doctor --json` to see whether the CLI is signed in. If not, ask the user for their email, run `frely login --email <address>`, ask them for the 6-digit code from the email, then run `frely login --code <code>`. New addresses are registered by the same steps.
+Run `frely doctor --json` to see whether the CLI is signed in. If not, run `frely login` and show the pairing page and code. The user enters the code in their own signed-in Frely browser while the CLI waits. Run `frely login --wait` to resume before expiry if interrupted. Email sign-in remains available via explicit `--email` and `--code` options. A prefilled pairing code (`--pairing-code`) registers one pending request with its issuer; it does not log in or turn on remote control. The owner still approves in Frely. Never interpret a prefill code as approval.
 
 ## Scheduled jobs
 

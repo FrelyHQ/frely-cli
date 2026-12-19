@@ -30,14 +30,14 @@ Frely CLI 帮您连接Agent和您的设备. 特别是网页版Claude/ChatGPT和�
 让有 Shell 的 Agent（Claude Code、Codex、pi）安装 CLI、登录并安装 Skill：
 
 ```text
-在这台电脑上安装 Frely CLI 和 frely Skill。先向用户询问邮箱，以及是否同时允许远程控制这台电脑（例如从网页版 ChatGPT/Claude），再用这个邮箱按当前操作系统运行安装命令：macOS 或 Linux 运行 curl -fsSL https://frely.cloud/install.sh | sh -s -- --quiet --email <my email>；Windows PowerShell 运行 curl.exe -fsSLo "$env:TEMP\frely-install.ps1" https://frely.cloud/install.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\frely-install.ps1" -Quiet -Email <my email>。安装完成后会向我的邮箱发送 6 位验证码：向我索要验证码，然后运行 frely login --code <code> --host <your host: claude-code, codex, pi or generic> --quiet（如果我同意远程控制，就加上 --link on，否则不要加），并阅读它安装的 Skill。
+在这台电脑上安装 Frely CLI 和 frely Skill。macOS/Linux 运行 curl -fsSL https://frely.cloud/install.sh | sh -s -- --install-only；Windows PowerShell 运行 curl.exe -fsSLo "$env:TEMP\frely-install.ps1" https://frely.cloud/install.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\frely-install.ps1" -InstallOnly。运行 frely login，把配对页面和配对码显示给我，并保持命令运行，等我在自己的浏览器里授权。然后运行 frely agent setup <你的宿主：claude-code、codex、pi 或 generic> 并阅读已安装的 Skill。未经我要求，不要开启远程控制。
 ```
 
 安装的 `frely` Skill 会教 Agent 使用你的账号，只在需要时才建议 FrelyMCP。这种方式不会把这台电脑开放给远程客户端，`frely link on` 才会。[详情](https://cli.frely.cloud/zh/#skill)
 
 #### B 手动安装FrelyCLI
 
-`https://frely.cloud/install.sh` 和 `install.ps1` 只安装程序，供脚本和 Agent 使用。也可以用 npm（需要 Node.js 22 或更新版本）：
+手动运行安装脚本后，未登录时会显示设备配对码。用已登录 Frely 的浏览器打开提示中的页面并输入配对码，可以在另一台设备上操作。脚本只安装可加 `--install-only`（Shell）或 `-InstallOnly`（PowerShell）；npm 安装不会自动发起登录：
 
 ```sh
 # macOS / Linux
@@ -62,9 +62,11 @@ npm install --global --ignore-scripts frely-cli@latest
 然后登录并为你的 Agent 宿主安装 Skill：
 
 ```sh
-frely login --email <you@example.com>   # 再运行：frely login --code <6 位验证码> [--host <host>] [--link on]（同时安装 Skill；--link on 同时开启远程控制）
+frely login  # 如果安装时还没有完成登录
 frely agent setup
 ```
+
+如果已在 Frely 生成预填配对码，可用 `frely login --pairing-code <码>` 或 `frely link on --pairing-code <码>`。一个预填码只能登记一个待审批请求，不会登录或启用远程控制；仍须由账号所有者在 Frely 审批。旧安装 token 不再用于授权。
 
 ### 在网页Agent上添加FrelyMCP
 

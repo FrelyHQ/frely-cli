@@ -32,7 +32,8 @@ export const isAccountToolName = (name: string): boolean => /^[a-z][a-z0-9_]*\.[
 export interface Output { out(text: string): void; err(text: string): void }
 
 export const CONTROLLER_USAGE = `Control your Frely devices from this computer.
-  frely device list [--add]                          List devices, whether they are online, and their workspaces
+  frely device list                                  List devices, online state, and their workspaces
+  frely device add [--prefill]                        Print setup; optionally prefill one pending pairing request
   frely device run <device> [--cwd <dir>] [--timeout <s>] [--background] [--vault-item <note>] -- <command>
   frely device ps <device>                              Background commands on the device
   frely device logs <device> <id> [--follow]            Output of a background command
@@ -146,9 +147,12 @@ export async function runControllerCommand(args: readonly string[], io: Output):
 }
 
 async function devices(args: string[], io: Output): Promise<number> {
-  const parsed = parseArgs(args, { flags: [...COMMON_FLAGS, "--add"], values: COMMON_VALUES });
+  const parsed = parseArgs(args, { flags: [...COMMON_FLAGS, "--add", "--prefill"], values: COMMON_VALUES });
+  const adding = parsed.flags.has("--add");
+  const prefill = parsed.flags.has("--prefill");
+  if (prefill && !adding) throw new ControllerError("Use frely device add --prefill to generate a prefilled pairing code.", EXIT.cli);
   return withController(io, async (controller) => {
-    const result = await controller.call("list_devices", parsed.flags.has("--add") ? { addDevice: true } : {});
+    const result = await controller.call("list_devices", adding ? { addDevice: true, ...(prefill ? { prefillPairing: true } : {}) } : {});
     const outcome = outcomeOf(result);
     const data = resultData(result);
     const list = Array.isArray(data?.devices) ? data.devices as Array<Record<string, unknown>> : null;
@@ -156,6 +160,12 @@ async function devices(args: string[], io: Output): Promise<number> {
     if (list) {
       const rows = list.map((device) => `${asText(device.name) || asText(device.id)}\t${device.online === true ? "online" : "offline"}\t${asText(device.mcp)}\t${Array.isArray(device.workspaces) ? (device.workspaces as unknown[]).join(", ") : "-"}`);
       text = ["NAME\tSTATE\tMCP\tWORKSPACES", ...rows].join("\n") + (typeof data?.setup === "string" ? `\n\n${data.setup}` : "");
+      if (adding && Array.isArray(data?.setupCommands)) {
+        for (const entry of data.setupCommands as Array<{ label?: unknown; command?: unknown } | null>) {
+          if (!entry || typeof entry.command !== "string" || text.includes(entry.command)) continue;
+          text += `\n\n${typeof entry.label === "string" ? entry.label + ":\n" : ""}${entry.command}`;
+        }
+      }
     }
     return emit({ text, result }, outcome, parsed, io);
   });

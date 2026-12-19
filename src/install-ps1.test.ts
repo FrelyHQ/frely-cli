@@ -56,3 +56,16 @@ test("install.ps1 Replace line works in Windows PowerShell", { skip: process.pla
     assert.equal(readFileSync(target, "utf8"), "new");
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("manual installers pair on first use and wrappers suppress the duplicate login", () => {
+  const shell = readFileSync("install.sh", "utf8");
+  const startShell = readFileSync("start.sh", "utf8");
+  const startPowerShell = readFileSync("start.ps1", "utf8");
+  assert.ok(shell.includes('--install-only'));
+  assert.ok(shell.includes('login --if-needed </dev/null'));
+  assert.ok(installer.includes('[switch]$InstallOnly'));
+  assert.ok(installer.includes('login --if-needed'));
+  assert.ok(startShell.includes('FRELY_SKIP_INSTALL_LOGIN=1 sh'));
+  assert.ok(startPowerShell.includes("$env:FRELY_SKIP_INSTALL_LOGIN = '1'"));
+  assert.ok(startPowerShell.includes("$env:FRELY_SKIP_INSTALL_LOGIN = $previousSkipLogin"));
+});
