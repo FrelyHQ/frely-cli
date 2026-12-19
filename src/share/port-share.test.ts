@@ -5,9 +5,13 @@ import { createPortShareHub } from "./port-share.js";
 import { isLoopbackTarget, parseServiceTarget, PORT_SHARE_META_KEY, requirePortShareProof, serviceTargetUrl } from "./port-target.js";
 import type { ServiceControl } from "./service-control.js";
 import { listLocalServices } from "./service-state.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ShareApprovalError, type ShareControl, type ShareCreateInput } from "./control.js";
+import type { ShareGrant } from "./frpc-config.js";
+import { reservePendingPageShare, savePageShare } from "./page-state.js";
+import { saveLocalService } from "./service-state.js";
 
 const proof = (action: string, type: string, url: string) => ({ [PORT_SHARE_META_KEY]: { approvalId: "psh_1", action, type, url } });
 
@@ -54,17 +58,31 @@ test("a model probe and share go to the model hub as confirmed, with the slot ch
   const url = "https://llm.example.com/v1";
   await f.hub.handle({ action: "probe", type: "model", url }, proof("probe", "model", url), signal);
   await f.hub.handle({ action: "share", type: "model", url, models: [" a ", "b"], name: "N", creator: true }, proof("share", "model", url), signal);
-  assert.deepEqual(f.calls, [["list", url, { confirmed: true }], ["share", { url, confirmed: true, models: ["a", "b"], name: "N", creator: true }]]);
+  assert.deepEqual(f.calls, [["list", url, { confirmed: true }], ["share", { url, confirmed: true, origin: "owner", models: ["a", "b"], name: "N", creator: true }]]);
   await assert.rejects(f.hub.handle({ action: "share", type: "model", url, slot: "s", creator: true }, proof("share", "model", url), signal), /either slot or creator/u);
 });
 
-test("without the owner's confirmation nothing is probed, shared or registered", async () => {
+test("channel isolation: a wrong proof is refused, and an agent never reaches a non-loopback target", async () => {
   const f = hubFixture();
   for (const [type, url] of [["model", "http://192.168.1.5:1234/v1"], ["mcp", "http://192.168.1.5:8080"]] as const) {
-    await assert.rejects(f.hub.handle({ action: "share", type, url }, undefined, signal), /not confirmed/u);
+    // No proof: the agent channel refuses non-loopback targets, probe included, before anything connects.
+    await assert.rejects(f.hub.handle({ action: "share", type, url }, undefined, signal), /loopback|Agents cannot register/u);
+    await assert.rejects(f.hub.handle({ action: "probe", type, url }, undefined, signal), /not loopback/u);
+    // A proof for another action selects the owner channel and is refused there, never downgraded to the agent channel.
     await assert.rejects(f.hub.handle({ action: "probe", type, url }, proof("share", type, url), signal), /not confirmed/u);
   }
+  // An agent cannot register MCP/A2A even on loopback, and cannot name an http host or url at all.
+  await assert.rejects(f.hub.handle({ action: "share", type: "mcp", port: 8080 }, undefined, signal), /Agents cannot register.*frely service share --type mcp/u);
+  await assert.rejects(f.hub.handle({ action: "share", type: "a2a", url: "http://127.0.0.1:9000" }, undefined, signal), /Agents cannot register/u);
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", url: "http://192.168.1.5:3000" }, undefined, signal), /url is not used/u);
+  await assert.rejects(f.hub.handle({ action: "probe", type: "http", port: 3000, host: "192.168.1.5" }, undefined, signal), /host is not used/u);
+  // Owner proof does not open http/folder in this phase.
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", url: "http://127.0.0.1:3000" }, proof("share", "http", "http://127.0.0.1:3000"), signal), /type must be one of model, mcp, a2a/u);
   assert.deepEqual([f.calls, f.registered], [[], []]);
+  // Loopback model share is the agent's, with no slot/creator choice.
+  await f.hub.handle({ action: "share", type: "model", port: 1234, models: ["m"] }, undefined, signal);
+  assert.deepEqual(f.calls, [["share", { url: "http://127.0.0.1:1234/v1", origin: "agent", models: ["m"] }]]);
+  await assert.rejects(f.hub.handle({ action: "share", type: "model", port: 1234, slot: "s" }, undefined, signal), /slot and creator are chosen by the owner/u);
 });
 
 test("an MCP or A2A share registers a background service at the confirmed address", async () => {

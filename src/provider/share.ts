@@ -2,6 +2,7 @@ import { requireLogin } from "../auth.js";
 import { ensureDevice } from "../device/control.js";
 import { installDeviceRelayService } from "../service.js";
 import { relayAllowanceLines } from "../share/allowance.js";
+import type { ShareOrigin } from "../share/origin.js";
 import { fetchRelayUsage, listPersonalProviderSlots, prepareLocalProvider } from "./control.js";
 import { discoverLocalModels, LocalModelAuthError } from "./local.js";
 import { isSupportedLocalModelName, listLocalProviders, normalizeLocalOpenAiBaseUrl, normalizeLoopbackOpenAiBaseUrl, saveLocalProvider, type LocalProviderBinding } from "./state.js";
@@ -22,6 +23,8 @@ export interface ShareLocalProviderInput {
   maxConcurrent?: number;
   /** False inside the running daemon: reinstalling its own service would restart the process serving this call. */
   installService?: boolean;
+  /** Who is sharing: the owner on the web, an AI client, or the CLI (default). Kept on the binding for the unified share list. */
+  origin?: ShareOrigin;
 }
 
 export interface ShareLocalProviderResult {
@@ -73,7 +76,8 @@ async function shareOnce(input: ShareLocalProviderInput, log: Log): Promise<Shar
   const pending = resumableProvider(await listLocalProviders(), baseUrl);
   if (pending) {
     log(`Resuming prepared Provider ${pending.providerId}.\n`);
-    const { pending: _unfinished, ...resumed } = pending;
+    const { pending: _unfinished, ...rest } = pending;
+    const resumed = { ...rest, origin: input.origin ?? rest.origin ?? "cli" as const };
     await saveLocalProvider(resumed);
     const ready = await connectLocalProvider(resumed, log, installService);
     return { ...ready, slot: pending.slot ?? "personal", resumed: true };
@@ -93,7 +97,7 @@ async function shareOnce(input: ShareLocalProviderInput, log: Log): Promise<Shar
   if (!slot) log("Created as a Creator Provider. Pick these models when you create a Frely Agent; buyers call the Agent, and this device must stay online.\n");
   const kind = slot ? "personal" : "creator";
   const provider: LocalProviderBinding = {
-    providerId: prepared.providerId, name, driver, baseUrl, providerBaseUrl: prepared.providerBaseUrl, models, createdAt: new Date().toISOString(), slot: kind,
+    providerId: prepared.providerId, name, driver, baseUrl, providerBaseUrl: prepared.providerBaseUrl, models, createdAt: new Date().toISOString(), slot: kind, origin: input.origin ?? "cli",
     ...(input.maxConcurrent === undefined ? {} : { maxConcurrent: input.maxConcurrent }),
   };
   await saveLocalProvider(provider);

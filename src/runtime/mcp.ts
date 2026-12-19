@@ -54,7 +54,7 @@ export interface McpRuntimeOptions {
   getLocalMcps?: () => string[];
   /** Probes and shares loopback model servers from the daemon process. Without it (stdio mode) the local_models tool stays hidden. */
   localModels?: LocalModelsHub;
-  /** The relay-made `port_share` tool: the owner's web-confirmed shares of an endpoint this device can reach. Never listed. */
+  /** The unified `port_share` tool (model/mcp/a2a/http/folder), listed when present. The owner's web-confirmed calls arrive through the relay with a proof in `_meta`; agent calls have none and are held to loopback/workspace targets. Without it (stdio mode) the tool stays hidden. */
   portShare?: PortShareHub;
   /** The relay-made `browser_takeover` tool: the owner drives an Ego Lite tab from the Frely web page. Never listed. */
   browserTakeover?: BrowserTakeoverHub;
@@ -91,7 +91,30 @@ export const LOCAL_MCP_TOOLS = [
  * One tool, two actions; the daemon runs both, so probing is not limited by the command sandbox. It stays one tool for the
  * hosts' tool lists, so its hints are those of the stronger action (share).
  */
-export const LOCAL_MODELS_TOOL = tool("local_models", "Use a model server running on this device (Ollama, LM Studio, vLLM, llama.cpp, mltf) through Frely. action=list probes loopback OpenAI-compatible servers (the given url, else the usual ports 11434, 1234, 8000, 8080) and lists their models plus the local models already shared. action=share publishes the server's models (all of them, or `models`) as a Frely Provider, which uses one Provider slot of the account (without a free slot it counts against the Creator Plan Provider limit). The Provider starts disabled: the owner enables it on Frely's Providers page (the answer's configureUrl). A server that needs an API key is shared without models and the answer says needsKey: the owner sets the key on that page, which reads the models; the key never goes through this tool. Once enabled, the models appear in models_list marked local: true; they run on this device at no Credit cost and suit low-priority, slow-ok tasks. The device must stay online.", { action: { type: "string", enum: ["list", "share"] }, url: stringSchema("Loopback OpenAI-compatible base URL such as http://127.0.0.1:1234/v1. Required for share; for list it limits the probe to that server."), models: { type: "array", maxItems: 256, items: { type: "string", maxLength: 256 }, description: "Model ids to share; omit to share every model the server reports." }, name: stringSchema("Provider name shown in Frely (at most 128 characters)") }, { readOnly: false, destructive: false, openWorld: true, idempotent: false });
+export const LOCAL_MODELS_TOOL = tool("local_models", "Alias of port_share type=model; prefer port_share, which also covers http, folder, mcp and a2a shares and lists/stops every share. Use a model server running on this device (Ollama, LM Studio, vLLM, llama.cpp, mltf) through Frely. action=list probes loopback OpenAI-compatible servers (the given url, else the usual ports 11434, 1234, 8000, 8080) and lists their models plus the local models already shared. action=share publishes the server's models (all of them, or `models`) as a Frely Provider, which uses one Provider slot of the account (without a free slot it counts against the Creator Plan Provider limit). The Provider starts disabled: the owner enables it on Frely's Providers page (the answer's configureUrl). A server that needs an API key is shared without models and the answer says needsKey: the owner sets the key on that page, which reads the models; the key never goes through this tool. Once enabled, the models appear in models_list marked local: true; they run on this device at no Credit cost and suit low-priority, slow-ok tasks. The device must stay online.", { action: { type: "string", enum: ["list", "share"] }, url: stringSchema("Loopback OpenAI-compatible base URL such as http://127.0.0.1:1234/v1. Required for share; for list it limits the probe to that server."), models: { type: "array", maxItems: 256, items: { type: "string", maxLength: 256 }, description: "Model ids to share; omit to share every model the server reports." }, name: stringSchema("Provider name shown in Frely (at most 128 characters)") }, { readOnly: false, destructive: false, openWorld: true, idempotent: false });
+
+/**
+ * The unified share tool. One tool, five types, four actions; the daemon dispatches to the existing backends. Agent calls are held to
+ * loopback ports (http/model/mcp/a2a probe) and workspace folders, and http/folder shares return pending_approval with a link for the
+ * user instead of blocking on their approval.
+ */
+export const PORT_SHARE_TOOL_DEF = tool(PORT_SHARE_TOOL, "Share something on this device through Frely, or list/stop shares. type=model: a loopback OpenAI-compatible model server (port or loopback url; probe lists its models, share publishes them as a Frely Provider the owner enables on the configureUrl). type=http: a web service on 127.0.0.1:<port> (port only, never a host or url) as a link the owner approves. type=folder: a read-only folder inside the workspace (path relative to the workspace, '.' for its root) as an approved link. type=mcp|a2a: probe a loopback service, list or stop existing shares; registering one is the owner's (web page or `frely service share` CLI), share is refused. Always probe first. For http/folder, share validates the target, then returns status=pending_approval with approvalUrl at once: give that link to the user to approve in their browser, then poll action=list until the share is active (or denied/expired) and give the user its url. Do not share the same target again while it is pending or active; a repeat returns the existing share. visibility=self (default, only the owner after signing in), team, or link (anyone with the address, if allowed). ttlHours defaults to 8, at most 24; a folder may use ttlDays 2-30 instead. action=list (type optional) lists every share on this device with its id, status and origin (agent|owner|cli); action=stop with id stops any of them (a model share returns its configureUrl instead of deleting the Provider). The device must stay online for a share to work.", {
+  action: { type: "string", enum: ["probe", "share", "list", "stop"] },
+  type: { type: "string", enum: ["model", "mcp", "a2a", "http", "folder"], description: "Required for probe/share; optional filter for list/stop." },
+  port: { type: "integer", minimum: 1, maximum: 65535, description: "Loopback port on this device: required for http, or instead of url for model/mcp/a2a." },
+  url: stringSchema("Loopback URL for model (such as http://127.0.0.1:1234/v1) or mcp/a2a probe. Never for http or folder; non-loopback addresses are refused."),
+  path: stringSchema("Folder path relative to the workspace ('.' for the workspace root). Folder only."),
+  label: stringSchema("Short label shown on the approval page and in lists (at most 60 characters). For http the exact 127.0.0.1:<port> target is always shown first."),
+  visibility: { type: "string", enum: ["self", "team", "link"], default: "self", description: "Who may open an http/folder link." },
+  ttlHours: { type: "number", exclusiveMinimum: 0, maximum: 24, default: 8, description: "Link lifetime in hours for http/folder." },
+  ttlDays: { type: "integer", minimum: 2, maximum: 30, description: "Folder link lifetime in days, instead of ttlHours." },
+  rewriteHost: { type: "boolean", default: false, description: "http only: send Host: localhost to dev servers that refuse other names." },
+  models: { type: "array", maxItems: 256, items: { type: "string", maxLength: 256 }, description: "Model ids to share; omit to share every model the server reports." },
+  name: stringSchema("Provider name for a model share (at most 128 characters)"),
+  id: stringSchema("Share id from action=list, for action=stop."),
+  slot: stringSchema("Owner web confirmation only; agents must omit it."),
+  creator: { type: "boolean", description: "Owner web confirmation only; agents must omit it." },
+}, { readOnly: false, destructive: true, openWorld: true, idempotent: false });
 
 /** Logs in to a site with the user's Bitwarden vault; listed only where ego lite can run (macOS with ego-browser installed). */
 export const SITE_LOGIN = tool(SITE_LOGIN_TOOL, "Log in to a website in ego lite with the login the user saved in their Frely Bitwarden vault. You never see the password; you get only whether it was submitted. If the vault is locked, call secret_drop with target {\"kind\":\"vault_unlock\"} on this device and give the user the link. If there is no saved login for the site, save one with secret_drop target {\"kind\":\"vault_item\",\"url\":\"<https login page>\"}; the user enters the username and password on the approval page.", { url: stringSchema("The https URL of the login page") }, { readOnly: false, destructive: false, openWorld: true, idempotent: false });
@@ -155,6 +178,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
     ...(options.localMcp ? LOCAL_MCP_TOOLS : []),
     ...(options.localModels ? [LOCAL_MODELS_TOOL] : []),
+    ...(options.portShare ? [PORT_SHARE_TOOL_DEF] : []),
     ...(siteLoginAvailable() ? [SITE_LOGIN] : []),
     tool("read", "Read the workspace. action=list lists a directory, or returns type/size/mtime for a file; read returns a UTF-8 file (max 1 MiB), or lines startLine..endLine; encoding=base64 returns any file as base64 with its sha256, encoding=image returns a png/jpeg/gif/webp the model can see (both max 1 MiB); search finds `query` in file contents; find matches file names (*, **, ?); roots lists workspace roots. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { action: { type: "string", enum: ["list", "read", "search", "find", "roots"] }, path: stringSchema("Relative path", "."), encoding: { type: "string", enum: ["utf8", "base64", "image"], default: "utf8" }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, query: { type: "string" }, regex: boolSchema(false), caseSensitive: boolSchema(false), maxResults: intSchema(100, 1, 1000), contextLines: intSchema(0, 0, 10) }, { readOnly: true, destructive: false, openWorld: false }),
     tool("edit_file", "Change a UTF-8 workspace file: `content` atomically writes the whole file, creating parent directories (overwrite=true to replace one); `contentBase64` does the same for binary data (max 1 MiB decoded); `edits` replaces line ranges. Delete, move and mkdir with process. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { path: stringSchema("Relative path"), content: { type: "string" }, contentBase64: { type: "string" }, overwrite: boolSchema(false), edits: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", additionalProperties: false, required: ["startLine", "endLine", "replacement"], properties: { startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, replacement: { type: "string" } } } } }, { readOnly: false, destructive: true, openWorld: false, idempotent: false }),
@@ -198,7 +222,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         if (!url) throw new Error("url is required to share a model server; call local_models with action=list to find one.");
         const models = args.models === undefined ? undefined : arrayArg(args, "models", 1, 256).map((model) => { if (typeof model !== "string") throw new Error("models must be strings."); return model.trim(); }).filter(Boolean);
         const providerName = optionalTextArg(args, "name");
-        return { content: [{ type: "text" as const, text: JSON.stringify(await options.localModels.share({ url, ...(models?.length ? { models } : {}), ...(providerName ? { name: providerName.slice(0, 128) } : {}) }, signal)) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify(await options.localModels.share({ url, origin: "agent", ...(models?.length ? { models } : {}), ...(providerName ? { name: providerName.slice(0, 128) } : {}) }, signal)) }] };
       }
       // `frely link workspace add|remove` edits the registry while this runtime keeps running; pick the change up per call.
       const primaryRoot = await syncWorkspaces(workspaces, launchRoot);
@@ -215,9 +239,10 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         return { content: [{ type: "text" as const, text: JSON.stringify(name === SECRET_DROP_PREPARE_TOOL ? prepareSecretDrop(args) : await applySecretDrop(args)) }] };
       }
       if (name === PORT_SHARE_TOOL) {
-        // Relay-made, never listed. Every call must carry the owner's web confirmation for the exact URL; the hub checks it.
+        // Listed for agents; the owner's web calls arrive through the relay with a confirmation proof in _meta. The hub tells the two
+        // channels apart and holds agent calls to loopback/workspace targets.
         if (!options.portShare) throw new Error("Port sharing is not available on this connection.");
-        return { content: [{ type: "text" as const, text: JSON.stringify(await options.portShare.handle(args, request.params._meta, AbortSignal.any([lifecycle.signal, extra.signal]))) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify(await options.portShare.handle(args, request.params._meta, AbortSignal.any([lifecycle.signal, extra.signal]), { workspaceRoot: primaryRoot })) }] };
       }
       if (name === BROWSER_TAKEOVER_TOOL) {
         // Relay-made, never listed. Every call carries the relay's stamp of the owner's web request; the hub checks it.

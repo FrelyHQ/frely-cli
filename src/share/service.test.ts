@@ -166,3 +166,62 @@ test("runServiceSession ends when Frely says the allowance is used up, and still
   assert.equal(result.stopped, false);
   assert.deepEqual(f.calls.revoked, [SID]);
 });
+
+test("service list covers every share type and stop routes by type and origin", async () => {
+  await withHome(async () => {
+    const f = fixture();
+    const { savePageShare, reservePendingPageShare } = await import("./page-state.js");
+    const pageGrant = {
+      id: "frps_" + "ef".repeat(12), url: "https://s" + "12".repeat(7) + ".share.example.test/",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(), node: "n", bandwidthBytesPerSecond: 1048576, remainingBytes: 1048576,
+      share: { visibility: "self" },
+      frpc: { serverAddr: "frps.example.com", serverPort: 7000, user: "frps_" + "ef".repeat(12), token: "frs_" + "T".repeat(43), proxyName: "share", subdomain: "s" + "12".repeat(7) },
+    };
+    await saveLocalService({ serviceShareId: SVC, type: "mcp", label: "docs", port: 1234, createdAt: "2026-10-28T00:00:00.000Z", background: true, origin: "owner" });
+    await savePageShare({ port: 3000, rewriteHost: false, grant: pageGrant, kind: "http", label: "preview", origin: "agent" });
+    const now = new Date().toISOString();
+    await reservePendingPageShare({
+      id: `pend_${"b".repeat(24)}`, kind: "folder", root: "/tmp/docs", label: "Docs", origin: "agent", visibility: "self", ttlHours: 8,
+      dedupKey: "folder-test", status: "pending_approval", approvalCode: "CDEFGHJK", approvalUrl: "https://frely.cloud/device?g=CDEFGHJK",
+      createdAt: now, updatedAt: now,
+    });
+    const revoked: string[] = [];
+    const deps: ServiceCommandDeps = {
+      ...f.deps,
+      shareControl: async () => ({
+        create: async () => pageGrant, heartbeat: async () => ({ active: true, remainingBytes: 1, expiresAt: pageGrant.expiresAt }),
+        revoke: async (id: string) => { revoked.push(id); },
+      }),
+      registry: {
+        providers: async () => [{
+          providerId: `prv_${"d".repeat(24)}`, name: "Local: m", driver: "openai-compatible" as const,
+          baseUrl: "http://127.0.0.1:1234/v1", providerBaseUrl: "https://app.frely.cloud/local-provider/v1",
+          models: ["m"], createdAt: now, origin: "cli" as const,
+        }],
+        configureUrl: async (id) => `https://frely.cloud/user/create/providers?provider=${id}`,
+      },
+    };
+    assert.equal(await runServiceCommand(["list", "--json"], f.io, deps), 0);
+    const listed = JSON.parse(f.out.join("")) as { services: Array<Record<string, unknown>> };
+    assert.deepEqual(listed.services.map((row) => [row.type, row.origin, row.status]).sort(), [
+      ["folder", "agent", "pending_approval"], ["http", "agent", "active"], ["mcp", "owner", "active"], ["model", "cli", "active"],
+    ]);
+    assert.ok(!f.out.join("").includes("frs_"), "list never carries the frps token");
+    f.out.length = 0;
+    // Stop by label: the http share is revoked and removed, whoever created it.
+    assert.equal(await runServiceCommand(["stop", "preview"], f.io, deps), 0);
+    assert.match(f.out.join(""), /Stopped preview \(http\)/u);
+    assert.deepEqual(revoked, [pageGrant.id]);
+    // Stop the pending folder share by id: cancelled, nothing to revoke yet.
+    assert.equal(await runServiceCommand(["stop", `pend_${"b".repeat(24)}`], f.io, deps), 0);
+    assert.match(f.out.join(""), /Cancelled Docs \(folder\)/u);
+    // Stop a model share: guidance, not deletion.
+    assert.equal(await runServiceCommand(["stop", `prv_${"d".repeat(24)}`], f.io, deps), 0);
+    assert.match(f.out.join(""), /Not stopped Local: m \(model\)[\s\S]*providers\?provider=/u);
+    await assert.rejects(runServiceCommand(["remove", `prv_${"d".repeat(24)}`], f.io, deps), /not removed here/u);
+    // The mcp service is still registered and background until stopped.
+    assert.equal((await listLocalServices())[0]?.background, true);
+    assert.equal(await runServiceCommand(["stop", "docs"], f.io, deps), 0);
+    assert.equal((await listLocalServices())[0]?.background, false);
+  });
+});

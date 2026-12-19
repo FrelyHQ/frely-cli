@@ -92,6 +92,8 @@ Tutorial [https://freely.cloud/docs/claude](https://freely.cloud/docs/claude/)
 | `frely doctor computer [--json \| --guide]` | macOS: prints each permission and guides you through missing settings in an interactive terminal. `--guide` explicitly walks both settings; `--json` and piped output remain non-interactive. |
 | `frely self update` | Update the CLI and refresh an existing Frely-managed computer-use runtime if the new CLI pins a newer one. |
 | `frely login` / `frely logout` | Sign in or out of Freely account. |
+| `frely service share --type http --port <n> --background` | Share a web service on `127.0.0.1:<n>` as an approved Frely link the background service keeps connected (`--type folder <path> --background` shares a folder read-only; `--label`, `--ttl` and `--visibility` apply to both). AI clients use the unified `port_share` device tool instead: probe first, the owner approves a link, then poll its list. |
+| `frely service list` / `frely service stop <id|label>` | List every share on this computer (model, mcp, a2a, http, folder, pending approvals) with its origin, and stop any of them. |
 | `frely link proxy <url>` | Forward the command sandbox's network traffic to your own HTTP(S) proxy. Without it the CLI uses `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` and, on macOS, the system proxy. `--clear` removes it. A running background service restarts to apply the change. |
 | `frely link tunnel <host>:<port>` | Inside a sandboxed command: listen on `127.0.0.1` and forward TCP connections to `host:port` through the sandbox, for database and redis clients. `--local-port N` picks the local port. |
 | `frely self uninstall` | Remove Freely from this computer (lists everything first). |

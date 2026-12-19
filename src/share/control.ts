@@ -1,5 +1,5 @@
 import { requireLogin, type AuthCredential } from "../auth.js";
-import { isInteractiveTerminal, permissionHint, rerunAfterApproval } from "../cloud.js";
+import { approvalOf, permissionHint } from "../cloud.js";
 import { openController, type Controller } from "../controller/client.js";
 import { waitForApproval } from "../controller/approval-wait.js";
 import { ensureDevice } from "../device/control.js";
@@ -7,6 +7,9 @@ import { parseShareGrant, type ShareGrant } from "./frpc-config.js";
 
 const TIMEOUT_MS = 20_000;
 const SHARES_PATH = "/api/user/device-relay/shares";
+/** How long an approval wait lasts when the refusal carries no expiry of its own. */
+const APPROVAL_WAIT_MS = 10 * 60_000;
+const APPROVAL_WAIT_MAX_MS = 30 * 60_000;
 
 export interface ShareHeartbeat { readonly active: boolean; readonly reason?: string; readonly remainingBytes: number; readonly expiresAt: string }
 
@@ -14,10 +17,43 @@ export interface ShareHeartbeat { readonly active: boolean; readonly reason?: st
 export type FolderVisibility = "self" | "team" | "link";
 export const FOLDER_VISIBILITIES: readonly FolderVisibility[] = ["self", "team", "link"];
 
+/** The owner's one-time approval for a share, as the daemon hands it to whoever must show the link (a terminal, or an AI client to pass on). */
+export interface ShareApprovalInfo {
+  readonly approvalUrl: string;
+  readonly approvalCode: string;
+  readonly expiresAt?: string;
+  readonly summary?: string;
+  /** How the call is repeated after approval: with the approval code (a confirmation) or as-is (a permission grant). */
+  readonly then?: "repeat" | "repeat_with_approval_code";
+}
+
+export interface ShareCreateInput {
+  ttlSeconds?: number;
+  /** Shown on the approval page. For an agent-started http share the daemon builds it around the exact `127.0.0.1:<port>` target. */
+  label?: string;
+  folderLabel?: string;
+  folderPath?: string;
+  folderDays?: number;
+  folderVisibility?: FolderVisibility;
+  visibility?: FolderVisibility;
+  /** A confirmation already asked for (a pending share resumed after a daemon restart): wait for its decision, then repeat `shares.create` with this code. */
+  approvalCode?: string;
+  /** Called as soon as the approval link is known, before the wait, so the caller can return it instead of blocking on the owner. */
+  onApproval?: (approval: ShareApprovalInfo) => void | Promise<void>;
+}
+
 export interface ShareControl {
-  create(input: { ttlSeconds?: number; folderLabel?: string; folderPath?: string; folderDays?: number; folderVisibility?: FolderVisibility; visibility?: FolderVisibility }): Promise<ShareGrant>;
+  create(input: ShareCreateInput): Promise<ShareGrant>;
   heartbeat(sessionId: string): Promise<ShareHeartbeat>;
   revoke(sessionId: string): Promise<void>;
+}
+
+/** The owner did not approve the share (denied, expired, revoked, already used, or still unanswered when the wait ran out). */
+export class ShareApprovalError extends Error {
+  constructor(readonly status: "denied" | "expired" | "revoked" | "used" | "pending", message: string) {
+    super(message);
+    this.name = "ShareApprovalError";
+  }
 }
 
 type CallResult = { isError?: boolean; content?: unknown; structuredContent?: unknown; [key: string]: unknown };
@@ -25,20 +61,67 @@ type CallResult = { isError?: boolean; content?: unknown; structuredContent?: un
 /**
  * Opens the share through the account operation `shares.create`: like every confirm-level operation it needs the owner's one-time
  * approval, so the first call answers with an approval code and link, and this waits for the decision with the shared approval wait and then
- * repeats the call once. Heartbeat and revoke of the running session use Frely's share route as the signed-in user.
+ * repeats the call once with the same approval code. `onApproval` hears the link before the wait (the daemon's pending share returns it to
+ * the AI client at once and keeps waiting in the background); a resumed pending share passes its saved `approvalCode` and skips straight to
+ * the wait. Heartbeat and revoke of the running session use Frely's share route as the signed-in user.
  */
-export async function createShareViaApproval(controller: Pick<Controller, "call">, input: { deviceId: string; ttlSeconds?: number; folderLabel?: string; folderPath?: string; folderDays?: number; folderVisibility?: FolderVisibility; visibility?: FolderVisibility }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
-  const args: Record<string, unknown> = { deviceId: input.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderPath !== undefined ? { folderPath: input.folderPath } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}), ...(input.visibility !== undefined ? { visibility: input.visibility } : {}) };
+export async function createShareViaApproval(controller: Pick<Controller, "call">, input: ShareCreateInput & { deviceId: string }, write: (text: string) => void = (text) => { process.stderr.write(text); }): Promise<ShareGrant> {
+  const args: Record<string, unknown> = { deviceId: input.deviceId,
+    ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
+    ...(input.label !== undefined ? { label: input.label } : {}),
+    ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}),
+    ...(input.folderPath !== undefined ? { folderPath: input.folderPath } : {}),
+    ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}),
+    ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}),
+    ...(input.visibility !== undefined ? { visibility: input.visibility } : {}) };
   const call = (arguments_: Record<string, unknown>) => controller.call("frely_call", { tool: "shares.create", arguments: arguments_ }) as Promise<CallResult>;
-  let result = await call(args);
-  const hint = permissionHint(result);
-  if (hint) {
-    write(hint + "\nWaiting for your approval (up to 10 minutes); the share starts by itself once you approve.\n");
-    result = await rerunAfterApproval(result, call, args, (ref, timeoutMs) => waitForApproval(controller, ref, timeoutMs));
+  const waitAndRepeat = async (approval: ShareApprovalInfo): Promise<CallResult> => {
+    const expires = approval.expiresAt ? Date.parse(approval.expiresAt) : NaN;
+    const budget = Math.min(Number.isFinite(expires) ? expires - Date.now() : APPROVAL_WAIT_MS, APPROVAL_WAIT_MAX_MS);
+    const outcome = await waitForApproval(controller, { code: approval.approvalCode }, Math.max(budget, 0));
+    if (outcome.status === "error") throw new Error(outcome.message || "The share approval could not be checked.");
+    if (outcome.status !== "approved") {
+      const status = outcome.status === "pending" ? "expired" : outcome.status;
+      throw new ShareApprovalError(status, status === "expired"
+        ? "The share approval expired before the owner approved it. The share was not created."
+        : `The share was not approved (${status}). Run frely service share --type http again and approve it in your browser.`);
+    }
+    return call(approval.then === "repeat" ? args : { ...args, approvalCode: approval.approvalCode });
+  };
+  let result: CallResult;
+  if (input.approvalCode) {
+    // Resumed after a restart: the approval was already asked for, so wait for that decision and repeat with its code.
+    result = await waitAndRepeat({ approvalCode: input.approvalCode, approvalUrl: "" });
+  } else {
+    result = await call(args);
+  }
+  // At most two approval rounds: a permission can lead to a confirmation on an older relay, and that confirmation is the last.
+  for (let round = 0; round < 2; round++) {
+    const approval = approvalFromResult(result);
+    if (!approval) break;
+    await input.onApproval?.(approval);
+    const hint = permissionHint(result);
+    if (hint) write(hint + "\nWaiting for your approval (up to 10 minutes); the share starts by itself once you approve.\n");
+    result = await waitAndRepeat(approval);
   }
   if (result.isError === true) throw new Error(shareFailure(result));
   const text = Array.isArray(result.content) ? (result.content as Array<{ type?: unknown; text?: unknown }>).find((part) => part.type === "text")?.text : undefined;
   return parseShareGrant(result.structuredContent ?? (typeof text === "string" ? JSON.parse(text) : null));
+}
+
+/** The approval a `shares.create` refusal asks for, structured; null for any other result. */
+function approvalFromResult(result: CallResult): ShareApprovalInfo | null {
+  if (result.isError !== true || !Array.isArray(result.content)) return null;
+  for (const part of result.content as Array<{ type?: unknown; text?: unknown }>) {
+    if (part.type !== "text" || typeof part.text !== "string") continue;
+    try {
+      const error = (JSON.parse(part.text) as { error?: Record<string, unknown> }).error;
+      if (!error || (error.code !== "confirmation_required" && error.code !== "permission_required")) continue;
+      const approval = approvalOf(error);
+      if (approval) return { approvalUrl: approval.url, approvalCode: approval.code, ...(approval.expiresAt ? { expiresAt: approval.expiresAt } : {}), ...(approval.summary ? { summary: approval.summary } : {}), then: approval.then };
+    } catch { /* Not a JSON failure. */ }
+  }
+  return null;
 }
 
 function shareFailure(result: CallResult): string {
@@ -58,7 +141,7 @@ export async function accountShareControl(): Promise<ShareControl> {
   return {
     async create(input) {
       const controller = await openController();
-      try { return await createShareViaApproval(controller, { deviceId: device.deviceId, ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}), ...(input.folderLabel !== undefined ? { folderLabel: input.folderLabel } : {}), ...(input.folderPath !== undefined ? { folderPath: input.folderPath } : {}), ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}), ...(input.folderVisibility !== undefined ? { folderVisibility: input.folderVisibility } : {}), ...(input.visibility !== undefined ? { visibility: input.visibility } : {}) }); }
+      try { return await createShareViaApproval(controller, { ...input, deviceId: device.deviceId }, input.onApproval ? () => undefined : undefined); }
       finally { await controller.close().catch(() => undefined); }
     },
     async heartbeat(sessionId) {

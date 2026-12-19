@@ -1,7 +1,10 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serviceFrpcConfigToml, SERVICE_SHARE_ID, type ServiceGrant, type ServiceShareRecord, type ServiceType } from "./service-config.js";
+import { serviceFrpcConfigToml, type ServiceGrant, type ServiceShareRecord, type ServiceType } from "./service-config.js";
+import { accountShareControl, type ShareControl } from "./control.js";
+import type { ShareOrigin } from "./origin.js";
+import { listAllShares, stopShareById, type ShareListRow, type ShareRegistryDeps } from "./share-registry.js";
 import { accountServiceControl, type ServiceControl } from "./service-control.js";
 import { listLocalServices, removeLocalService, saveLocalService, serviceTargetOf, type LocalService } from "./service-state.js";
 import { isLoopbackTarget, parseServiceTarget, serviceTargetUrl, type ServiceTarget } from "./port-target.js";
@@ -24,9 +27,9 @@ export function serviceUsage(): string {
   return [
     "frely service share --type mcp|a2a (--port <n> | --url <http(s)://host:port>) [--label <text>] [--background] [--json]",
     MODEL_SHARE_USAGE,
-    "frely service list [--json]",
-    "frely service stop <id|label>",
-    "frely service remove <id|label>",
+    "frely service list [--json]  (model, mcp, a2a, http and folder shares, pending approvals included)",
+    "frely service stop <id|label>  (any share type; a model share prints where to disable it)",
+    "frely service remove <id|label>  (unregisters an mcp/a2a service; http/folder shares are stopped and revoked)",
   ].join("\n");
 }
 
@@ -197,6 +200,10 @@ export interface ServiceCommandDeps {
   readonly installDaemon: () => Promise<void>;
   /** Model shares (`frely service share model`): the sharing, the owner's confirmation of a network address and the key from stdin. */
   readonly model?: ModelShareDeps;
+  /** http/folder sessions, for stopping those shares from `service stop`. */
+  readonly shareControl?: () => Promise<ShareControl>;
+  /** Test seams for the unified share list (model Providers and their configure URLs). */
+  readonly registry?: ShareRegistryDeps;
 }
 
 export async function runServiceCommand(args: readonly string[], io: ServiceCommandIo, deps: ServiceCommandDeps): Promise<number> {
@@ -212,37 +219,57 @@ export async function runServiceCommand(args: readonly string[], io: ServiceComm
   }
   if (action === "list") {
     if (rest.some((arg) => arg !== "--json")) throw new Error(`Usage: frely service list [--json]`);
-    const control = await deps.control();
-    const [remote, local] = await Promise.all([control.list(), listLocalServices()]);
-    const rows = remote.map((item) => {
-      const mine = local.find((service) => service.serviceShareId === item.id);
-      return { id: item.id, type: item.type, label: item.label, onThisComputer: Boolean(mine), background: mine?.background ?? false };
-    });
+    const rows = await listServiceRows(deps);
     if (rest.includes("--json")) io.write(`${JSON.stringify({ services: rows }, null, 2)}\n`);
-    else if (rows.length === 0) io.write("No services are registered.\n");
-    else for (const row of rows) io.write(`${row.id}  ${row.type}  ${row.label}  ${row.onThisComputer ? (row.background ? "background" : "this computer") : "other device"}\n`);
+    else if (rows.length === 0) io.write("No shares on this computer.\n");
+    else for (const row of rows) io.write(`${row.id}  ${row.type}  ${row.label ?? row.target ?? ""}  ${row.status}${row.origin ? `  origin=${row.origin}` : ""}${row.onThisComputer === false ? "  other device" : row.background ? "  background" : ""}${row.url ? `  ${row.url}` : ""}${row.approvalUrl ? `  approve: ${row.approvalUrl}` : ""}\n`);
     return 0;
   }
   if (action === "stop" || action === "remove") {
     if (rest.length !== 1 || rest[0]!.startsWith("-")) throw new Error(`Usage: frely service ${action} <id|label>`);
-    const service = await findLocal(rest[0]!);
-    if (action === "stop") {
-      await saveLocalService({ ...service, background: false });
-      io.write(`Stopped ${service.label}. The background service disconnects it within seconds; a foreground \`frely service share\` stops with Ctrl+C. The service stays registered.\n`);
+    const row = await findShareRow(rest[0]!, deps);
+    if (action === "remove" && (row.type === "mcp" || row.type === "a2a")) {
+      const service = (await listLocalServices()).find((candidate) => candidate.serviceShareId === row.id);
+      if (!service) throw new Error(`No service "${rest[0]}" on this computer. Run frely service list.`);
+      await (await deps.control()).remove(service.serviceShareId);
+      await removeLocalService(service.serviceShareId);
+      io.write(`Removed ${service.label}. Products that pointed at it answer as unreachable.\n`);
       return 0;
     }
-    await (await deps.control()).remove(service.serviceShareId);
-    await removeLocalService(service.serviceShareId);
-    io.write(`Removed ${service.label}. Products that pointed at it answer as unreachable.\n`);
+    if (action === "remove" && row.type === "model") {
+      throw new Error(`A shared model is a Frely Provider and is not removed here. Disable or delete it on its Frely page${row.configureUrl ? `: ${row.configureUrl}` : ""}.`);
+    }
+    const result = await stopShareById(row.id, { ...deps.registry, shareControl: deps.shareControl ?? accountShareControl });
+    io.write(`${result.status === "not_stopped" ? "Not stopped" : result.status === "cancelled" ? "Cancelled" : result.status === "already_ended" ? "Already ended" : "Stopped"} ${result.label ?? result.id} (${result.type}). ${result.note}${result.configureUrl ? ` ${result.configureUrl}` : ""}\n`);
     return 0;
   }
   throw new Error(`Unknown service command ${action}.\n${serviceUsage()}`);
 }
 
-async function findLocal(selector: string): Promise<LocalService> {
-  const services = await listLocalServices();
-  const matches = services.filter((service) => SERVICE_SHARE_ID.test(selector) ? service.serviceShareId === selector : service.label === selector);
-  if (matches.length !== 1) throw new Error(matches.length === 0 ? `No service "${selector}" on this computer. Run frely service list.` : `More than one service is called "${selector}"; use its id.`);
+type ServiceListRow = Omit<ShareListRow, "origin"> & { origin?: ShareListRow["origin"]; onThisComputer?: boolean };
+
+/**
+ * `frely service list`: every share type on this computer from the unified registry, plus MCP/A2A services registered to another device
+ * (as before). A Frely list failure does not hide the local shares.
+ */
+async function listServiceRows(deps: ServiceCommandDeps): Promise<ServiceListRow[]> {
+  const local = await listAllShares(undefined, deps.registry);
+  const rows: ServiceListRow[] = local.map((row) => ({ ...row, onThisComputer: true }));
+  try {
+    const remote = await (await deps.control()).list();
+    for (const item of remote) {
+      if (rows.some((row) => row.id === item.id)) continue;
+      rows.push({ id: item.id, type: item.type, label: item.label, status: "active", onThisComputer: false, background: false });
+    }
+  } catch { /* offline or signed out: the local shares above are still the answer */ }
+  return rows;
+}
+
+async function findShareRow(selector: string, deps: ServiceCommandDeps): Promise<ServiceListRow> {
+  const rows = await listServiceRows(deps);
+  const byId = rows.filter((row) => row.id === selector);
+  const matches = byId.length ? byId : rows.filter((row) => row.label === selector);
+  if (matches.length !== 1) throw new Error(matches.length === 0 ? `No service or share "${selector}" on this computer. Run frely service list.` : `More than one share is called "${selector}"; use its id.`);
   return matches[0]!;
 }
 
@@ -250,12 +277,13 @@ async function findLocal(selector: string): Promise<LocalService> {
  * Registers a service with Frely and remembers where it listens. The caller has already had the target confirmed (the owner at the terminal, or on the web);
  * this is the one place a port share of type mcp or a2a is created, from the command and from the web page alike.
  */
-export async function registerServiceShare(input: { type: ServiceType; label: string; target: ServiceTarget; background: boolean }, control: ServiceControl): Promise<{ record: ServiceShareRecord; service: LocalService }> {
+export async function registerServiceShare(input: { type: ServiceType; label: string; target: ServiceTarget; background: boolean; origin?: ShareOrigin }, control: ServiceControl): Promise<{ record: ServiceShareRecord; service: LocalService }> {
   const record = await control.register({ type: input.type, label: input.label });
   const existing = (await listLocalServices()).find((service) => service.serviceShareId === record.id);
   const service: LocalService = {
     serviceShareId: record.id, type: record.type, label: record.label, port: input.target.port, createdAt: existing?.createdAt || record.createdAt || new Date().toISOString(), background: input.background,
     ...(input.target.host === "127.0.0.1" ? {} : { host: input.target.host }), ...(input.target.protocol === "http" ? {} : { protocol: input.target.protocol }),
+    origin: input.origin ?? existing?.origin ?? "cli",
   };
   if (existing?.background && !input.background) throw new Error(`${record.label} is already kept connected by the background service. Run \`frely service stop ${record.id}\` first, or share it again with --background.`);
   await saveLocalService(service);
@@ -271,7 +299,7 @@ async function shareService(options: ServiceShareOptions, io: ServiceCommandIo, 
   }
   if (!(await deps.probe(options.target))) throw new Error(`Nothing is listening on ${where}. Start your ${options.type.toUpperCase()} service first.`);
   const control = await deps.control();
-  const { record, service } = await registerServiceShare({ type: options.type, label: options.label, target: options.target, background: options.background }, control);
+  const { record, service } = await registerServiceShare({ type: options.type, label: options.label, target: options.target, background: options.background, origin: "cli" }, control);
   if (options.background) {
     await deps.installDaemon();
     if (options.json) io.write(`${JSON.stringify({ serviceShareId: record.id, type: record.type, label: record.label, background: true })}\n`);

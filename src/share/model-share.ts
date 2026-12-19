@@ -109,7 +109,7 @@ export async function shareModel(options: ModelShareOptions, io: ModelShareIo, d
     driver: options.driver,
     ...(url === undefined ? {} : { url }), ...(options.models ? { models: [...options.models] } : {}), ...(options.name === undefined ? {} : { name: options.name }),
     ...(options.slot === undefined ? {} : { slot: options.slot }), creator: options.creator,
-    ...(lan ? { lan: true } : {}), ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }),
+    ...(lan ? { lan: true } : {}), ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }), origin: "cli",
   }, log);
   if (options.json) {
     io.write(`${JSON.stringify({ share: result.provider.providerId, models: result.provider.models, slot: result.slot, resumed: result.resumed, configureUrl: result.configureUrl, ...(result.needsKey ? { needsKey: true } : {}) })}\n`);

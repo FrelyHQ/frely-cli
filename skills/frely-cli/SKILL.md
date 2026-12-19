@@ -40,12 +40,13 @@ Run `frely doctor --json` to see whether the CLI is signed in. If not, ask the u
 
 ## Previewing a dev server for the user
 
-When you start a dev server for the user to look at (the log says `Local: http://localhost:3000`, or similar), give them a Frely link instead of a localhost address they may not be able to open.
+When you start a dev server for the user to look at (the log says `Local: http://localhost:3000`, or similar), give them a Frely link instead of a localhost address they may not be able to open. The unified `port_share` device tool is the way when you have it; it also shares a workspace folder read-only (`type=folder`, path relative to the workspace), a loopback model server (`type=model`), and lists/stops every share (`action=list|stop`). Agents may only name loopback ports and workspace folders; registering an MCP/A2A service is the owner's (web page or CLI).
 
 1. Take the port from the server's own log. Never guess a port, and never share a port you did not start for this task.
-2. Run `frely service share --type http --port <port> --background --json`. Add `--ttl <hours>` (default 8) or `--visibility team|link` only if the user asked. Frely prints an approval link when the owner has not approved yet: show it to the user and keep waiting; the command continues by itself.
-3. Give the user the `url` from the output and say who can open it (default: only the owner, after signing in to Frely) and when it expires. The link works only while the dev server and this computer are online; run the command again after it expires.
-4. Use `--background`. Without it the share stops when the command ends, and inside the command sandbox frpc may not connect at all.
+2. Probe first: `port_share` with `action=probe, type=http, port=<port>`. Then `action=share` with the same port (add `ttlHours` or `visibility=team|link` only if the user asked; defaults are 8 hours and owner-only).
+3. Share returns `status=pending_approval` with an `approvalUrl` at once: give that link to the user and ask them to approve it in their browser. Then poll `port_share action=list` until the share is active (or denied/expired). Do not share the same target again while it is pending or active; a repeat returns the existing share.
+4. Give the user the active share's `url` and say who can open it (default: only the owner, after signing in to Frely) and when it expires. The link works only while the dev server and this computer are online.
+5. Without the `port_share` tool, run `frely service share --type http --port <port> --background --json` (a folder: `--type folder <path> --background --json`). Frely prints an approval link when the owner has not approved yet: show it to the user and keep waiting; the command continues by itself. Use `--background`: without it the share stops when the command ends, and inside the command sandbox frpc may not connect at all. `frely service list` shows every share type and `frely service stop <id|label>` stops any of them.
 
 ## Selling a capability
 
@@ -81,7 +82,7 @@ An agent task can take orders from other people through Frely. Each buyer gets t
 
 ## File sharing
 
-Run `frely file put <path>...`. One file returns its own link; 2–20 give one private gallery link, not a ZIP. Forward the short link only, never presigned URLs or raw file bytes.
+Run `frely file put <path>...`. One file returns its own link; 2–20 give one private gallery link, not a ZIP. Forward the short link only, never presigned URLs or raw file bytes. For a whole folder the user should browse read-only, use `port_share` with `type=folder` and a workspace-relative path (probe first, approval link to the user, poll `action=list`), or `frely service share --type folder <path> --background`.
 
 Run this on the signed-in controller. When you are already operating through FrelyMCP, prefer its authenticated transfer tool (use the collection action if offered). Do not start another controller inside a device remote shell: its sandbox may block login-file access, independently of whether the device is online. If only single-file transfer is offered, do not claim that a multi-file gallery was created.
 

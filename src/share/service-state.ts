@@ -2,6 +2,7 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { SERVICE_SHARE_ID, type ServiceType } from "./service-config.js";
+import { isShareOrigin, type ShareOrigin } from "./origin.js";
 import { SERVICE_HOST, type ServiceTarget } from "./port-target.js";
 
 /** Where a registered service is forwarded to. */
@@ -22,6 +23,8 @@ export interface LocalService {
   createdAt: string;
   /** True when the background service (the device daemon) keeps this service connected. */
   background: boolean;
+  /** Who registered it; absent on records from before origins were kept (read as `cli`). */
+  origin?: ShareOrigin;
 }
 
 interface State { version: 1; services: LocalService[] }
@@ -68,7 +71,8 @@ async function readState(): Promise<State> {
   const services = record.services.map((entry): LocalService => {
     const row = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
     const service = { serviceShareId: String(row.serviceShareId ?? ""), type: row.type as ServiceType, label: String(row.label ?? ""), port: Number(row.port), createdAt: String(row.createdAt ?? ""), background: row.background === true,
-      ...(typeof row.host === "string" ? { host: row.host } : {}), ...(row.protocol === "http" ? { protocol: "http" as const } : row.protocol === "https" ? { protocol: "https" as const } : {}) };
+      ...(typeof row.host === "string" ? { host: row.host } : {}), ...(row.protocol === "http" ? { protocol: "http" as const } : row.protocol === "https" ? { protocol: "https" as const } : {}),
+      ...(isShareOrigin(row.origin) ? { origin: row.origin } : {}) };
     validate(service);
     return service;
   });

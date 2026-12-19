@@ -38,7 +38,7 @@ import { takeoverAvailable } from "./device/ego-takeover-session.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
 import { DEFAULT_LOCAL_MODEL_URLS, probeLocalEndpoints } from "./provider/local.js";
-import { folderShareUsage, parseShareArguments, probeLoopback, probeTcp, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
+import { folderShareUsage, parseFolderShareArguments, parseShareArguments, probeLoopback, probeTcp, runShareCommand, shareUsage, spawnFrpcProcess } from "./share/run.js";
 import { runServiceCommand, serviceUsage, superviseServices } from "./share/service-run.js";
 import { runBackgroundShare, supervisePageShares } from "./share/page-share.js";
 import { runModelCommand } from "./model-endpoint/command.js";
@@ -876,8 +876,8 @@ async function main(): Promise<void> {
       if (rest.includes("--browser-approval")) {
         if (rest.filter(arg=>arg==="--browser-approval").length!==1) throw new Error("Specify --browser-approval once.");
         const selection=parseShareArguments([port,...rest.filter(arg=>arg!=="--browser-approval")]);
-        if(selection.background||selection.rewriteHost||selection.folderVisibility!==undefined)
-          throw new Error("Browser approval is owner-only and does not accept --visibility, --rewrite-host or --background.");
+        if(selection.background||selection.rewriteHost||selection.folderVisibility!==undefined||selection.label!==undefined)
+          throw new Error("Browser approval is owner-only and does not accept --visibility, --label, --rewrite-host or --background.");
         if(selection.ttlHours!==undefined&&selection.ttlHours>24) throw new Error("A --browser-approval preview lasts at most 24 hours.");
         const result=await requestOwnerHttpPreview({port:selection.port,
           ...(selection.ttlHours!==undefined?{ttlSeconds:Math.round(selection.ttlHours*3600)}:{})});
@@ -894,6 +894,10 @@ async function main(): Promise<void> {
     }
     if (action === "share" && option(args, "--type") === "folder") {
       const rest = args.slice(2).filter((arg, index, all) => !(arg === "--type" || all[index - 1] === "--type"));
+      if (rest.includes("--background")) {
+        process.exitCode = await runBackgroundShare(parseFolderShareArguments(rest), { control: accountShareControl, probe: probeLoopback, installDaemon: async () => { await installDeviceRelayService(); }, write: (text) => { stdout.write(text); } });
+        return;
+      }
       process.exitCode = await runShareCommand(rest, { write: (text) => { stdout.write(text); }, interactive: Boolean(stdin.isTTY && stdout.isTTY) }, "folder");
       return;
     }
@@ -909,7 +913,7 @@ async function main(): Promise<void> {
       if (share) await unshareTask(share.name);
     }
     if (action === undefined || action === "help" || action === "--help") {
-      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--rewrite-host] [--json]\n  frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
+      stdout.write(`Usage:\n  ${serviceUsage().split("\n").join("\n  ")}\n  frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--label <text>] [--rewrite-host] [--background] [--json]\n  frely service share --type http --port <n> --browser-approval [--ttl <hours>] [--json]\n  ${folderShareUsage()}\n  frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]\n`);
       return;
     }
     const controller = new AbortController();
@@ -1083,6 +1087,10 @@ async function main(): Promise<void> {
     const services = superviseServices({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Services stopped: ${error instanceof Error ? error.message : String(error)}`));
     // Web-page shares approved with `frely service share --type http --background`: frpc runs here, outside the command sandbox, until the link expires.
     const pageShares = supervisePageShares({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Page shares stopped: ${error instanceof Error ? error.message : String(error)}`));
+    // The unified port_share tool: agent http/folder shares wait for the owner's approval in the background, and a restart resumes them.
+    const localModels = createLocalModelsHub();
+    const portShare = createPortShareHub({ models: localModels, log: nodeLog });
+    if (!providerOnly) void portShare.resumePending(controller.signal, nodeLog).catch((error) => nodeLog(`Pending port shares: ${error instanceof Error ? error.message : String(error)}`));
     // Model endpoints authorized with `frely model serve`: each listens on 127.0.0.1 and adds its own key, until `frely model stop`.
     const modelEndpoints = superviseModelEndpoints({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Model endpoints stopped: ${error instanceof Error ? error.message : String(error)}`));
     // Scheduled tasks (`frely task local add --cron`): the clock lives here; each run is a detached worker that does not depend on this connection.
@@ -1102,13 +1110,13 @@ async function main(): Promise<void> {
           resumable: true,
           // Which process this is: when two processes share one device key the relay logs both (pid, version, hashed program path).
           instance: { pid: process.pid, version: VERSION, entry: createHash("sha256").update(IS_STANDALONE ? process.execPath : process.argv[1] ?? "").digest("hex").slice(0, 16) },
-          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}), ...(process.platform === "darwin" ? { desktopTakeover: 1 } : {}) }))),
+          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 2, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}), ...(process.platform === "darwin" ? { desktopTakeover: 1 } : {}) }))),
           ...(localMcp ? { localMcp: localMcp.capabilities() } : {}),
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
         };
       };
-      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels: createLocalModelsHub(), portShare: createPortShareHub({ models: createLocalModelsHub() }), ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}), ...(process.platform === "darwin" ? { desktopTakeover: createDesktopTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
+      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels, portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}), ...(process.platform === "darwin" ? { desktopTakeover: createDesktopTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
@@ -1341,6 +1349,7 @@ function serviceDeps(signal: AbortSignal = new AbortController().signal) {
   return {
     control: accountServiceControl, probe: probeTcp, ensureFrpc: () => ensureFrpc({ log: (text: string) => { process.stdout.write(text); } }), spawnFrpc: spawnFrpcProcess, signal,
     installDaemon: async () => { await installDeviceRelayService(); },
+    shareControl: accountShareControl,
     model: {
       share: shareLocalProvider, confirmLan: (baseUrl: string) => confirmLanEndpoint(baseUrl, providerIo()),
       probe: () => probeLocalEndpoints(DEFAULT_LOCAL_MODEL_URLS, 2_000), interactive: providerIo().interactive, ask: askTerminal,
