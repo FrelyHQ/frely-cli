@@ -136,7 +136,19 @@ export interface Controller {
  * `frely login` that owns the account also names this machine, and the connection appears in the web console under that machine.
  */
 export async function openController(): Promise<Controller> {
-  const session = await loginMcpSession();
+  return connectController(await loginMcpSession());
+}
+
+/**
+ * A controller on a login refreshed right now, whatever the stored token's remaining life. For a call the server refused as
+ * `invalid_token` inside a tool result (the cloud call forwarded by the device relay, where no HTTP 401 reaches `mcpFetch`):
+ * the side token minted beside the login access token lives only as long as that token, so a long approval wait outlives it.
+ */
+export async function openFreshController(): Promise<Controller> {
+  return connectController(await refreshLoginMcpSession());
+}
+
+async function connectController(session: LoginMcpSession): Promise<Controller> {
   const signed = mcpFetch(session);
   const transport = new StreamableHTTPClientTransport(new URL(session.mcpUrl), {
     fetch: signed.fetch, reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
