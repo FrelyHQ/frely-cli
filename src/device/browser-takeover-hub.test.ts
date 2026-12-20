@@ -33,6 +33,8 @@ test("picture settings and viewports pass only with exact keys and in range", ()
   assert.deepEqual(parseTakeoverInput({ type: "viewport", mode: "phone", width: 390, height: 844 }), { type: "viewport", mode: "phone", width: 390, height: 844 });
   assert.deepEqual(parseTakeoverInput({ type: "viewport", mode: "phone", width: 1024, height: 2048 }), { type: "viewport", mode: "phone", width: 1024, height: 2048 });
   assert.deepEqual(parseTakeoverInput({ type: "viewport", mode: "desktop" }), { type: "viewport", mode: "desktop" });
+  assert.deepEqual(parseTakeoverInput({ type: "zoom", level: 200, x: 195, y: 422 }), { type: "zoom", level: 200, x: 195, y: 422 });
+  assert.deepEqual(parseTakeoverInput({ type: "zoom", level: 100, x: 0, y: 0 }), { type: "zoom", level: 100, x: 0, y: 0 });
   for (const bad of [
     { type: "settings", width: 239, quality: 25, fps: 8 }, { type: "settings", width: 1281, quality: 25, fps: 8 },
     { type: "settings", width: 480, quality: 9, fps: 8 }, { type: "settings", width: 480, quality: 81, fps: 8 },
@@ -44,6 +46,8 @@ test("picture settings and viewports pass only with exact keys and in range", ()
     { type: "viewport", mode: "phone", width: 390 }, { type: "viewport", mode: "phone", width: 390, height: 844, userAgent: "x" },
     { type: "viewport", mode: "phone", width: 390, height: 844, mobile: true }, { type: "viewport", mode: "desktop", width: 1200, height: 800 },
     { type: "viewport", mode: "tablet", width: 800, height: 1000 }, { type: "viewport", mode: "desktop", extra: 1 }, { type: "viewport" },
+    { type: "zoom", level: 99, x: 0, y: 0 }, { type: "zoom", level: 401, x: 0, y: 0 }, { type: "zoom", level: 200.5, x: 0, y: 0 },
+    { type: "zoom", level: 200, x: -1, y: 0 }, { type: "zoom", level: 200, x: 0 }, { type: "zoom", level: 200, x: 0, y: 0, extra: 1 },
   ]) assert.equal(parseTakeoverInput(bad), undefined, JSON.stringify(bad));
 });
 
@@ -86,7 +90,12 @@ test("the session script wakes on input, applies settings and viewports, and giv
       }
       if (method === "Emulation.setDeviceMetricsOverride") override = { width: params.width as number, height: params.height as number };
       if (method === "Emulation.clearDeviceMetricsOverride") override = undefined;
-      if (method === "Page.captureScreenshot") return { data: "AAAA" }; // always the same picture
+      if (method === "Page.captureScreenshot") {
+        const clip = params.clip as { width: number; height: number; scale: number };
+        const w = Math.max(1, Math.round(clip.width * clip.scale)), h = Math.max(1, Math.round(clip.height * clip.scale));
+        const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9]);
+        return { data: jpeg.toString("base64") };
+      }
       return {};
     },
     async evaluate() { return 2; },
@@ -115,7 +124,7 @@ test("the session script wakes on input, applies settings and viewports, and giv
     assert.deepEqual((await after(0, "ready")).message, { t: "ready", w: 720, h: 480 });
     await after(0, "frame");
 
-    const click = sendInput({ type: "click", x: 72, y: 48 });
+    const click = sendInput({ type: "click", x: 36, y: 24 });
     const pressed = await waitFor(() => calls.find((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed"));
     assert.deepEqual([pressed.params.x, pressed.params.y], [120, 80]);
     assert.ok(pressed.at - click.at < 1_000, `click waited ${pressed.at - click.at} ms`);
@@ -133,7 +142,7 @@ test("the session script wakes on input, applies settings and viewports, and giv
     await after(phone.mark, "frame");
     assert.deepEqual(calls.find((call) => call.method === "Emulation.setDeviceMetricsOverride")!.params, { width: 390, height: 844, deviceScaleFactor: 0, mobile: true });
     // The whole zoomed-out page is captured into a picture the size of the phone.
-    assert.deepEqual(calls.filter((call) => call.method === "Page.captureScreenshot").at(-1)!.params.clip, { x: 0, y: 0, width: 980, height: 2121, scale: 390 / 980 / 2 });
+    assert.deepEqual(calls.filter((call) => call.method === "Page.captureScreenshot").at(-1)!.params.clip, { x: 0, y: 0, width: 980, height: 2121, scale: 390 / 980 });
 
     // A tap in the phone picture maps to CSS pixels for CDP: the picture center is the page center (490, 1061),
     // not the screen-pixel center (195, 422), which would land toward the top-left and miss.
@@ -141,6 +150,27 @@ test("the session script wakes on input, applies settings and viewports, and giv
     sendInput({ type: "click", x: 195, y: 422 });
     const phonePressed = await waitFor(() => calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")[pressesBefore]);
     assert.deepEqual([phonePressed.params.x, phonePressed.params.y], [490, 1061]);
+
+    // Zooming to 200% around the picture center captures only that quarter of the page, at the full picture width.
+    const zoom = sendInput({ type: "zoom", level: 200, x: 195, y: 422 });
+    await after(zoom.mark, "frame");
+    const zoomClip = calls.filter((call) => call.method === "Page.captureScreenshot").at(-1)!.params.clip as { x: number; y: number; width: number; height: number; scale: number };
+    assert.deepEqual([zoomClip.x, zoomClip.y, zoomClip.width, zoomClip.height], [245, 530.75, 490, 1060.5]);
+    assert.ok(Math.abs(zoomClip.width * zoomClip.scale - 390) < 1, "zoomed region is sent at the picture width");
+    // A tap at the zoomed picture center still lands on the page center.
+    const zoomPresses = calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed").length;
+    sendInput({ type: "click", x: 195, y: 422 });
+    const zoomPressed = await waitFor(() => calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")[zoomPresses]);
+    assert.deepEqual([zoomPressed.params.x, zoomPressed.params.y], [490, 1061]);
+    // Dragging while zoomed pans the region instead of scrolling the page.
+    const pan = sendInput({ type: "scroll", dx: 39, dy: 0 });
+    await after(pan.mark, "frame");
+    const panClip = calls.filter((call) => call.method === "Page.captureScreenshot").at(-1)!.params.clip as { x: number };
+    assert.equal(panClip.x, 294);
+    const unzoom = sendInput({ type: "zoom", level: 100, x: 195, y: 422 });
+    await after(unzoom.mark, "frame");
+    const fullClip = calls.filter((call) => call.method === "Page.captureScreenshot").at(-1)!.params.clip as { x: number; width: number };
+    assert.deepEqual([fullClip.x, fullClip.width], [0, 980]);
 
     const desktop = sendInput({ type: "viewport", mode: "desktop" });
     assert.deepEqual((await after(desktop.mark, "ready")).message, { t: "ready", w: 480, h: 320 });
