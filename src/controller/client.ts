@@ -36,7 +36,7 @@ export interface ControllerRequestDeps {
   now(): number;
 }
 
-const CONTROLLER_WAIT_MS = 10 * 60_000;
+const CONTROLLER_WAIT_MS = 2 * 3_600_000;
 const CONTROLLER_POLL_MS = 5_000;
 
 const defaultRequestDeps: ControllerRequestDeps = {

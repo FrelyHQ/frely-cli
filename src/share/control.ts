@@ -8,8 +8,8 @@ import { parseShareGrant, type ShareGrant } from "./frpc-config.js";
 const TIMEOUT_MS = 20_000;
 const SHARES_PATH = "/api/user/device-relay/shares";
 /** How long an approval wait lasts when the refusal carries no expiry of its own. */
-const APPROVAL_WAIT_MS = 10 * 60_000;
-const APPROVAL_WAIT_MAX_MS = 30 * 60_000;
+const APPROVAL_WAIT_MS = 2 * 3_600_000;
+const APPROVAL_WAIT_MAX_MS = 2 * 3_600_000;
 
 export interface ShareHeartbeat { readonly active: boolean; readonly reason?: string; readonly remainingBytes: number; readonly expiresAt: string }
 
@@ -93,10 +93,14 @@ export async function createShareViaApproval(controller: Pick<Controller, "call"
         return attempt();
       },
       wait: async (approvalCode, budgetMs) => {
-        const outcome = await waitForApproval(active, { code: approvalCode }, budgetMs);
-        if (outcome.status !== "error" || !isInvalidTokenText(outcome.message)) return outcome;
-        try { await reopen(); } catch { return outcome; }
-        return waitForApproval(active, { code: approvalCode }, budgetMs);
+        // The side token lives minutes while the approval may wait two hours: each refusal refreshes the
+        // login and keeps waiting with whatever budget remains, until the owner decides or it runs out.
+        const deadline = Date.now() + budgetMs;
+        for (;;) {
+          const outcome = await waitForApproval(active, { code: approvalCode }, Math.max(deadline - Date.now(), 0));
+          if (outcome.status !== "error" || !isInvalidTokenText(outcome.message) || Date.now() >= deadline) return outcome;
+          try { await reopen(); } catch { return outcome; }
+        }
       },
     });
   } finally {
@@ -145,7 +149,7 @@ async function createShare(input: ShareCreateInput & { deviceId: string }, write
     if (!approval) break;
     await input.onApproval?.(approval);
     const hint = permissionHint(result);
-    if (hint) write(hint + "\nWaiting for your approval (up to 10 minutes); the share starts by itself once you approve.\n");
+    if (hint) write(hint + "\nWaiting for your approval (up to 2 hours); the share starts by itself once you approve.\n");
     result = await waitAndRepeat(approval);
   }
   if (result.isError === true) throw new Error(shareFailure(result));

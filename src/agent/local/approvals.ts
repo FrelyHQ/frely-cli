@@ -81,7 +81,7 @@ async function approveSite(controller: Controller, device: string, record: Appro
     throw new ControllerError(`Approval needed for ${host}. Open the link above, approve it, then run the same command again.`, EXIT.approval);
   }
   io.err("Waiting for your decision…\n");
-  const outcome = await waitForApproval(controller, { code: approval.code }, deps.waitMs ?? 10 * 60_000, { now, ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.pollMs !== undefined ? { intervalMs: deps.pollMs } : {}) });
+  const outcome = await waitForApproval(controller, { code: approval.code }, deps.waitMs ?? 2 * 3_600_000, { now, ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.pollMs !== undefined ? { intervalMs: deps.pollMs } : {}) });
   if (outcome.status === "approved") return typeof outcome.data?.expiresAt === "string" ? outcome.data.expiresAt : new Date(now() + DEFAULT_WINDOW_MS).toISOString();
   if (outcome.status === "denied") { io.err(`${host} was declined; ${record.slug} will run without it.\n`); return undefined; }
   if (outcome.status === "expired" || outcome.status === "revoked") { io.err(`The request for ${host} ended without an answer; ${record.slug} will run without it.\n`); return undefined; }

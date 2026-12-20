@@ -176,3 +176,33 @@ test("a coded failure keeps its code and request ID for the share list", async (
     /share_public_disabled \(request req_pub1\): Public shares are turned off\./u,
   );
 });
+
+test("a two-hour approval wait refreshes the side token as often as it expires", async () => {
+  let reopens = 0;
+  const stale = {
+    async call(name: string) {
+      if (name === "permission_status") return invalidToken("req_wait_stale");
+      return needsApproval;
+    },
+  };
+  const stillStale = {
+    async call(name: string) {
+      if (name === "permission_status") return invalidToken("req_wait_fresh1");
+      return { structuredContent: grant, content: [] };
+    },
+    async close() { /* closed by the caller under test */ },
+  };
+  const fresh = {
+    async call(name: string) {
+      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      return { structuredContent: grant, content: [] };
+    },
+    async close() { /* closed by the caller under test */ },
+  };
+  const sequence = [stillStale, fresh];
+  const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32) }, () => undefined, {
+    reopen: async () => { reopens += 1; return sequence.shift()!; },
+  });
+  assert.equal(result.id, grant.id);
+  assert.equal(reopens, 2);
+});
