@@ -161,7 +161,7 @@ test("the session script wakes on input, applies settings and viewports, and giv
 });
 
 test("space listing keeps known fields and marks what can be taken over", async () => {
-  const out = "notice\n" + JSON.stringify([{ id: 1, name: "a", ownership: "user", controllable: true, title: "t", extra: 1 }, { id: 2, name: "b", ownership: "agent" }, { id: "x" }]) + "\n";
+  const out = "[ego-browser:notice] ego lite update is available\n" + JSON.stringify([{ id: 1, name: "a", ownership: "user", controllable: true, title: "t", extra: 1 }, { id: 2, name: "b", ownership: "agent" }, { id: "x" }]) + "\n";
   assert.deepEqual(await listTakeoverSpaces({ readSpaces: async () => out }), [
     { id: 1, name: "a", ownership: "user", controllable: true, title: "t" },
     { id: 2, name: "b", ownership: "agent", controllable: false },

@@ -287,8 +287,12 @@ const defaultReadSpaces = (signal: AbortSignal): Promise<string> => new Promise(
 
 export async function listTakeoverSpaces(deps: EgoTakeoverDeps = {}, signal = AbortSignal.timeout(20_000)): Promise<TakeoverSpace[]> {
   const out = await (deps.readSpaces ?? defaultReadSpaces)(signal);
-  const line = out.trim().split("\n").find((item) => item.startsWith("[")) ?? "[]";
-  const parsed: unknown = JSON.parse(line);
+  // ego lite may print notice lines (e.g. "[ego-browser:notice] update available") on the same
+  // stderr stream before the JSON line; take the first line that actually parses as an array.
+  let parsed: unknown = [];
+  for (const line of out.trim().split("\n")) {
+    try { const value: unknown = JSON.parse(line); if (Array.isArray(value)) { parsed = value; break; } } catch { /* notice line */ }
+  }
   if (!Array.isArray(parsed)) return [];
   return parsed.flatMap((item): TakeoverSpace[] => {
     if (!item || typeof item !== "object") return [];
