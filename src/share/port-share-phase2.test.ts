@@ -38,7 +38,7 @@ function relayGrantFor(n: number): Record<string, unknown> {
   return { ...grant, share: { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "team", expiresAt: grant.expiresAt } };
 }
 
-type Mode = "approve" | "deny" | "expire" | "direct" | "hold";
+type Mode = "approve" | "deny" | "expire" | "direct" | "hold" | "inactive";
 
 class FakeShareControl implements ShareControl {
   created: ShareCreateInput[] = [];
@@ -46,7 +46,7 @@ class FakeShareControl implements ShareControl {
   gates: Array<() => void> = [];
   mode: Mode = "approve";
   private counter = 0;
-  async create(input: ShareCreateInput): Promise<ShareGrant> {
+  async create(input: ShareCreateInput): Promise<ShareGrant | { status: "inactive"; reason: "session_limit"; limit: number; activeSessions: number; ttlSeconds: number }> {
     this.created.push(input);
     const n = ++this.counter;
     // A claimed approval: the owner already decided on the web page, so no new link is issued.
@@ -63,6 +63,7 @@ class FakeShareControl implements ShareControl {
     if (this.mode === "hold") await new Promise<void>((done) => { this.gates.push(done); });
     if (this.mode === "deny") throw new ShareApprovalError("denied", "The share was not approved (denied).");
     if (this.mode === "expire") throw new ShareApprovalError("expired", "The share approval expired before the owner approved it. The share was not created.");
+    if (this.mode === "inactive") return { status: "inactive", reason: "session_limit", limit: 2, activeSessions: 2, ttlSeconds: 28800 };
     return grantFor(n, input.folderPath !== undefined);
   }
   async heartbeat() { return { active: true, remainingBytes: 1, expiresAt: new Date(Date.now() + 3600_000).toISOString() }; }
@@ -244,7 +245,7 @@ test("agent mcp share: pending_approval with the link, dedup, active after appro
   assert.equal(again.id, pending.id);
   assert.equal(f.agentRegister.calls.length, 1);
   let rows = await listRows(f, "mcp");
-  assert.deepEqual(rows.map((row) => [row.id, row.status, row.origin]), [[pending.id, "pending_approval", "agent"]]);
+  assert.deepEqual(rows.map((row) => [row.id, row.status, row.reason, row.origin]), [[pending.id, "inactive", "pending_approval", "agent"]]);
   // The owner approves: the daemon registers and saves the background service.
   await waitFor(async () => f.agentRegister.gates.length === 1, "the approval wait to start");
   f.agentRegister.gates.shift()!();
@@ -291,11 +292,11 @@ test("denied and expired agent registrations are visible in list and do not bloc
   f.agentRegister.mode = "deny";
   const denied = await f.hub.handle({ action: "share", type: "mcp", port: 8123 }, undefined, signal) as Row;
   assert.equal(denied.status, "pending_approval", "the link is returned at once; the outcome is read from list");
-  await waitFor(async () => (await listRows(f, "mcp")).some((row) => row.id === denied.id && row.status === "denied"), "the denial to be recorded");
+  await waitFor(async () => (await listRows(f, "mcp")).some((row) => row.id === denied.id && row.status === "inactive" && row.reason === "denied"), "the denial to be recorded");
   f.agentRegister.mode = "expire";
   const expiring = await f.hub.handle({ action: "share", type: "mcp", port: 8123 }, undefined, signal) as Row;
   assert.equal(expiring.status, "pending_approval");
-  await waitFor(async () => (await listRows(f, "mcp")).some((row) => row.id === expiring.id && row.status === "expired"), "the expiry to be recorded");
+  await waitFor(async () => (await listRows(f, "mcp")).some((row) => row.id === expiring.id && row.status === "inactive" && row.reason === "expired"), "the expiry to be recorded");
   assert.equal((await listLocalServices()).length, 0, "nothing was registered");
   f.agentRegister.mode = "direct";
   const active = await f.hub.handle({ action: "share", type: "mcp", port: 8123 }, undefined, signal) as Row;
@@ -453,7 +454,7 @@ test("grant claim: the web-confirmed approval code is claimed through shares.cre
   );
   const rows = await listRows(f, "http");
   assert.deepEqual(rows.map((row) => [row.target, row.status, row.origin]).sort(),
-    [["127.0.0.1:3000", "active", "owner"], ["127.0.0.1:3001", "denied", "owner"]]);
+    [["127.0.0.1:3000", "active", "owner"], ["127.0.0.1:3001", "inactive", "owner"]]);
 }));
 
 test("list rows carry what the management view aggregates: type, status, origin, target, createdAt, no secrets", () => withHub(async (f) => {
@@ -474,7 +475,7 @@ test("list rows carry what the management view aggregates: type, status, origin,
   });
   const rows = await listRows(f);
   assert.deepEqual(rows.map((row) => [row.type, row.status, row.origin]).sort(), [
-    ["a2a", "active", "owner"], ["folder", "pending_approval", "agent"], ["http", "active", "cli"], ["model", "active", "owner"],
+    ["a2a", "active", "owner"], ["folder", "inactive", "agent"], ["http", "active", "cli"], ["model", "active", "owner"],
   ]);
   for (const row of rows) {
     assert.ok(typeof row.id === "string" && typeof row.target === "string", JSON.stringify(row));
@@ -722,7 +723,7 @@ test("owner list and stop: disjoint shares/pending, stop reaches any origin", ()
     approvalCode: "CDEFGHJK", approvalUrl: "https://frely.cloud/device?g=CDEFGHJK", createdAt: now, updatedAt: now,
   });
   const listed = await ownerList(f);
-  assert.deepEqual(listed.pending.map((row) => [row.id, row.status, row.pending]), [[`pend_${"f".repeat(24)}`, "pending_approval", true]]);
+  assert.deepEqual(listed.pending.map((row) => [row.id, row.status, row.pending]), [[`pend_${"f".repeat(24)}`, "inactive", true]]);
   assert.deepEqual(listed.shares.map((row) => [row.type, row.status, row.origin]).sort(), [
     ["a2a", "active", "agent"], ["http", "active", "cli"], ["model", "active", "owner"],
   ]);
@@ -743,3 +744,54 @@ test("owner list and stop: disjoint shares/pending, stop reaches any origin", ()
   assert.equal(cancelled.status, "cancelled");
   assert.deepEqual((await ownerList(f)).pending, []);
 }));
+
+test("an approved share that hits the relay session limit is saved inactive, listed as inactive, and never re-asked", async () => {
+  await withHub(async (f) => {
+    f.share.mode = "inactive";
+    const first = await f.hub.handle({ action: "share", type: "http", port: 8311, ttlHours: 8 }, undefined, signal) as Row;
+    assert.equal(first.status, "pending_approval");
+    assert.equal(first.reason, "pending_approval");
+    await waitFor(async () => (await listRows(f, "http")).some((row) => row.reason === "session_limit"), "the inactive share");
+    const rows = await listRows(f, "http");
+    const inactive = rows.find((row) => row.reason === "session_limit")!;
+    assert.equal(inactive.status, "inactive");
+    assert.equal(inactive.canActivate, true);
+    assert.equal(inactive.port, 8311);
+    assert.equal(inactive.ttlHours, 8);
+    const owner = await ownerList(f, "http");
+    assert.equal(owner.pending.length, 0);
+    assert.equal(owner.shares.filter((row) => row.reason === "session_limit").length, 1);
+    // Sharing the same target again returns the same inactive share; no second approval is asked.
+    const again = await f.hub.handle({ action: "share", type: "http", port: 8311, ttlHours: 8 }, undefined, signal) as Row;
+    assert.equal(again.id, inactive.id);
+    assert.equal(again.status, "inactive");
+    assert.match(String(again.note), /saved inactive/u);
+    assert.equal(f.share.created.length, 1);
+    // Activating lands a grant for the same target and the inactive record is superseded.
+    const landed = await f.hub.handle(
+      { action: "share", type: "http", port: 8311, ttlHours: 8, grant: relayGrantFor(9) },
+      proofWith({ action: "share", type: "http", port: 8311 }), signal) as Row;
+    assert.equal(landed.status, "active");
+    const after = await listRows(f, "http");
+    assert.equal(after.filter((row) => row.reason === "session_limit").length, 0);
+    assert.equal(after.filter((row) => row.status === "active").length, 1);
+  });
+});
+
+test("the owner channel saves an approved-but-inactive share and stop removes it", async () => {
+  await withHub(async (f) => {
+    const saved = await f.hub.handle(
+      { action: "share", type: "http", port: 8312, ttlHours: 24, visibility: "team", inactiveReason: "session_limit" },
+      proofWith({ action: "share", type: "http", port: 8312 }), signal) as Row;
+    assert.equal(saved.status, "inactive");
+    assert.equal(saved.reason, "session_limit");
+    assert.equal(saved.canActivate, true);
+    assert.equal(saved.origin, "owner");
+    const stopped = await f.hub.handle({ action: "stop", id: saved.id }, proofWith({ action: "stop", id: saved.id }), signal) as Row;
+    assert.equal(stopped.status, "cancelled");
+    assert.equal((await listRows(f, "http")).length, 0);
+    await assert.rejects(f.hub.handle(
+      { action: "share", type: "http", port: 8312, inactiveReason: "bogus" },
+      proofWith({ action: "share", type: "http", port: 8312 }), signal), /inactiveReason/u);
+  });
+});

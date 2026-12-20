@@ -5,7 +5,7 @@ import type { LocalModelsHub } from "../provider/local-models.js";
 import { normalizeLoopbackOpenAiBaseUrl } from "../provider/state.js";
 import { pathProtection } from "../runtime/protected-paths.js";
 import {
-  accountShareControl, FOLDER_VISIBILITIES, ShareApprovalError,
+  accountShareControl, FOLDER_VISIBILITIES, isShareInactive, ShareApprovalError,
   type FolderVisibility, type ShareApprovalInfo, type ShareControl, type ShareCreateInput,
 } from "./control.js";
 import { rootRefusal } from "./folder-server.js";
@@ -162,6 +162,11 @@ function approvalCodeOf(args: Record<string, unknown>): string | undefined {
  * `approvalCode` (that claims a grant through `shares.create` instead of carrying one). The shape is checked when it lands.
  */
 function grantArgOf(args: Record<string, unknown>, action: "probe" | "share", approvalCode: string | undefined): unknown {
+  if (args.inactiveReason !== undefined) {
+    if (args.inactiveReason !== "session_limit") throw new Error("inactiveReason must be session_limit.");
+    if (action !== "share") throw new Error("inactiveReason is only used for an owner-confirmed http or folder share.");
+    if (args.grant !== undefined || approvalCode) throw new Error("Use either grant, approvalCode or inactiveReason, not more than one.");
+  }
   if (args.grant === undefined) return undefined;
   if (action !== "share") throw new Error("grant is only used for an owner-confirmed http or folder share.");
   if (approvalCode) throw new Error("Use either grant or approvalCode, not both.");
@@ -221,6 +226,16 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
             onApproval?.(info);
           },
         });
+        if (isShareInactive(grant)) {
+          const inactive = grant;
+          await updatePendingPageShare(pending.id, {
+            status: "inactive", inactiveReason: "session_limit",
+            ...(typeof inactive.ttlSeconds === "number" ? { ttlHours: inactive.ttlSeconds / 3600, folderDays: undefined } : {}),
+            error: (inactive.message ?? "The relay session limit is full; this share is saved inactive.").slice(0, 300),
+          }).catch((error) => { log(`Port share ${pending.id}: could not record its inactive outcome: ${error instanceof Error ? error.message : String(error)}`); });
+          log(`Port share ${pending.id} is inactive: the relay session limit is full. Stop an active share, then activate it from the sharing list.`);
+          return;
+        }
         const record: PageShare = {
           port: pending.kind === "http" ? pending.port! : 0,
           rewriteHost: pending.rewriteHost === true, grant, kind: pending.kind as "http" | "folder",
@@ -306,7 +321,11 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
     const row = pendingShareRow(pending);
     return {
       ...row,
-      note: row.status === "pending_approval"
+      // The share call keeps its established answer while approval is outstanding; the list itself is two-state (active/inactive).
+      ...(row.reason === "pending_approval" ? { status: "pending_approval" } : {}),
+      note: row.reason === "session_limit"
+        ? "The owner approved this share, but the relay session limit is full, so it is saved inactive and nothing is live. Stop an active share, then activate this one from the sharing list on the Frely web page; no new approval is needed. Do not share the same target again: a repeat returns this same inactive share."
+        : row.pending
         ? pending.origin === "owner"
           ? row.approvalUrl
             ? "Approve this share at the approvalUrl to finish creating it, then refresh the share list until it is active (or denied/expired). Do not share the same target again: a repeat returns this same pending share."
@@ -314,7 +333,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
           : row.approvalUrl
             ? "Give the approvalUrl to the user and ask them to approve it in their browser. Then poll port_share action=list until this share is active (or denied/expired). Do not share the same target again: a repeat returns this same pending share."
             : "The approval link is still being issued; poll port_share action=list for it, give it to the user to approve, then keep polling until the share is active (or denied/expired). Do not share the same target again."
-        : `This share ended (${row.status}) and nothing went live. Fix the cause, then share again if the user still wants it.`,
+        : `This share is inactive (${row.reason ?? row.status}) and nothing went live. Fix the cause, then share again if the user still wants it.`,
     };
   }
 
@@ -350,7 +369,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
         const active = await findActive();
         if (active) return { ...active, note: "The owner approved and the share is active." };
         current = (await listPendingPageShares()).find((candidate) => candidate.id === current.id) ?? current;
-        if (current.status !== "pending_approval" && current.status !== "cancelled") {
+        if (current.status !== "pending_approval" && current.status !== "cancelled" && current.status !== "inactive") {
           throw new Error(current.error ?? `The share was not approved (${current.status}).`);
         }
         return pendingResult(current);
@@ -380,7 +399,7 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
     const active = await findActive();
     if (active) return { ...active, note: "The owner approved (or no approval was needed) and the share is active." };
     const current = (await listPendingPageShares()).find((candidate) => candidate.id === pending.id);
-    if (current && current.status !== "pending_approval" && current.status !== "cancelled") {
+    if (current && current.status !== "pending_approval" && current.status !== "cancelled" && current.status !== "inactive") {
       // No approval link was issued (that case returned above), so this failure is the answer, not an outcome to read from list.
       throw new Error(current.error ?? `The share was not approved (${current.status}).`);
     }
@@ -403,8 +422,8 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
    */
   async function listResult(type: PortShareType | undefined, split: boolean): Promise<unknown> {
     const rows = await listAllShares(type, registryDeps);
-    const pending = rows.filter((row) => row.status === "pending_approval");
-    return { shares: split ? rows.filter((row) => row.status !== "pending_approval") : rows, pending };
+    const pending = rows.filter((row) => row.pending === true);
+    return { shares: split ? rows.filter((row) => row.pending !== true) : rows, pending };
   }
 
   /** Revokes a grant the relay minted but this device will not land, when its id can be read; best effort, the caller still fails. */
@@ -527,6 +546,36 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
     return real;
   }
 
+  /**
+   * Saves an owner share the relay approved but could not open because the relay session limit was full: an inactive record the
+   * sharing list shows and can activate once a session is freed, with no new approval. Only `session_limit` is accepted, and never
+   * together with a grant or an approval code.
+   */
+  async function saveInactiveOwnerShare(input: {
+    kind: "http" | "folder"; port?: number; root?: string; label?: string; visibility: FolderVisibility;
+    ttlHours?: number; folderDays?: number; rewriteHost?: boolean;
+  }): Promise<unknown> {
+    const now = new Date().toISOString();
+    const pending: PendingPageShare = {
+      id: `pend_${randomBytes(12).toString("hex")}`, kind: input.kind,
+      ...(input.kind === "http" ? { port: input.port! } : { root: input.root! }),
+      ...(input.label ? { label: input.label } : {}), origin: "owner", visibility: input.visibility,
+      ...(input.ttlHours !== undefined ? { ttlHours: input.ttlHours } : {}),
+      ...(input.folderDays !== undefined ? { folderDays: input.folderDays } : {}),
+      ...(input.rewriteHost ? { rewriteHost: true } : {}),
+      dedupKey: input.kind === "http"
+        ? JSON.stringify(["http", input.port, input.visibility, input.ttlHours ?? 8, input.rewriteHost === true, input.label ?? ""])
+        : JSON.stringify(["folder", input.root, input.visibility, input.ttlHours ?? null, input.folderDays ?? null, input.label ?? ""]),
+      status: "inactive", inactiveReason: "session_limit",
+      error: "The relay session limit is full; this share is saved inactive.",
+      createdAt: now, updatedAt: now,
+    };
+    const reserved = await reservePendingPageShare(pending);
+    if (reserved.outcome === "existing-active") return activeResult(reserved.share);
+    if (reserved.outcome === "limit") throw new Error("Too many shares are already waiting; stop one first.");
+    return pendingResult(reserved.pending);
+  }
+
   /** The owner channel's list/stop, for the relay's share management view: the proof binds the action, and for stop the exact share id. Stopping is not origin-restricted, as on the agent channel. */
   async function handleOwnerListStop(args: Record<string, unknown>, meta: unknown, action: "list" | "stop"): Promise<unknown> {
     if (action === "list") {
@@ -591,13 +640,13 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
       throw error;
     };
     if (type === "http") {
-      if (args.grant === undefined) onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "ttlSeconds", "rewriteHost", "approvalCode", "grant", "device"], `an owner-confirmed http ${action}`);
+      if (args.grant === undefined) onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "ttlSeconds", "rewriteHost", "approvalCode", "grant", "inactiveReason", "device"], `an owner-confirmed http ${action}`);
       const port = portOf(args);
       requirePortShareProof(meta, { action, type, port });
       let label: string | undefined, visibility!: FolderVisibility, ttlHours: number | undefined;
       let rewriteHost = false, approvalCode: string | undefined, grant: unknown;
       try {
-        onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "ttlSeconds", "rewriteHost", "approvalCode", "grant", "device"], `an owner-confirmed http ${action}`);
+        onlyArgs(args, ["action", "type", "port", "label", "visibility", "ttlHours", "ttlSeconds", "rewriteHost", "approvalCode", "grant", "inactiveReason", "device"], `an owner-confirmed http ${action}`);
         label = labelOf(args);
         visibility = visibilityOf(args, true);
         ttlHours = ttlOf(args, "http").ttlHours;
@@ -616,6 +665,9 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
       if (grant !== undefined) {
         return landOwnerGrant({ kind: "http", port, ...(label ? { label } : {}), visibility, ttlHours: ttlHours!, rewriteHost, grant, reachable });
       }
+      if (args.inactiveReason !== undefined) {
+        return saveInactiveOwnerShare({ kind: "http", port, ...(label ? { label } : {}), visibility, ttlHours: ttlHours!, rewriteHost });
+      }
       if (!reachable) throw new Error(`Nothing is listening on 127.0.0.1:${port}. Start the service first, then share it; no approval was asked for.`);
       return sharePage({
         id: `pend_${randomBytes(12).toString("hex")}`, kind: "http", port,
@@ -624,14 +676,14 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
         status: "pending_approval", createdAt: now, updatedAt: now,
       }, approvalCode);
     }
-    if (args.grant === undefined) onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "ttlSeconds", "approvalCode", "grant", "device"], `an owner-confirmed folder ${action}`);
+    if (args.grant === undefined) onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "ttlSeconds", "approvalCode", "grant", "inactiveReason", "device"], `an owner-confirmed folder ${action}`);
     const path = text(args, "path", 4096);
     // The proof binds the exact path string the owner confirmed; symlinks resolve only after it checks out.
     requirePortShareProof(meta, { action, type, path });
     let label: string | undefined, visibility!: FolderVisibility, ttlHours: number | undefined, folderDays: number | undefined;
     let approvalCode: string | undefined, grant: unknown, root!: string;
     try {
-      onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "ttlSeconds", "approvalCode", "grant", "device"], `an owner-confirmed folder ${action}`);
+      onlyArgs(args, ["action", "type", "path", "label", "visibility", "ttlHours", "ttlDays", "ttlSeconds", "approvalCode", "grant", "inactiveReason", "device"], `an owner-confirmed folder ${action}`);
       label = labelOf(args);
       visibility = visibilityOf(args, true);
       ({ ttlHours, folderDays } = ttlOf(args, "folder"));
@@ -645,6 +697,10 @@ export function createPortShareHub(options: PortShareHubOptions): PortShareHub {
         kind: "folder", root, ...(label ? { label } : {}), visibility,
         ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderDays !== undefined ? { folderDays } : {}), grant,
       });
+    }
+    if (args.inactiveReason !== undefined) {
+      return saveInactiveOwnerShare({ kind: "folder", root, ...(label ? { label } : {}), visibility,
+        ...(ttlHours !== undefined ? { ttlHours } : {}), ...(folderDays !== undefined ? { folderDays } : {}) });
     }
     return sharePage({
       id: `pend_${randomBytes(12).toString("hex")}`, kind: "folder", root,

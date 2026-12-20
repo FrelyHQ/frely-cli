@@ -19,7 +19,12 @@ import { listLocalServices, saveLocalService, serviceTargetOf } from "./service-
 export interface ShareListRow {
   readonly id: string;
   readonly type: PortShareType;
-  readonly status: "active" | "stopped" | "pending_approval" | "denied" | "expired" | "failed";
+  /** Two states only: a share is live (`active`) or it is not (`inactive`); `reason` keeps the finer cause. */
+  readonly status: "active" | "inactive";
+  /** Why an inactive share is not live: `pending_approval`, `session_limit`, `denied`, `expired`, `failed` or `stopped`. */
+  readonly reason?: string;
+  /** True when the owner can activate it from the sharing list without a new approval (approved, but the relay session limit was full). */
+  readonly canActivate?: boolean;
   readonly origin: ShareOrigin;
   readonly label?: string;
   /** What is shared, as this computer sees it: `127.0.0.1:<port>`, a folder path, or an endpoint URL. */
@@ -79,9 +84,11 @@ export function pageShareRow(share: PageShare): ShareListRow {
 export function pendingShareRow(pending: PendingPageShare, now: number = Date.now()): ShareListRow {
   const expired = pending.status === "pending_approval" && pending.approvalExpiresAt !== undefined && Date.parse(pending.approvalExpiresAt) <= now;
   const service = pending.kind === "mcp" || pending.kind === "a2a";
+  const reason = expired ? "expired" : pending.status === "cancelled" ? "failed" : pending.status === "inactive" ? pending.inactiveReason ?? "session_limit" : pending.status;
   return {
     id: pending.id, type: pending.kind,
-    status: expired ? "expired" : pending.status === "cancelled" ? "failed" : pending.status,
+    status: "inactive", reason,
+    ...(pending.status === "inactive" && reason === "session_limit" && !service ? { canActivate: true } : {}),
     origin: pending.origin,
     ...(pending.label ? { label: pending.label } : {}),
     ...(pending.kind === "folder" ? (pending.root ? { target: pending.root, path: pending.root } : {})
@@ -115,7 +122,7 @@ export async function listAllShares(type?: PortShareType, deps: ShareRegistryDep
         ? await deps.configureUrl(provider.providerId).catch(() => undefined)
         : relayUrl ? providerConfigureUrl(provider.providerId, relayUrl) : undefined;
       rows.push({
-        id: provider.providerId, type: "model", status: provider.pending ? "pending_approval" : "active",
+        id: provider.providerId, type: "model", status: provider.pending ? "inactive" : "active", ...(provider.pending ? { reason: "pending_approval", pending: true } : {}),
         origin: provider.origin ?? "cli", label: provider.name, target: provider.baseUrl,
         models: [...provider.models], ...(provider.createdAt ? { createdAt: provider.createdAt } : {}), ...(configureUrl ? { configureUrl } : {}),
       });
@@ -125,7 +132,7 @@ export async function listAllShares(type?: PortShareType, deps: ShareRegistryDep
     for (const service of await listLocalServices().catch(() => [])) {
       if (type && service.type !== type) continue;
       rows.push({
-        id: service.serviceShareId, type: service.type, status: service.background ? "active" : "stopped",
+        id: service.serviceShareId, type: service.type, status: service.background ? "active" : "inactive", ...(service.background ? {} : { reason: "stopped" }),
         origin: service.origin ?? "cli", label: service.label,
         target: serviceTargetUrl(serviceTargetOf(service)), port: service.port, background: service.background,
         ...(service.createdAt ? { createdAt: service.createdAt } : {}),
@@ -172,10 +179,12 @@ export async function stopShareById(id: string, deps: ShareRegistryDeps & { shar
     if (cancelled) {
       return {
         id, type: pending.kind, origin: pending.origin, ...(pending.label ? { label: pending.label } : {}),
-        status: pending.status === "pending_approval" ? "cancelled" : "already_ended",
+        status: pending.status === "pending_approval" || pending.status === "inactive" ? "cancelled" : "already_ended",
         note: pending.status === "pending_approval"
           ? "The pending share is cancelled. If the owner approves it anyway, the grant or registration is undone and nothing goes live."
-          : `The share had already ended (${pending.status}); its record is cleared.`,
+          : pending.status === "inactive"
+            ? "The inactive share is removed. Nothing was live, so nothing had to be revoked."
+            : `The share had already ended (${pending.status}); its record is cleared.`,
       };
     }
     // It went active between the lookups; fall through to the active share below.

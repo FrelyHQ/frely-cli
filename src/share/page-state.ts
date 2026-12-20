@@ -36,7 +36,9 @@ export interface PageShare {
   readonly lastErrorAt?: string;
 }
 
-export type PendingShareStatus = "pending_approval" | "denied" | "expired" | "failed" | "cancelled";
+export type PendingShareStatus = "pending_approval" | "inactive" | "denied" | "expired" | "failed" | "cancelled";
+/** Why an approved share is inactive instead of live: the relay session limit was full when the owner approved it. */
+export type InactiveReason = "session_limit";
 
 export interface PendingPageShare {
   readonly id: string;
@@ -54,6 +56,8 @@ export interface PendingPageShare {
   readonly rewriteHost?: boolean;
   readonly dedupKey: string;
   readonly status: PendingShareStatus;
+  /** Set on an `inactive` share: it was approved, but could not go live yet; activating it needs no new approval. */
+  readonly inactiveReason?: InactiveReason;
   readonly approvalCode?: string;
   readonly approvalUrl?: string;
   readonly approvalExpiresAt?: string;
@@ -97,10 +101,14 @@ function mutate<T>(work: (state: State) => { state: State; result: T; write: boo
 
 function prune(state: State): State {
   const now = Date.now();
+  const kept = state.pending.filter((pending) => pending.status === "pending_approval" || pending.status === "inactive" || now - Date.parse(pending.updatedAt) < TERMINAL_RETENTION_MS);
+  // Inactive shares wait until the owner activates or removes them, but only the newest few are kept, so they cannot pile up.
+  const inactive = kept.filter((pending) => pending.status === "inactive").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_PENDING_PAGE_SHARES);
+  const keepInactive = new Set(inactive.map((pending) => pending.id));
   return {
     version: 1,
     shares: state.shares.filter((share) => Date.parse(share.grant.expiresAt) > now),
-    pending: state.pending.filter((pending) => pending.status === "pending_approval" || now - Date.parse(pending.updatedAt) < TERMINAL_RETENTION_MS),
+    pending: kept.filter((pending) => pending.status !== "inactive" || keepInactive.has(pending.id)),
   };
 }
 
@@ -159,8 +167,9 @@ export async function reservePendingPageShare(pending: PendingPageShare, limit: 
     const now = Date.now();
     const active = state.shares.find((share) => share.dedupKey === pending.dedupKey && Date.parse(share.grant.expiresAt) > now);
     if (active) return { state, result: { outcome: "existing-active", share: active }, write: false };
-    const waiting = state.pending.find((candidate) => candidate.dedupKey === pending.dedupKey && candidate.status === "pending_approval"
-      && !(candidate.approvalExpiresAt && Date.parse(candidate.approvalExpiresAt) <= now));
+    const waiting = state.pending.find((candidate) => candidate.dedupKey === pending.dedupKey
+      && (candidate.status === "inactive" || (candidate.status === "pending_approval"
+        && !(candidate.approvalExpiresAt && Date.parse(candidate.approvalExpiresAt) <= now))));
     if (waiting) return { state, result: { outcome: "existing-pending", pending: waiting }, write: false };
     if (state.pending.filter((candidate) => candidate.status === "pending_approval").length >= limit) {
       return { state, result: { outcome: "limit", limit }, write: false };
@@ -170,11 +179,14 @@ export async function reservePendingPageShare(pending: PendingPageShare, limit: 
 }
 
 /** Records the approval link/code on a pending share, or its final denied/expired/failed outcome. A cancelled tombstone is left alone. */
-export async function updatePendingPageShare(id: string, patch: Partial<Pick<PendingPageShare, "status" | "approvalCode" | "approvalUrl" | "approvalExpiresAt" | "error">>): Promise<PendingPageShare | undefined> {
+export async function updatePendingPageShare(id: string, patch: Partial<Omit<Pick<PendingPageShare, "status" | "inactiveReason" | "ttlHours" | "folderDays" | "approvalCode" | "approvalUrl" | "approvalExpiresAt" | "error">, "folderDays">> & { folderDays?: number | undefined }): Promise<PendingPageShare | undefined> {
   return mutate((state) => {
     const current = state.pending.find((pending) => pending.id === id);
     if (!current || current.status === "cancelled") return { state, result: current, write: false };
-    const updated: PendingPageShare = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    const { folderDays, ...rest } = patch;
+    const updated: PendingPageShare = { ...current, ...rest, ...(folderDays !== undefined ? { folderDays } : {}), updatedAt: new Date().toISOString() };
+    // An explicit folderDays: undefined clears it (the owner picked an hour lifetime instead on the approval page).
+    if ("folderDays" in patch && folderDays === undefined) delete (updated as { folderDays?: number }).folderDays;
     return {
       state: { version: 1, shares: state.shares, pending: state.pending.map((pending) => pending.id === id ? updated : pending) },
       result: updated, write: true,
@@ -189,7 +201,7 @@ export async function updatePendingPageShare(id: string, patch: Partial<Pick<Pen
 export async function completePendingPageShare(id: string, share: PageShare): Promise<boolean> {
   return mutate((state) => {
     const current = state.pending.find((pending) => pending.id === id);
-    if (!current || current.status !== "pending_approval") return { state, result: false, write: false };
+    if (!current || (current.status !== "pending_approval" && current.status !== "inactive")) return { state, result: false, write: false };
     return {
       state: {
         version: 1,
@@ -229,6 +241,7 @@ export async function landPageShare(share: PageShare): Promise<LandPageShareResu
         pending: state.pending.flatMap((pending) => {
           if (pending.dedupKey !== share.dedupKey) return [pending];
           if (pending.status === "pending_approval") return [{ ...pending, status: "cancelled" as const, updatedAt: new Date().toISOString() }];
+          if (pending.status === "inactive") return [];
           return pending.status === "cancelled" ? [pending] : [];
         }),
       },
@@ -261,6 +274,7 @@ export async function cancelPendingPageShare(id: string): Promise<PendingPageSha
     const current = state.pending.find((pending) => pending.id === id);
     if (!current) return { state, result: undefined, write: false };
     if (current.status !== "pending_approval") {
+      // An inactive share is simply removed; a denied/expired/failed record is cleared the same way.
       return { state: { version: 1, shares: state.shares, pending: state.pending.filter((pending) => pending.id !== id) }, result: current, write: true };
     }
     const cancelled: PendingPageShare = { ...current, status: "cancelled", updatedAt: new Date().toISOString() };
@@ -315,7 +329,7 @@ function parsePending(entry: unknown): PendingPageShare | undefined {
   const row = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
   if (typeof row.id !== "string" || !/^pend_[0-9a-f]{24}$/u.test(row.id)) return undefined;
   if (row.kind !== "http" && row.kind !== "folder" && row.kind !== "mcp" && row.kind !== "a2a") return undefined;
-  if (row.status !== "pending_approval" && row.status !== "denied" && row.status !== "expired" && row.status !== "failed" && row.status !== "cancelled") return undefined;
+  if (row.status !== "pending_approval" && row.status !== "inactive" && row.status !== "denied" && row.status !== "expired" && row.status !== "failed" && row.status !== "cancelled") return undefined;
   if (typeof row.dedupKey !== "string" || !row.dedupKey) return undefined;
   const port = typeof row.port === "number" ? row.port : undefined;
   if (row.kind !== "folder" && (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535)) return undefined;
@@ -337,6 +351,7 @@ function parsePending(entry: unknown): PendingPageShare | undefined {
     ...(typeof row.approvalCode === "string" && /^[A-Za-z]{8}$/u.test(row.approvalCode) ? { approvalCode: row.approvalCode.toUpperCase() } : {}),
     ...(typeof row.approvalUrl === "string" && row.approvalUrl ? { approvalUrl: row.approvalUrl } : {}),
     ...(typeof row.approvalExpiresAt === "string" && row.approvalExpiresAt ? { approvalExpiresAt: row.approvalExpiresAt } : {}),
+    ...(row.inactiveReason === "session_limit" ? { inactiveReason: "session_limit" as const } : {}),
     ...(typeof row.error === "string" && row.error ? { error: row.error } : {}),
     createdAt: typeof row.createdAt === "string" && row.createdAt ? row.createdAt : new Date(0).toISOString(),
     updatedAt: typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date(0).toISOString(),

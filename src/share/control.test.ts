@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createShareViaApproval, ShareApprovalError } from "./control.js";
+import { createShareViaApproval, isShareInactive, ShareApprovalError } from "./control.js";
 
 const grant = {
   id: "frps_" + "ab".repeat(12), url: "https://s" + "0a".repeat(7) + ".share.example.test/?t=abc", expiresAt: new Date(Date.now() + 3600_000).toISOString(), node: "dmit-la",
@@ -21,7 +21,7 @@ test("the first call asks for the owner's approval, the share is created once af
   };
   const written: string[] = [];
   const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, (text) => { written.push(text); });
-  assert.equal(result.id, grant.id);
+  assert.equal((result as { id: string }).id, grant.id);
   assert.deepEqual(calls.map((call) => call.name), ["frely_api_call", "permission_status", "frely_api_call"]);
   assert.deepEqual(calls[0]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 } });
   assert.deepEqual(calls[2]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600, approvalCode: "CDEFGHJK" } });
@@ -55,7 +55,7 @@ test("label is passed through and onApproval hears the link before the wait", as
     deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600, label: "127.0.0.1:3000 — preview", visibility: "team",
     onApproval: (info) => { approvals.push(info); },
   }, () => undefined);
-  assert.equal(result.id, grant.id);
+  assert.equal((result as { id: string }).id, grant.id);
   assert.deepEqual(calls[0]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600, label: "127.0.0.1:3000 — preview", visibility: "team" } });
   assert.equal(approvals.length, 1);
   const info = approvals[0] as { approvalUrl: string; approvalCode: string };
@@ -73,7 +73,7 @@ test("a resumed approval code waits first, then repeats shares.create with the c
     },
   };
   const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), label: "127.0.0.1:3000", approvalCode: "CDEFGHJK" }, () => undefined);
-  assert.equal(result.id, grant.id);
+  assert.equal((result as { id: string }).id, grant.id);
   assert.deepEqual(calls.map((call) => call.name), ["permission_status", "frely_api_call"]);
   assert.deepEqual(calls[1]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), label: "127.0.0.1:3000", approvalCode: "CDEFGHJK" } });
 });
@@ -122,6 +122,7 @@ test("a side token that expired during the approval wait is refreshed and the sa
   const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, () => undefined, {
     reopen: async () => { reopens += 1; return fresh; },
   });
+  assert.ok(!isShareInactive(result));
   assert.equal(result.id, grant.id);
   assert.equal(reopens, 1);
   assert.equal(freshClosed, 1);
@@ -165,6 +166,7 @@ test("an approval check refused as invalid_token is retried on a refreshed login
     async close() { /* closed by the caller under test */ },
   };
   const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32) }, () => undefined, { reopen: async () => fresh });
+  assert.ok(!isShareInactive(result));
   assert.equal(result.id, grant.id);
   assert.equal(waits, 2);
 });
@@ -175,4 +177,10 @@ test("a coded failure keeps its code and request ID for the share list", async (
     createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined),
     /share_public_disabled \(request req_pub1\): Public shares are turned off\./u,
   );
+});
+
+test("an approved share that hits the relay session limit comes back inactive, not as a failure", async () => {
+  const controller = { async call(name: string, args: Record<string, unknown>) { if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] }; return (args.arguments as Record<string, unknown>).approvalCode === undefined ? needsApproval : { structuredContent: { status: "inactive", reason: "session_limit", limit: 2, activeSessions: 2, ttlSeconds: 28800 }, content: [] }; } };
+  const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, () => undefined);
+  assert.deepEqual(result, { status: "inactive", reason: "session_limit", limit: 2, activeSessions: 2, ttlSeconds: 28800 });
 });

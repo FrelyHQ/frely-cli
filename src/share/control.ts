@@ -42,8 +42,23 @@ export interface ShareCreateInput {
   onApproval?: (approval: ShareApprovalInfo) => void | Promise<void>;
 }
 
+/** The owner approved the share, but the relay session limit was full: nothing is live and nothing failed; the share is saved inactive and can be activated once a session is freed, without a new approval. */
+export interface ShareInactive {
+  readonly status: "inactive";
+  readonly reason: "session_limit";
+  readonly limit?: number;
+  readonly activeSessions?: number;
+  /** The lifetime the owner picked on the approval page, so activation opens the share for exactly that long. */
+  readonly ttlSeconds?: number;
+  readonly message?: string;
+}
+
+export function isShareInactive(value: ShareGrant | ShareInactive): value is ShareInactive {
+  return (value as ShareInactive).status === "inactive";
+}
+
 export interface ShareControl {
-  create(input: ShareCreateInput): Promise<ShareGrant>;
+  create(input: ShareCreateInput): Promise<ShareGrant | ShareInactive>;
   heartbeat(sessionId: string): Promise<ShareHeartbeat>;
   revoke(sessionId: string): Promise<void>;
 }
@@ -169,7 +184,7 @@ async function confirmOperation(channel: ConfirmOperationChannel, args: Record<s
  * Opens the share through the account operation `shares.create` (see `runConfirmOperation`). Heartbeat and revoke of the running session
  * use Frely's share route as the signed-in user.
  */
-export async function createShareViaApproval(controller: Pick<Controller, "call">, input: ShareCreateInput & { deviceId: string }, write: (text: string) => void = (text) => { process.stderr.write(text); }, deps: ShareCreateDeps = {}): Promise<ShareGrant> {
+export async function createShareViaApproval(controller: Pick<Controller, "call">, input: ShareCreateInput & { deviceId: string }, write: (text: string) => void = (text) => { process.stderr.write(text); }, deps: ShareCreateDeps = {}): Promise<ShareGrant | ShareInactive> {
   const args: Record<string, unknown> = { deviceId: input.deviceId,
     ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
     ...(input.label !== undefined ? { label: input.label } : {}),
@@ -183,6 +198,16 @@ export async function createShareViaApproval(controller: Pick<Controller, "call"
     retry: "Run frely service share --type http again and approve it in your browser.",
     failure: "Frely could not open the share",
   }, write, deps);
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  if (record?.status === "inactive" && record.reason === "session_limit") {
+    return {
+      status: "inactive", reason: "session_limit",
+      ...(typeof record.limit === "number" ? { limit: record.limit } : {}),
+      ...(typeof record.activeSessions === "number" ? { activeSessions: record.activeSessions } : {}),
+      ...(typeof record.ttlSeconds === "number" ? { ttlSeconds: record.ttlSeconds } : {}),
+      ...(typeof record.message === "string" ? { message: record.message } : {}),
+    };
+  }
   return parseShareGrant(value);
 }
 
