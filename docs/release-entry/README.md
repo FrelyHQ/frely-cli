@@ -11,8 +11,8 @@
 | Network 服务及镜像内的 Landing | `./scripts/release` | 开发机 | `deploy/frely-network/vX.Y.Z` |
 | Network frely-mcp 包 | `./scripts/release-mcp` | Actions | `mcp/vX.Y.Z` |
 | Swarm | `./scripts/release` | 开发机 | `deploy/frely-swarm/vX.Y.Z` |
-| CLI npm、二进制及安装器 | `./scripts/release` | 开发机本机发布；`--executor actions` 走 Actions 备用 | `vX.Y.Z` |
-| CLI Landing | `./scripts/release-landing` | Actions / GitHub Pages | `landing/vX.Y.Z` |
+| CLI npm、二进制及安装器 | `gh workflow run release-cut.yml -f version=X.Y.Z` | Actions（workflow_dispatch 建 tag 后 dispatch publish.yml；重试 `gh workflow run publish.yml --ref vX.Y.Z`） | `vX.Y.Z` |
+| CLI Landing | 合并 main（site/**、install/start 脚本）自动触发 site.yml；应急 `gh workflow run site.yml` | Actions / GitHub Pages | `landing/vX.Y.Z`（仅重试旧 tag） |
 
 Frely 服务包含 cliproxy-egress、cliproxy-control、gateway-srv、web、admin、db-ops 六个自有镜像，
 按现有 manifest 作为一组发布。CPA 是外部依赖，不在本仓库构建。
@@ -21,29 +21,27 @@ Network 的 apps/site 当前随服务 Docker 镜像构建与部署，尚无独�
 Explorer 与开发示例也没有生产发布目标。它们不能被计为已经具备独立部署能力的 Landing。
 
 以上为跨仓库发布单元概览；本仓库仅包含 CLI 与 CLI Landing。
-本仓库通过 `--validate-tag` 校验发布身份。CLI 发布默认在本机执行（bun 交叉编译 + npm 发布 + GitHub Release，Actions 仅作手动备用）；Landing 实际发布仍由 Actions 完成。
+本仓库通过 `node scripts/release-entry.mjs --validate-tag` 校验发布身份。CLI 没有本地手动发版入口：手动发版走 release-cut.yml workflow_dispatch，本机全量发布（release-package-local）仅作应急；Landing 持续部署：合并 main 自动由 site.yml 发布，应急 dispatch 走同一管线。
 
 ## 从命令发版
 
-在相应仓库的干净 main 上执行：
+本仓库 CLI 手动发版（前提：main 上 package.json 已是要发的版本，先合并 bump 提交；不指定 version 则取 package.json 版本）：
 
 ```bash
-./scripts/release --list
-./scripts/release --dry-run
-./scripts/release --version 1.2.3
+gh workflow run release-cut.yml -f version=1.2.3
+gh workflow run publish.yml --ref v1.2.3   # 已有 tag 重试发布
 ```
 
-主服务切换至备用 Actions 路径：
+其他仓库在相应仓库的干净 main 上执行各自的 `./scripts/release`（见上表）。主服务切换至备用 Actions 路径：
 
 ```bash
 ./scripts/release --executor actions --version 1.2.3
 ```
 
-独立 Landing：
+CLI Landing 持续部署，无需命令：合并 main 自动发布；应急重发：
 
 ```bash
-./scripts/release-landing --dry-run
-./scripts/release-landing --version 1.2.3
+gh workflow run site.yml
 ```
 
 Frely Landing 保留开发机备用执行：
@@ -53,14 +51,14 @@ Frely Landing 保留开发机备用执行：
 ```
 
 本仓库 CLI 与 Landing 只支持 Actions 执行。其他仓库的本地执行入口见各自文档。
-CLI 包命令继续使用原有的版本更新、检查、提交、推送和等待 Actions 的流程。
-`--no-wait` 可关闭 CLI 包的工作流等待。
+release-cut 只校验版本与建 tag，不做版本 bump：指定版本必须已在 main 的 package.json 中；
+已有 tag 不能重切，重试发布用 `gh workflow run publish.yml --ref vX.Y.Z`。
 
 没有给出版本时，通用入口取该发布单元已知稳定 tag 的下一个 patch；
 首次静态发布使用 0.1.0。MCP 包的 tag 必须与 apps/frely-mcp/package.json 一致：
 首次可用现有包版本；后续先修改包版本、更新 bun.lock 并提交，再运行
-`./scripts/release-mcp --version X.Y.Z`。CLI 命令自动更新自身 package.json/package-lock.json。
-版本支持稳定版及 SemVer 预发布，不接受 build metadata。预发布包应使用 npm 的 next 通道。
+`./scripts/release-mcp --version X.Y.Z`。CLI 的 package.json/package-lock.json 版本需在发版前合并到 main（auto-release 会自动 bump）。
+版本支持稳定版及 SemVer 预发布，不接受 build metadata。预发布包应使用 npm 的 next 通道。CLI 的 release-cut 只接受稳定版 X.Y.Z，预发布版本不能经此手动入口切 tag。
 
 通用 Actions 提交命令输出 `RELEASE_PLAN_JSON`；推送 tag 只代表已提交发布请求，
 最终结果以工作流中的发布、部署和验证为准。`--dry-run` 不创建或推送 tag、

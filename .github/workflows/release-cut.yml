@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           version="${INPUT_VERSION:-$(node -p "require('./package.json').version")}"
           version="${version#v}"
-          # The admission ./scripts/release applies; publish.yml re-validates the tag and runs the full CI before publishing anything.
+          # publish.yml re-validates the tag (node scripts/release-entry.mjs --validate-tag) and runs the full CI before publishing anything.
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release version: $version" >&2; exit 1; }
           [[ "$(node -p "require('./package.json').version")" == "$version" ]] || { echo "package.json on main is not ${version}; merge the version bump first." >&2; exit 1; }
           sha="$(git rev-parse HEAD)"

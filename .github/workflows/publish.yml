@@ -1,7 +1,7 @@
 name: Publish npm package and standalone release
 
 # （环境：CLI 发版, 原因：仓库公开，GitHub 托管 runner 免费；发布默认走本 workflow，npm 凭据来自
-#   仓库 secret NPM_TOKEN，触发方（./scripts/release）无需 npm login。推送 annotated tag vX.Y.Z 即触发；
+#   仓库 secret NPM_TOKEN，触发方（release-cut.yml 手动触发 / auto-release.yml 自动触发）无需 npm login。推送 annotated tag vX.Y.Z 即触发；
 #   本机 release-package-local 仅作 Actions 不可用时的应急，且会与 tag 触发重复，应急时先在 Actions 里禁用本 workflow。）
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
       - name: Validate annotated tag, package version and source on main
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: ./scripts/release --validate-tag "$RELEASE_TAG"
+        run: node scripts/release-entry.mjs --validate-tag "$RELEASE_TAG"
 
   verify:
     needs: identity
