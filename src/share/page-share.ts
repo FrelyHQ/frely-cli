@@ -3,13 +3,13 @@ import { mkdir } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { startGateway } from "./gateway.js";
 import { ensureFrpc } from "./frpc.js";
-import { accountShareControl, type ShareControl } from "./control.js";
+import { accountShareControl, isShareInactive, type ShareControl } from "./control.js";
 import { startFolderServer } from "./folder-server.js";
 import {
   listPageShares, onPageSharesChanged, pageShareStatePath, recordPageShareError, removePageShare, savePageShare, type PageShare,
 } from "./page-state.js";
 import {
-  httpShareLabel, probeLoopback, runShare, spawnFrpcProcess,
+  httpShareLabel, inactiveShareMessage, probeLoopback, runShare, saveInactiveCliShare, spawnFrpcProcess,
   type ShareDeps, type ShareEnded, type ShareOptions,
 } from "./run.js";
 
@@ -43,7 +43,7 @@ export async function runBackgroundShare(options: ShareOptions, deps: Background
     throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
   }
   const control = await deps.control();
-  const grant = await control.create(folder
+  const created = await control.create(folder
     ? {
         ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : { ttlSeconds: Math.round((options.ttlHours ?? BACKGROUND_DEFAULT_TTL_HOURS) * 3600) }),
         folderLabel: options.label ?? (basename(root!) || "folder"), folderPath: root!,
@@ -55,6 +55,13 @@ export async function runBackgroundShare(options: ShareOptions, deps: Background
         label: httpShareLabel(options.port, options.label),
         ...(options.folderVisibility !== undefined ? { visibility: options.folderVisibility } : {}),
       });
+  if (isShareInactive(created)) {
+    const id = await saveInactiveCliShare(options, root, created);
+    if (options.json) deps.write(`${JSON.stringify({ id, type: folder ? "folder" : "http", status: "inactive", reason: "session_limit", background: true })}\n`);
+    else deps.write(`${inactiveShareMessage(created)}\n`);
+    return 0;
+  }
+  const grant = created;
   const record: PageShare = {
     port: folder ? 0 : options.port, rewriteHost: options.rewriteHost === true, grant,
     kind: folder ? "folder" : "http",
@@ -72,8 +79,8 @@ export async function runBackgroundShare(options: ShareOptions, deps: Background
     await removePageShare(grant.id).catch(() => undefined);
     throw error;
   }
-  const url = grant.folder?.url ?? grant.url;
-  const expiresAt = grant.folder?.expiresAt ?? grant.expiresAt;
+  const url = grant.folder?.url ?? grant.share?.url ?? grant.url;
+  const expiresAt = grant.folder?.expiresAt ?? grant.share?.expiresAt ?? grant.expiresAt;
   const visibility = grant.folder?.visibility ?? grant.share?.visibility ?? options.folderVisibility ?? "self";
   if (options.json) {
     deps.write(`${JSON.stringify({ id: grant.id, type: record.kind, url, expiresAt, visibility, background: true, ...(options.label !== undefined ? { label: options.label } : {}), ...(folder ? { root } : { port: options.port }) })}\n`);

@@ -275,10 +275,17 @@ async function findShareRow(selector: string, deps: ServiceCommandDeps): Promise
 
 /**
  * Registers a service with Frely and remembers where it listens. The caller has already had the target confirmed (the owner at the terminal, or on the web);
- * this is the one place a port share of type mcp or a2a is created, from the command and from the web page alike.
+ * this is the one place a port share of type mcp or a2a is created, from the command and from the web page alike. An agent-proposed
+ * registration is confirmed through `services.register` instead and lands here through `saveRegisteredServiceShare` with its record.
  */
 export async function registerServiceShare(input: { type: ServiceType; label: string; target: ServiceTarget; background: boolean; origin?: ShareOrigin }, control: ServiceControl): Promise<{ record: ServiceShareRecord; service: LocalService }> {
   const record = await control.register({ type: input.type, label: input.label });
+  const service = await saveRegisteredServiceShare(input, record);
+  return { record, service };
+}
+
+/** Remembers where a registered service listens, exactly as `registerServiceShare` does after registering; the one place a local service record is built. */
+export async function saveRegisteredServiceShare(input: { type: ServiceType; label: string; target: ServiceTarget; background: boolean; origin?: ShareOrigin }, record: ServiceShareRecord): Promise<LocalService> {
   const existing = (await listLocalServices()).find((service) => service.serviceShareId === record.id);
   const service: LocalService = {
     serviceShareId: record.id, type: record.type, label: record.label, port: input.target.port, createdAt: existing?.createdAt || record.createdAt || new Date().toISOString(), background: input.background,
@@ -287,7 +294,7 @@ export async function registerServiceShare(input: { type: ServiceType; label: st
   };
   if (existing?.background && !input.background) throw new Error(`${record.label} is already kept connected by the background service. Run \`frely service stop ${record.id}\` first, or share it again with --background.`);
   await saveLocalService(service);
-  return { record, service };
+  return service;
 }
 
 async function shareService(options: ServiceShareOptions, io: ServiceCommandIo, deps: ServiceCommandDeps): Promise<number> {

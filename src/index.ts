@@ -1099,7 +1099,7 @@ async function main(): Promise<void> {
     const services = superviseServices({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Services stopped: ${error instanceof Error ? error.message : String(error)}`));
     // Web-page shares approved with `frely service share --type http --background`: frpc runs here, outside the command sandbox, until the link expires.
     const pageShares = supervisePageShares({ signal: controller.signal, log: nodeLog }).catch((error) => nodeLog(`Page shares stopped: ${error instanceof Error ? error.message : String(error)}`));
-    // The unified port_share tool: agent http/folder shares wait for the owner's approval in the background, and a restart resumes them.
+    // The unified port_share tool (capability portShare:3): agent http/folder/MCP/A2A shares wait for the owner's approval in the background, and a restart resumes them; owner http/folder shares land the grant the relay minted after the web confirmation (or wait the same way), and owner list/stop serve the share management view. A relay that only knows portShare:2 must not send owner http/folder confirmations or expect agent MCP/A2A registration; this daemon on an older relay fails those approvals closed instead of registering or creating a grant with its bearer credential.
     const localModels = createLocalModelsHub();
     const portShare = createPortShareHub({ models: localModels, log: nodeLog });
     if (!providerOnly) void portShare.resumePending(controller.signal, nodeLog).catch((error) => nodeLog(`Pending port shares: ${error instanceof Error ? error.message : String(error)}`));
@@ -1122,7 +1122,7 @@ async function main(): Promise<void> {
           resumable: true,
           // Which process this is: when two processes share one device key the relay logs both (pid, version, hashed program path).
           instance: { pid: process.pid, version: VERSION, entry: createHash("sha256").update(IS_STANDALONE ? process.execPath : process.argv[1] ?? "").digest("hex").slice(0, 16) },
-          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 2, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}), ...(process.platform === "darwin" ? { desktopTakeover: 1 } : {}) }))),
+          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 3, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}), ...(process.platform === "darwin" ? { desktopTakeover: 1 } : {}) }))),
           ...(localMcp ? { localMcp: localMcp.capabilities() } : {}),
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),

@@ -74,7 +74,20 @@ test("the frpc config has one http proxy on loopback, TLS, the session token and
 });
 
 test("a malformed or hostile share session is refused before anything is written", () => {
-  assert.deepEqual(parseShareGrant({ ...grantValue(), share: { code: "x", url: "https://a.b/", visibility: "team" } }).share, { visibility: "team" });
+  assert.deepEqual(
+    parseShareGrant({ ...grantValue(), share: { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "team", expiresAt: "2026-10-29T10:00:00.000Z" } }).share,
+    { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "team", expiresAt: "2026-10-29T10:00:00.000Z" },
+  );
+  assert.deepEqual(parseShareGrant({ ...grantValue(), share: { visibility: "self" } }).share, { visibility: "self" }, "the older visibility-only shape");
+  for (const share of [
+    { code: "not a code!", url: "https://frely.cloud/s/x", visibility: "team" },
+    { code: "AbC123xYz9", url: "http://frely.cloud/s/AbC123xYz9", visibility: "team" },
+    { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "public" },
+    { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9", visibility: "team", expiresAt: "soon" },
+    { code: "AbC123xYz9", url: "https://frely.cloud/s/AbC123xYz9" },
+  ]) {
+    assert.throws(() => parseShareGrant({ ...grantValue(), share }), /invalid share session/u, JSON.stringify(share));
+  }
   assert.equal(parseShareGrant(grantValue()).share, undefined);
   const bad = (change: (value: ReturnType<typeof grantValue>) => void) => { const value = grantValue(); change(value); assert.throws(() => parseShareGrant(value), /invalid share session/u); };
   bad((v) => { v.frpc.serverAddr = "evil.example\nlocalIP = \"10.0.0.1\""; });

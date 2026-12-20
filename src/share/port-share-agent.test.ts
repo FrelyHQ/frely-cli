@@ -129,7 +129,8 @@ test("agent http share: probe, pending_approval with the link, dedup, active in 
   assert.equal(f.share.created.length, 1);
   let rows = await listRows(f, "http");
   assert.equal(rows.length, 1);
-  assert.equal(rows[0]!.status, "pending_approval");
+  assert.equal(rows[0]!.status, "inactive");
+  assert.equal(rows[0]!.reason, "pending_approval");
   assert.ok(!JSON.stringify(rows).includes("frs_"), "list never carries the frps token");
   // The owner approves: the daemon lands the grant and the share is active.
   await waitFor(async () => f.share.gates.length === 1, "the approval wait to start");
@@ -173,13 +174,14 @@ test("denied and expired approvals are visible in list and do not block a new sh
   f.share.mode = "deny";
   const denied = await f.hub.handle({ action: "share", type: "http", port: 3000 }, undefined, signal) as Row;
   assert.equal(denied.status, "pending_approval", "the link is returned at once; the outcome is read from list");
-  await waitFor(async () => (await listRows(f, "http")).some((row) => row.id === denied.id && row.status === "denied"), "the denial to be recorded in list");
+  await waitFor(async () => (await listRows(f, "http")).some((row) => row.id === denied.id && row.status === "inactive" && row.reason === "denied"), "the denial to be recorded in list");
   f.share.mode = "expire";
   const expiring = await f.hub.handle({ action: "share", type: "http", port: 3000 }, undefined, signal) as Row;
   assert.equal(expiring.status, "pending_approval", "the link is returned at once; the outcome is read from list");
-  await waitFor(async () => (await listRows(f, "http")).some((row) => row.id === expiring.id && row.status === "expired"), "the expiry to be recorded in list");
+  await waitFor(async () => (await listRows(f, "http")).some((row) => row.id === expiring.id && row.status === "inactive" && row.reason === "expired"), "the expiry to be recorded in list");
   const rows = await listRows(f, "http");
-  assert.deepEqual(rows.map((row) => row.status).sort(), ["denied", "expired"]);
+  assert.deepEqual(rows.map((row) => row.reason).sort(), ["denied", "expired"]);
+  assert.ok(rows.every((row) => row.status === "inactive"));
   f.share.mode = "direct";
   const active = await f.hub.handle({ action: "share", type: "http", port: 3000 }, undefined, signal) as Row;
   assert.equal(active.status, "active");

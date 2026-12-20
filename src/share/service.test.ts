@@ -204,8 +204,10 @@ test("service list covers every share type and stop routes by type and origin", 
     assert.equal(await runServiceCommand(["list", "--json"], f.io, deps), 0);
     const listed = JSON.parse(f.out.join("")) as { services: Array<Record<string, unknown>> };
     assert.deepEqual(listed.services.map((row) => [row.type, row.origin, row.status]).sort(), [
-      ["folder", "agent", "pending_approval"], ["http", "agent", "active"], ["mcp", "owner", "active"], ["model", "cli", "active"],
+      ["folder", "agent", "inactive"], ["http", "agent", "active"], ["mcp", "owner", "active"], ["model", "cli", "active"],
     ]);
+    // List rows are two-state (active/inactive); the finer state rides in `reason`.
+    assert.equal(listed.services.find((row) => row.type === "folder")?.reason, "pending_approval");
     assert.ok(!f.out.join("").includes("frs_"), "list never carries the frps token");
     f.out.length = 0;
     // Stop by label: the http share is revoked and removed, whoever created it.

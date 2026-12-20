@@ -66,18 +66,20 @@ test("channel isolation: a wrong proof is refused, and an agent never reaches a 
   const f = hubFixture();
   for (const [type, url] of [["model", "http://192.168.1.5:1234/v1"], ["mcp", "http://192.168.1.5:8080"]] as const) {
     // No proof: the agent channel refuses non-loopback targets, probe included, before anything connects.
-    await assert.rejects(f.hub.handle({ action: "share", type, url }, undefined, signal), /loopback|Agents cannot register/u);
+    await assert.rejects(f.hub.handle({ action: "share", type, url }, undefined, signal), /not loopback/u);
     await assert.rejects(f.hub.handle({ action: "probe", type, url }, undefined, signal), /not loopback/u);
     // A proof for another action selects the owner channel and is refused there, never downgraded to the agent channel.
     await assert.rejects(f.hub.handle({ action: "probe", type, url }, proof("share", type, url), signal), /not confirmed/u);
   }
-  // An agent cannot register MCP/A2A even on loopback, and cannot name an http host or url at all.
-  await assert.rejects(f.hub.handle({ action: "share", type: "mcp", port: 8080 }, undefined, signal), /Agents cannot register.*frely service share --type mcp/u);
-  await assert.rejects(f.hub.handle({ action: "share", type: "a2a", url: "http://127.0.0.1:9000" }, undefined, signal), /Agents cannot register/u);
+  // An agent cannot name an http host or url at all, and cannot claim an approval code (that is the owner channel only).
   await assert.rejects(f.hub.handle({ action: "share", type: "http", url: "http://192.168.1.5:3000" }, undefined, signal), /url is not used/u);
   await assert.rejects(f.hub.handle({ action: "probe", type: "http", port: 3000, host: "192.168.1.5" }, undefined, signal), /host is not used/u);
-  // Owner proof does not open http/folder in this phase.
-  await assert.rejects(f.hub.handle({ action: "share", type: "http", url: "http://127.0.0.1:3000" }, proof("share", "http", "http://127.0.0.1:3000"), signal), /type must be one of model, mcp, a2a/u);
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", port: 3000, approvalCode: "CDEFGHJK" }, undefined, signal), /approvalCode is not used/u);
+  await assert.rejects(f.hub.handle({ action: "share", type: "mcp", port: 8080, approvalCode: "CDEFGHJK" }, undefined, signal), /approvalCode is not used/u);
+  // Owner http/folder shares name a port or an absolute path, never a url, and the proof binds exactly that target.
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", url: "http://127.0.0.1:3000" }, proof("share", "http", "http://127.0.0.1:3000"), signal), /url is not used/u);
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", port: 3000 }, proof("probe", "http", "http://127.0.0.1:3000"), signal), /not confirmed/u);
+  await assert.rejects(f.hub.handle({ action: "share", type: "http", port: 3001 }, proof("share", "http", "http://127.0.0.1:3000"), signal), /not confirmed/u);
   assert.deepEqual([f.calls, f.registered], [[], []]);
   // Loopback model share is the agent's, with no slot/creator choice.
   await f.hub.handle({ action: "share", type: "model", port: 1234, models: ["m"] }, undefined, signal);

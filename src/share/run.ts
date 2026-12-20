@@ -7,7 +7,9 @@ import { frpcConfigToml, type ShareGrant } from "./frpc-config.js";
 import { ensureFrpc } from "./frpc.js";
 import { startGateway } from "./gateway.js";
 import { startFolderServer, type FolderServer } from "./folder-server.js";
-import { accountShareControl, FOLDER_VISIBILITIES, type FolderVisibility, type ShareControl } from "./control.js";
+import { accountShareControl, FOLDER_VISIBILITIES, isShareInactive, type FolderVisibility, type ShareControl, type ShareInactive } from "./control.js";
+import { reservePendingPageShare, type PendingPageShare } from "./page-state.js";
+import { randomBytes } from "node:crypto";
 
 export const FOLDER_DEFAULT_TTL_HOURS = 8;
 
@@ -202,6 +204,38 @@ export function httpShareLabel(port: number, label?: string): string {
   return label ? `127.0.0.1:${port} — ${label}` : `127.0.0.1:${port}`;
 }
 
+/**
+ * The owner approved, but the relay session limit was full: save the share inactive (the sharing list can activate it once a
+ * session is freed, with no new approval) and say so. Returns the inactive record's id.
+ */
+export async function saveInactiveCliShare(options: ShareOptions, root: string | undefined, inactive: ShareInactive): Promise<string> {
+  const folder = options.folder !== undefined;
+  const visibility = options.folderVisibility ?? "self";
+  const ttlHours = inactive.ttlSeconds !== undefined ? inactive.ttlSeconds / 3600 : options.ttlHours;
+  const now = new Date().toISOString();
+  const pending: PendingPageShare = {
+    id: `pend_${randomBytes(12).toString("hex")}`, kind: folder ? "folder" : "http",
+    ...(folder ? { root: root! } : { port: options.port }),
+    ...(options.label ? { label: options.label } : {}), origin: "cli", visibility,
+    ...(ttlHours !== undefined ? { ttlHours } : {}),
+    ...(inactive.ttlSeconds === undefined && options.folderDays !== undefined ? { folderDays: options.folderDays } : {}),
+    ...(options.rewriteHost ? { rewriteHost: true } : {}),
+    dedupKey: folder
+      ? JSON.stringify(["folder", root, visibility, ttlHours ?? null, inactive.ttlSeconds === undefined ? options.folderDays ?? null : null, options.label ?? ""])
+      : JSON.stringify(["http", options.port, visibility, ttlHours ?? 8, options.rewriteHost === true, options.label ?? ""]),
+    status: "inactive", inactiveReason: "session_limit",
+    error: inactive.message ?? "The relay session limit is full; this share is saved inactive.",
+    createdAt: now, updatedAt: now,
+  };
+  const reserved = await reservePendingPageShare(pending);
+  return reserved.outcome === "existing-active" ? reserved.share.grant.id : reserved.outcome === "limit" ? pending.id : reserved.pending.id;
+}
+
+export function inactiveShareMessage(inactive: ShareInactive): string {
+  const count = inactive.activeSessions !== undefined && inactive.limit !== undefined ? ` (${inactive.activeSessions}/${inactive.limit} relay sessions in use)` : "";
+  return `Approved, but the relay session limit is full${count}, so this share is saved inactive and nothing is live yet. Stop an active share, then activate this one from the sharing list on the Frely web page (My Devices, this computer, Sharing); no new approval is needed.`;
+}
+
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
 export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<number> {
   const say = (text: string) => { if (!options.json) deps.write(text); };
@@ -227,7 +261,15 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
-    grant = options.grant ?? await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: options.label ?? (basename(folderServer!.root) || "folder"), folderPath: folderServer!.root, ...(options.label !== undefined ? { label: options.label } : {}) } : options.label !== undefined ? { label: httpShareLabel(options.port, options.label) } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
+    const created = options.grant ?? await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: options.label ?? (basename(folderServer!.root) || "folder"), folderPath: folderServer!.root, ...(options.label !== undefined ? { label: options.label } : {}) } : options.label !== undefined ? { label: httpShareLabel(options.port, options.label) } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
+    if (isShareInactive(created)) {
+      const id = await saveInactiveCliShare(options, folderServer?.root, created);
+      await folderServer?.close().catch(() => undefined);
+      if (options.json) deps.write(`${JSON.stringify({ id, status: "inactive", reason: "session_limit", ...(created.limit !== undefined ? { limit: created.limit } : {}), ...(created.activeSessions !== undefined ? { activeSessions: created.activeSessions } : {}) })}\n`);
+      else deps.write(`${inactiveShareMessage(created)}\n`);
+      return 0;
+    }
+    grant = created;
   } catch (error) {
     await folderServer?.close().catch(() => undefined);
     notifyEnded("setup-error", error instanceof Error ? error.message : String(error));
@@ -324,9 +366,9 @@ function describe(reason: string | undefined): string {
 }
 
 function announce(grant: ShareGrant, options: ShareOptions, write: (text: string) => void): void {
-  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.url, expiresAt: grant.folder?.expiresAt ?? grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
-  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.url}\n`);
-  write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.folder?.expiresAt ?? grant.expiresAt}.\n`);
+  if (options.json) { write(`${JSON.stringify({ id: grant.id, url: grant.folder?.url ?? grant.share?.url ?? grant.url, expiresAt: grant.folder?.expiresAt ?? grant.share?.expiresAt ?? grant.expiresAt, bandwidthBytesPerSecond: grant.bandwidthBytesPerSecond, remainingBytes: grant.remainingBytes })}\n`); return; }
+  write(`Sharing ${options.folder !== undefined ? `folder ${options.folder} (read only)` : `http://127.0.0.1:${options.port}`}\n  ${grant.folder?.url ?? grant.share?.url ?? grant.url}\n`);
+  write(`Up to ${(grant.bandwidthBytesPerSecond / MIB).toFixed(1)} MiB/s; ${Math.floor(grant.remainingBytes / MIB)} MiB of relay left this week (UTC). Expires ${grant.folder?.expiresAt ?? grant.share?.expiresAt ?? grant.expiresAt}.\n`);
   const who: Record<string, string> = { self: "Only you", team: "Members of your Teams", users: "The users named for it", link: "Anyone who has the address" };
   const visibility = grant.folder?.visibility ?? grant.share?.visibility ?? "self";
   write(`${who[visibility] ?? who.self} can open it${visibility === "link" ? "" : ", after signing in to Frely"}, and only while this command keeps running and the computer is online. Press Ctrl+C to stop.\n`);
