@@ -574,7 +574,7 @@ async function permissionCommand(args: string[], io: Output): Promise<number> {
       if (outcome.exitCode !== EXIT.approval || typeof code !== "string" || !isInteractive() || parsed.flags.has("--no-wait") || parsed.flags.has("--json")) return emit(shownOf(result), outcome, parsed, io);
       io.out(resultText(result) + "\n");
       io.err("Waiting for the owner to decide…\n");
-      return waitForPermission(controller, { code }, 10 * 60_000, io);
+      return waitForPermission(controller, { code }, 2 * 3_600_000, io);
     });
   }
   if (action === "confirm") {

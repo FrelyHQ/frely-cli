@@ -123,7 +123,7 @@ test("a side token that expired during the approval wait is refreshed and the sa
     reopen: async () => { reopens += 1; return fresh; },
   });
   assert.ok(!isShareInactive(result));
-  assert.equal(result.id, grant.id);
+  assert.deepEqual(result, grant);
   assert.equal(reopens, 1);
   assert.equal(freshClosed, 1);
   assert.deepEqual(calls.map((call) => `${call.who}:${call.name}`), ["stale:frely_api_call", "stale:permission_status", "stale:frely_api_call", "fresh:frely_api_call"]);
@@ -167,7 +167,7 @@ test("an approval check refused as invalid_token is retried on a refreshed login
   };
   const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32) }, () => undefined, { reopen: async () => fresh });
   assert.ok(!isShareInactive(result));
-  assert.equal(result.id, grant.id);
+  assert.deepEqual(result, grant);
   assert.equal(waits, 2);
 });
 
@@ -183,4 +183,34 @@ test("an approved share that hits the relay session limit comes back inactive, n
   const controller = { async call(name: string, args: Record<string, unknown>) { if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] }; return (args.arguments as Record<string, unknown>).approvalCode === undefined ? needsApproval : { structuredContent: { status: "inactive", reason: "session_limit", limit: 2, activeSessions: 2, ttlSeconds: 28800 }, content: [] }; } };
   const result = await createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, () => undefined);
   assert.deepEqual(result, { status: "inactive", reason: "session_limit", limit: 2, activeSessions: 2, ttlSeconds: 28800 });
+});
+
+test("a two-hour approval wait refreshes the side token as often as it expires", async () => {
+  let reopens = 0;
+  const stale = {
+    async call(name: string) {
+      if (name === "permission_status") return invalidToken("req_wait_stale");
+      return needsApproval;
+    },
+  };
+  const stillStale = {
+    async call(name: string) {
+      if (name === "permission_status") return invalidToken("req_wait_fresh1");
+      return { structuredContent: grant, content: [] };
+    },
+    async close() { /* closed by the caller under test */ },
+  };
+  const fresh = {
+    async call(name: string) {
+      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      return { structuredContent: grant, content: [] };
+    },
+    async close() { /* closed by the caller under test */ },
+  };
+  const sequence = [stillStale, fresh];
+  const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32) }, () => undefined, {
+    reopen: async () => { reopens += 1; return sequence.shift()!; },
+  });
+  assert.deepEqual(result, grant);
+  assert.equal(reopens, 2);
 });
