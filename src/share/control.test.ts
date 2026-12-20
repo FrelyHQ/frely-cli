@@ -97,3 +97,82 @@ test("a failure Frely answers in plain text is shown, not hidden behind a generi
   const controller = { async call() { return { isError: true, content: [{ type: "text", text: "Unknown tool: frely_call" }] }; } };
   await assert.rejects(createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined), /Frely could not open the share: Unknown tool: frely_call/u);
 });
+
+const invalidToken = (requestId: string) => failure({ code: "invalid_token", message: "OAuth access token is invalid, expired or revoked", requestId });
+
+test("a side token that expired during the approval wait is refreshed and the same approval code repeated once", async () => {
+  const calls: Array<{ who: string; name: string; args: Record<string, unknown> }> = [];
+  let reopens = 0;
+  let freshClosed = 0;
+  const stale = {
+    async call(name: string, args: Record<string, unknown>) {
+      calls.push({ who: "stale", name, args });
+      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      // The first call asks for approval; the repeat after the wait meets the expired side token.
+      return (args.arguments as Record<string, unknown>).approvalCode === undefined ? needsApproval : invalidToken("req_stale1");
+    },
+  };
+  const fresh = {
+    async call(name: string, args: Record<string, unknown>) {
+      calls.push({ who: "fresh", name, args });
+      return { structuredContent: grant, content: [] };
+    },
+    async close() { freshClosed += 1; },
+  };
+  const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600 }, () => undefined, {
+    reopen: async () => { reopens += 1; return fresh; },
+  });
+  assert.equal(result.id, grant.id);
+  assert.equal(reopens, 1);
+  assert.equal(freshClosed, 1);
+  assert.deepEqual(calls.map((call) => `${call.who}:${call.name}`), ["stale:frely_api_call", "stale:permission_status", "stale:frely_api_call", "fresh:frely_api_call"]);
+  // The retry repeats the refused call exactly: same approval code, which the refusal never consumed.
+  assert.deepEqual(calls[3]!.args, calls[2]!.args);
+  assert.deepEqual(calls[3]!.args, { tool: "shares.create", arguments: { deviceId: "drd_" + "a".repeat(32), ttlSeconds: 3600, approvalCode: "CDEFGHJK" } });
+});
+
+test("a resumed share whose refreshed token is still refused fails with the code and request ID", async () => {
+  let reopens = 0;
+  const stale = {
+    async call(name: string) {
+      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      return invalidToken("req_stale2");
+    },
+  };
+  const fresh = { async call() { return invalidToken("req_fresh2"); }, async close() { /* closed by the caller under test */ } };
+  await assert.rejects(
+    createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32), approvalCode: "CDEFGHJK" }, () => undefined, {
+      reopen: async () => { reopens += 1; return fresh; },
+    }),
+    /invalid_token \(request req_fresh2\): OAuth access token is invalid, expired or revoked/u,
+  );
+  assert.equal(reopens, 1);
+});
+
+test("an approval check refused as invalid_token is retried on a refreshed login", async () => {
+  let waits = 0;
+  const stale = {
+    async call(name: string) {
+      if (name === "permission_status") { waits += 1; return invalidToken("req_wait1"); }
+      return needsApproval;
+    },
+  };
+  const fresh = {
+    async call(name: string) {
+      if (name === "permission_status") { waits += 1; return { structuredContent: { status: "approved" }, content: [] }; }
+      return { structuredContent: grant, content: [] };
+    },
+    async close() { /* closed by the caller under test */ },
+  };
+  const result = await createShareViaApproval(stale, { deviceId: "drd_" + "a".repeat(32) }, () => undefined, { reopen: async () => fresh });
+  assert.equal(result.id, grant.id);
+  assert.equal(waits, 2);
+});
+
+test("a coded failure keeps its code and request ID for the share list", async () => {
+  const controller = { async call() { return failure({ code: "share_public_disabled", message: "Public shares are turned off.", requestId: "req_pub1" }); } };
+  await assert.rejects(
+    createShareViaApproval(controller, { deviceId: "drd_" + "a".repeat(32) }, () => undefined),
+    /share_public_disabled \(request req_pub1\): Public shares are turned off\./u,
+  );
+});
