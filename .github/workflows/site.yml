@@ -76,6 +76,18 @@ jobs:
           node site/build.mjs
           node -e 'require("node:fs").writeFileSync("_site/release.json", JSON.stringify({sourceSha: process.env.RELEASE_SHA, version: process.env.RELEASE_VERSION}) + "\n")'
 
+      # upload-pages-artifact archives with gtar on macOS; the MBP has only bsdtar.
+      - name: Ensure GNU tar for the Pages artifact
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v gtar >/dev/null; then
+            brew install gnu-tar
+          fi
+          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
+          gtar --version | head -1
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
