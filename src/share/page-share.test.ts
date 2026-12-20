@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runBackgroundShare, supervisePageShares } from "./page-share.js";
 import { listPageShares, pageShareStatePath, removePageShare, savePageShare } from "./page-state.js";
+import { pageShareRow, stopShareById } from "./share-registry.js";
 import { parseFolderShareArguments, parseShareArguments } from "./run.js";
 import type { ShareGrant } from "./frpc-config.js";
 import type { ShareControl, ShareCreateInput } from "./control.js";
@@ -49,7 +50,7 @@ test("nothing listening on the port fails before any approval is asked", () => w
   assert.equal(asked, false);
 }));
 
-test("expired records are ignored, and the daemon connects a live share and removes its record when it ends", () => withConfig(async () => {
+test("expired records are ignored, and a terminal heartbeat (expired) removes a live share's record", () => withConfig(async () => {
   const live = grant(new Date(Date.now() + 3_600_000).toISOString());
   const { savePageShare } = await import("./page-state.js");
   await savePageShare({ port: 3000, rewriteHost: false, grant: live });
@@ -57,11 +58,17 @@ test("expired records are ignored, and the daemon connects a live share and remo
   assert.equal((await listPageShares()).length, 1);
   const abort = new AbortController();
   const spawned: string[] = [];
-  const control: ShareControl = { create: async () => live, heartbeat: async () => ({ active: true, remainingBytes: 1, expiresAt: live.expiresAt }), revoke: async () => undefined };
-  const done = supervisePageShares({ signal: abort.signal, log: () => undefined, pollMs: 20, deps: {
-    control: async () => control, ensureFrpc: async () => "frpc",
+  const revoked: string[] = [];
+  const control: ShareControl = { create: async () => live, heartbeat: async () => ({ active: false, reason: "expired", remainingBytes: 0, expiresAt: live.expiresAt }), revoke: async (id) => { revoked.push(id); } };
+  const done = supervisePageShares({ signal: abort.signal, log: () => undefined, pollMs: 20, retryMs: 20, deps: {
+    control: async () => control, ensureFrpc: async () => "frpc", heartbeatMs: 20,
     startGateway: (async () => ({ port: 4321, close: async () => undefined })) as never,
-    spawnFrpc: (binary: string) => { spawned.push(binary); return { done: Promise.resolve({ code: 1, stderr: "gone" }), kill: () => undefined }; },
+    spawnFrpc: (binary: string) => {
+      spawned.push(binary);
+      let finish!: (value: { code: number | null; stderr: string }) => void;
+      const frpcDone = new Promise<{ code: number | null; stderr: string }>((resolve) => { finish = resolve; });
+      return { done: frpcDone, kill: () => finish({ code: 0, stderr: "" }) };
+    },
   } });
   try {
     // Wait for the removal itself, not a fixed number of polls: aborting first would keep the record (a daemon shutdown does), so a
@@ -71,7 +78,8 @@ test("expired records are ignored, and the daemon connects a live share and remo
     abort.abort();
     await done;
   }
-  assert.deepEqual(spawned, ["frpc"]);
+  assert.deepEqual(spawned, ["frpc"], "a terminal end is not retried");
+  assert.deepEqual(revoked, [], "the session already ended at Frely; the daemon does not revoke it");
   assert.equal((await listPageShares()).length, 0);
 }));
 
@@ -189,4 +197,116 @@ test("a folder share is supervised with its file server and survives a daemon re
       assert.equal((await listPageShares()).length, 1, "the record is kept for the restart");
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
+}));
+
+/** A frpc whose login times out and exits (loginFailExit), as in the approved-share-vanishes report. */
+function loginTimeoutFrpc() {
+  let finish!: (value: { code: number | null; stderr: string }) => void;
+  const done = new Promise<{ code: number | null; stderr: string }>((resolve) => { finish = resolve; });
+  return {
+    done,
+    kill: () => finish({ code: 0, stderr: "" }),
+    onOutput: (listener: (text: string) => void) => {
+      setTimeout(() => {
+        listener("[W] login to server failed: connection write timeout\n");
+        finish({ code: 1, stderr: "login to server failed: connection write timeout" });
+      }, 0);
+    },
+  };
+}
+
+/** A frpc that registers its proxy and stays up until killed. */
+function connectedFrpc(onKill?: () => void) {
+  let finish!: (value: { code: number | null; stderr: string }) => void;
+  const done = new Promise<{ code: number | null; stderr: string }>((resolve) => { finish = resolve; });
+  return {
+    done,
+    kill: () => { onKill?.(); finish({ code: 0, stderr: "" }); },
+    onOutput: (listener: (text: string) => void) => { setTimeout(() => listener("[I] [share] start proxy success\n"), 0); },
+  };
+}
+
+test("a supervised share whose frpc login times out keeps its record and grant, retries, and clears lastError once connected", () => withConfig(async () => {
+  const g = grant(new Date(Date.now() + 3_600_000).toISOString());
+  await savePageShare({ port: 18923, rewriteHost: false, grant: g, kind: "http", origin: "agent" });
+  const abort = new AbortController();
+  const revoked: string[] = [];
+  let spawned = 0;
+  const control: ShareControl = { create: async () => g, heartbeat: async () => ({ active: true, remainingBytes: 1, expiresAt: g.expiresAt }), revoke: async (id) => { revoked.push(id); } };
+  const done = supervisePageShares({ signal: abort.signal, log: () => undefined, pollMs: 20, retryMs: 20, retryMaxMs: 40, deps: {
+    control: async () => control, ensureFrpc: async () => "frpc", heartbeatMs: 20,
+    startGateway: (async () => ({ port: 4321, close: async () => undefined })) as never,
+    spawnFrpc: () => { spawned += 1; return spawned === 1 ? loginTimeoutFrpc() : connectedFrpc(); },
+  } });
+  try {
+    await waitUntil(async () => spawned === 2, "the share to be retried after the frpc login timeout");
+    await waitUntil(async () => (await listPageShares())[0]?.lastError === undefined, "lastError to clear once connected");
+    const saved = await listPageShares();
+    assert.equal(saved.length, 1, "the approved share does not vanish on a transient frpc failure");
+    assert.equal(saved[0]!.grant.id, g.id);
+    assert.equal(pageShareRow(saved[0]!).error, undefined);
+    assert.deepEqual(revoked, [], "a transient failure never revokes the grant");
+  } finally {
+    abort.abort();
+    await done;
+  }
+  assert.equal((await listPageShares()).length, 1, "a daemon shutdown still keeps the record");
+  assert.deepEqual(revoked, []);
+}));
+
+test("a supervised share that keeps failing stays listed with its lastError instead of silently disappearing", () => withConfig(async () => {
+  const g = grant(new Date(Date.now() + 3_600_000).toISOString());
+  await savePageShare({ port: 18923, rewriteHost: false, grant: g, kind: "http", origin: "agent" });
+  const abort = new AbortController();
+  const revoked: string[] = [];
+  let spawned = 0;
+  const control: ShareControl = { create: async () => g, heartbeat: async () => ({ active: true, remainingBytes: 1, expiresAt: g.expiresAt }), revoke: async (id) => { revoked.push(id); } };
+  const done = supervisePageShares({ signal: abort.signal, log: () => undefined, pollMs: 20, retryMs: 20, retryMaxMs: 40, deps: {
+    control: async () => control, ensureFrpc: async () => "frpc", heartbeatMs: 20,
+    startGateway: (async () => ({ port: 4321, close: async () => undefined })) as never,
+    spawnFrpc: () => { spawned += 1; return loginTimeoutFrpc(); },
+  } });
+  try {
+    await waitUntil(() => spawned >= 3, "the share to keep retrying");
+    const saved = await listPageShares();
+    assert.equal(saved.length, 1, "the record is kept while it retries");
+    assert.match(saved[0]!.lastError ?? "", /connection write timeout/u);
+    assert.ok(saved[0]!.lastErrorAt, "the failure time is recorded");
+    const row = pageShareRow(saved[0]!);
+    assert.equal(row.id, g.id);
+    assert.equal(row.status, "active");
+    assert.match(row.error ?? "", /connection write timeout/u, "list shows why the tunnel is not connected");
+    assert.equal(row.expiresAt, g.expiresAt);
+    assert.deepEqual(revoked, [], "retries never revoke the grant");
+  } finally {
+    abort.abort();
+    await done;
+  }
+}));
+
+test("stopping a share that is waiting to retry aborts the retry and revokes its grant", () => withConfig(async () => {
+  const g = grant(new Date(Date.now() + 3_600_000).toISOString());
+  await savePageShare({ port: 18923, rewriteHost: false, grant: g, kind: "http", origin: "agent" });
+  const abort = new AbortController();
+  const revoked: string[] = [];
+  let spawned = 0;
+  const control: ShareControl = { create: async () => g, heartbeat: async () => ({ active: true, remainingBytes: 1, expiresAt: g.expiresAt }), revoke: async (id) => { revoked.push(id); } };
+  const done = supervisePageShares({ signal: abort.signal, log: () => undefined, pollMs: 60_000, retryMs: 30, retryMaxMs: 30, deps: {
+    control: async () => control, ensureFrpc: async () => "frpc", heartbeatMs: 20,
+    startGateway: (async () => ({ port: 4321, close: async () => undefined })) as never,
+    spawnFrpc: () => { spawned += 1; return loginTimeoutFrpc(); },
+  } });
+  try {
+    await waitUntil(async () => (await listPageShares())[0]?.lastError !== undefined, "the first failure to be recorded");
+    const stopped = await stopShareById(g.id, { shareControl: async () => control });
+    assert.equal(stopped.status, "stopped");
+    assert.deepEqual(revoked, [g.id], "stop revokes the grant exactly once");
+    assert.equal((await listPageShares()).length, 0);
+    const spawnedAtStop = spawned;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(spawned, spawnedAtStop, "no retry happens after the stop");
+  } finally {
+    abort.abort();
+    await done;
+  }
 }));

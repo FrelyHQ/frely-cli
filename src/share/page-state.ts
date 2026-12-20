@@ -29,6 +29,10 @@ export interface PageShare {
   /** Same target and parameters as a pending share: a repeated share returns this one instead of asking again. */
   readonly dedupKey?: string;
   readonly createdAt?: string;
+  /** Why the tunnel is not currently connected (frpc login timeout, relay unreachable, ...), recorded by the supervisor on a
+   * transient failure and cleared once frpc registers again, so `list` shows the reason instead of the share silently vanishing. */
+  readonly lastError?: string;
+  readonly lastErrorAt?: string;
 }
 
 export type PendingShareStatus = "pending_approval" | "denied" | "expired" | "failed" | "cancelled";
@@ -115,6 +119,24 @@ export async function removePageShare(sessionId: string): Promise<boolean> {
   return mutate((state) => {
     const shares = state.shares.filter((share) => share.grant.id !== sessionId);
     return { state: { version: 1, shares, pending: state.pending }, result: shares.length !== state.shares.length, write: shares.length !== state.shares.length };
+  });
+}
+
+/**
+ * Records (or, with `undefined`, clears) a supervised share's tunnel error in one read-modify-write. A record that is gone — stopped
+ * while the failure was being handled — is never resurrected. False when there was nothing to change.
+ */
+export async function recordPageShareError(sessionId: string, error: string | undefined): Promise<boolean> {
+  return mutate((state) => {
+    const current = state.shares.find((share) => share.grant.id === sessionId);
+    if (!current) return { state, result: false, write: false };
+    if (error === undefined) {
+      if (current.lastError === undefined && current.lastErrorAt === undefined) return { state, result: false, write: false };
+      const { lastError: _lastError, lastErrorAt: _lastErrorAt, ...rest } = current;
+      return { state: { version: 1, pending: state.pending, shares: state.shares.map((share) => share.grant.id === sessionId ? rest : share) }, result: true, write: true };
+    }
+    const updated: PageShare = { ...current, lastError: error.slice(0, 500), lastErrorAt: new Date().toISOString() };
+    return { state: { version: 1, pending: state.pending, shares: state.shares.map((share) => share.grant.id === sessionId ? updated : share) }, result: true, write: true };
   });
 }
 
@@ -219,6 +241,8 @@ async function readState(): Promise<State> {
         ...(row.visibility === "self" || row.visibility === "team" || row.visibility === "link" ? { visibility: row.visibility } : {}),
         ...(typeof row.dedupKey === "string" && row.dedupKey ? { dedupKey: row.dedupKey } : {}),
         ...(typeof row.createdAt === "string" && row.createdAt ? { createdAt: row.createdAt } : {}),
+        ...(typeof row.lastError === "string" && row.lastError ? { lastError: row.lastError.slice(0, 500) } : {}),
+        ...(typeof row.lastErrorAt === "string" && row.lastErrorAt ? { lastErrorAt: row.lastErrorAt } : {}),
       });
     } catch { /* a damaged record is dropped */ }
   }

@@ -6,9 +6,12 @@ import { ensureFrpc } from "./frpc.js";
 import { accountShareControl, type ShareControl } from "./control.js";
 import { startFolderServer } from "./folder-server.js";
 import {
-  listPageShares, onPageSharesChanged, pageShareStatePath, removePageShare, savePageShare, type PageShare,
+  listPageShares, onPageSharesChanged, pageShareStatePath, recordPageShareError, removePageShare, savePageShare, type PageShare,
 } from "./page-state.js";
-import { httpShareLabel, probeLoopback, runShare, spawnFrpcProcess, type ShareDeps, type ShareOptions } from "./run.js";
+import {
+  httpShareLabel, probeLoopback, runShare, spawnFrpcProcess,
+  type ShareDeps, type ShareEnded, type ShareOptions,
+} from "./run.js";
 
 const POLL_MS = 10_000;
 const MIB = 1024 * 1024;
@@ -106,15 +109,22 @@ function shareKey(share: PageShare): string {
 /**
  * Runs inside the device daemon: every approved http/folder share that has not expired is connected once (a folder share starts its
  * read-only file server first, then frpc), and the set is reconciled whenever the state file changes, so deleting a record — a stop —
- * aborts its frpc and folder server at once instead of at the next poll. A share that ends on its own (expiry, revoke, allowance) has
- * its record removed; a daemon shutdown keeps records and grants, so shares reconnect after a restart.
+ * aborts its frpc and folder server at once instead of at the next poll.
+ *
+ * A transient tunnel failure (frpc login timeout, relay unreachable, a setup error) must not make an approved share vanish: the record
+ * and its grant are kept, the reason is recorded as `lastError` (visible in `list`), and the share reconnects with backoff
+ * (`retryMs`, doubling to `retryMaxMs`) until it connects, the record is stopped, the daemon shuts down, or the grant expires. Only a
+ * terminal end reported by Frely (heartbeat expired/revoked/quota) removes the record; a daemon shutdown keeps records and grants, so
+ * shares reconnect after a restart.
  */
-export async function supervisePageShares(options: { signal: AbortSignal; log: (text: string) => void; pollMs?: number; list?: () => Promise<PageShare[]>; deps?: Partial<ShareDeps> }): Promise<void> {
+export async function supervisePageShares(options: { signal: AbortSignal; log: (text: string) => void; pollMs?: number; retryMs?: number; retryMaxMs?: number; list?: () => Promise<PageShare[]>; deps?: Partial<ShareDeps> }): Promise<void> {
   const running = new Map<string, RunningShare>();
-  /** A session that has ended on its own is never connected again, even if a list read before its record was removed still shows it. */
+  /** A session that has ended terminally is never connected again, even if a list read before its record was removed still shows it. */
   const ended = new Set<string>();
   let reconciling: Promise<void> | undefined;
   let reconcileAgain = false;
+  const retryMs = options.retryMs ?? 10_000;
+  const retryMaxMs = Math.max(retryMs, options.retryMaxMs ?? 60_000);
 
   const start = (share: PageShare): void => {
     const id = share.grant.id;
@@ -122,22 +132,64 @@ export async function supervisePageShares(options: { signal: AbortSignal; log: (
     const onParent = () => abort.abort();
     options.signal.addEventListener("abort", onParent, { once: true });
     const kind = share.kind ?? "http";
-    const done = runShare({
-      port: share.port, rewriteHost: share.rewriteHost, json: true, grant: share.grant, keepGrantOnAbort: true,
-      ...(kind === "folder" && share.root ? { folder: share.root } : {}),
-      ...(share.label ? { label: share.label } : {}),
-    }, {
-      control: accountShareControl, ensureFrpc: () => ensureFrpc({ log: () => undefined }), startGateway, spawnFrpc: spawnFrpcProcess, probe: probeLoopback,
-      write: (text) => options.log(`Page share ${share.grant.url}: ${text.trimEnd()}`), signal: abort.signal, ...options.deps,
-    }).then((code) => { options.log(`Page share ${share.grant.url} ended (${code}).`); }, (error) => { options.log(`Page share ${share.grant.url}: ${error instanceof Error ? error.message : String(error)}`); })
-      .finally(async () => {
+    const done = (async (): Promise<void> => {
+      let delay = retryMs;
+      try {
+        while (!abort.signal.aborted && !options.signal.aborted) {
+          if (Date.parse(share.grant.expiresAt) <= Date.now()) {
+            ended.add(id);
+            await removePageShare(id).catch((error) => { options.log(`Page share ${share.grant.url}: could not remove its expired record: ${error instanceof Error ? error.message : String(error)}`); });
+            return;
+          }
+          let outcome: ShareEnded | undefined;
+          let failure: string | undefined;
+          try {
+            const code = await runShare({
+              port: share.port, rewriteHost: share.rewriteHost, json: true, grant: share.grant, keepGrantOnAbort: true,
+              ...(kind === "folder" && share.root ? { folder: share.root } : {}),
+              ...(share.label ? { label: share.label } : {}),
+            }, {
+              control: accountShareControl, ensureFrpc: () => ensureFrpc({ log: () => undefined }), startGateway, spawnFrpc: spawnFrpcProcess, probe: probeLoopback,
+              write: (text) => options.log(`Page share ${share.grant.url}: ${text.trimEnd()}`), signal: abort.signal, ...options.deps,
+              onEnded: (endedShare) => { outcome = endedShare; },
+              onConnected: () => {
+                delay = retryMs;
+                void recordPageShareError(id, undefined).catch((error) => { options.log(`Page share ${share.grant.url}: could not clear its tunnel error: ${error instanceof Error ? error.message : String(error)}`); });
+              },
+            });
+            options.log(`Page share ${share.grant.url} ended (${code}).`);
+          } catch (error) {
+            failure = error instanceof Error ? error.message : String(error);
+            options.log(`Page share ${share.grant.url}: ${failure}`);
+          }
+          if (options.signal.aborted) return; // daemon shutdown: keep the record and grant for the next start
+          if (abort.signal.aborted) return; // stopped by deleting the record: the stop already revoked the grant
+          const reason = outcome?.reason ?? "setup-error";
+          if (reason === "stopped") return;
+          if (reason === "expired" || reason === "revoked" || reason === "quota") {
+            ended.add(id);
+            await removePageShare(id).catch((error) => { options.log(`Page share ${share.grant.url}: could not remove its ended record: ${error instanceof Error ? error.message : String(error)}`); });
+            return;
+          }
+          // Transient (frpc-exit / unreachable / setup-error): keep the record and grant, leave the reason where `list` can see it,
+          // and reconnect after a backoff instead of silently dropping an approved share.
+          const message = outcome?.message ?? failure ?? "The share tunnel could not connect.";
+          await recordPageShareError(id, message).catch((error) => { options.log(`Page share ${share.grant.url}: could not record its tunnel error: ${error instanceof Error ? error.message : String(error)}`); });
+          if (abort.signal.aborted || options.signal.aborted) return;
+          // The record may have been stopped while the failure was being recorded, before reconcile aborted us.
+          const current = await (options.list ?? listPageShares)().catch(() => undefined);
+          if (current && !current.some((candidate) => candidate.grant.id === id)) return;
+          const untilExpiry = Date.parse(share.grant.expiresAt) - Date.now();
+          if (untilExpiry <= 0) continue; // the loop head removes the expired record
+          options.log(`Page share ${share.grant.url}: reconnecting in ${Math.round(Math.min(delay, untilExpiry) / 1000)}s (${message})`);
+          await abortableSleep(Math.min(delay, untilExpiry), abort.signal);
+          delay = Math.min(delay * 2, retryMaxMs);
+        }
+      } finally {
         options.signal.removeEventListener("abort", onParent);
         running.delete(id);
-        if (options.signal.aborted) return; // daemon shutdown: keep the record and grant for the next start
-        if (abort.signal.aborted) return; // stopped by deleting the record: the stop already revoked the grant
-        ended.add(id);
-        await removePageShare(id).catch((error) => { options.log(`Page share ${share.grant.url}: could not remove its ended record: ${error instanceof Error ? error.message : String(error)}`); });
-      });
+      }
+    })();
     running.set(id, { abort, done, key: shareKey(share) });
   };
 

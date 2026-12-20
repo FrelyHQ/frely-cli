@@ -285,3 +285,22 @@ test("list aggregates every type with origins and no secrets; stop routes per ty
   await assert.rejects(f.hub.handle({ action: "stop", id: "nope" }, undefined, signal), /No share/u);
   await assert.rejects(f.hub.handle({ action: "stop", id: modelId, type: "http" }, undefined, signal), /is a model share, not http/u);
 }));
+
+test("agent http share with ttlHours=1 asks Frely for ttlSeconds=3600 and lists the grant expiry", () => withAgent(async (f) => {
+  f.share.mode = "direct";
+  const active = await f.hub.handle({ action: "share", type: "http", port: 3000, ttlHours: 1 }, undefined, signal) as Row;
+  assert.equal(active.status, "active");
+  assert.equal(f.share.created.length, 1);
+  assert.equal(f.share.created[0]!.ttlSeconds, 3600);
+  const rows = await listRows(f, "http");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.id, active.id);
+  assert.equal(rows[0]!.expiresAt, active.expiresAt);
+  const lifetimeMs = Date.parse(rows[0]!.expiresAt as string) - Date.now();
+  assert.ok(lifetimeMs > 3_500_000 && lifetimeMs <= 3_600_000, `the listed expiry is the one-hour grant expiry, got ${lifetimeMs}ms`);
+  // Stopping by the active frps_ id works and revokes it.
+  const stopped = await f.hub.handle({ action: "stop", id: rows[0]!.id }, undefined, signal) as Row;
+  assert.equal(stopped.status, "stopped");
+  assert.deepEqual(f.share.revoked, [rows[0]!.id]);
+  assert.equal((await listRows(f, "http")).length, 0);
+}));
