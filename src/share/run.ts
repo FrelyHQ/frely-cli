@@ -237,6 +237,9 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
   let current: Tunnel | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
   const openTunnel = async (g: ShareGrant): Promise<Tunnel> => {
+    // A stop can land while the tunnel is still being set up (gateway, temp dir, config file are all async, and slow on a busy
+    // runner): check the signal again right before spawning, with no await in between, so frpc is never started after a stop.
+    if (deps.signal.aborted) throw new Error("Stopped.");
     const gateway = await deps.startGateway({ host: new URL(g.url).hostname, targetPort: port, ...(options.rewriteHost ? { rewriteHost: true } : {}) });
     let directory: string | undefined;
     try {
@@ -244,6 +247,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
       await chmod(directory, 0o700).catch(() => undefined);
       const configPath = join(directory, "frpc.toml");
       await writeFile(configPath, frpcConfigToml(g, gateway.port), { mode: 0o600 });
+      if (deps.signal.aborted) throw new Error("Stopped.");
       const frpc = deps.spawnFrpc(binary, configPath);
       const configTimer = setTimeout(() => { void rm(configPath, { force: true }).catch(() => undefined); }, deps.configLifetimeMs ?? 3000);
       return { grant: g, gateway, frpc, directory, configTimer };
@@ -265,6 +269,7 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
     try {
       current = await openTunnel(grant);
     } catch (error) {
+      if (deps.signal.aborted) { notifyEnded("stopped", "Stopped."); return 0; }
       notifyEnded("setup-error", error instanceof Error ? error.message : String(error));
       throw error;
     }

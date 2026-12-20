@@ -141,6 +141,11 @@ export async function supervisePageShares(options: { signal: AbortSignal; log: (
             await removePageShare(id).catch((error) => { options.log(`Page share ${share.grant.url}: could not remove its expired record: ${error instanceof Error ? error.message : String(error)}`); });
             return;
           }
+          // The record may have been stopped after reconcile read it (or while the previous retry was being set up): never
+          // connect a share whose record is gone, even if this loop was started from a stale snapshot.
+          const listed = await (options.list ?? listPageShares)().catch(() => undefined);
+          if (listed && !listed.some((candidate) => candidate.grant.id === id)) return;
+          if (abort.signal.aborted || options.signal.aborted) return;
           let outcome: ShareEnded | undefined;
           let failure: string | undefined;
           try {

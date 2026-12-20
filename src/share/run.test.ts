@@ -66,6 +66,25 @@ test("nothing listening is an error before anything is created", async () => {
   assert.equal(closed.calls.create, 0);
 });
 
+test("aborting while the tunnel is still being set up never spawns frpc", async () => {
+  const f = fixture();
+  let releaseGateway!: () => void;
+  let gatewayStarted!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGateway = resolve; });
+  const started = new Promise<void>((resolve) => { gatewayStarted = resolve; });
+  const deps: ShareDeps = { ...f.deps, startGateway: (async () => {
+    gatewayStarted();
+    await gate; // the stop lands here, while setup is still in flight (the slow-runner retry race)
+    return { server: undefined as never, port: 45678, close: async () => undefined };
+  }) as ShareDeps["startGateway"] };
+  const running = runShare({ port: 3000 }, deps);
+  await started;
+  f.controller.abort();
+  releaseGateway();
+  assert.equal(await running, 0, "a stop during setup ends as stopped, not as a setup error");
+  assert.deepEqual(f.calls.configs, [], "no frpc is spawned after the stop");
+});
+
 test("a share prints its link, gives frpc a short-lived 0600 config, and on Ctrl+C stops frpc, closes the gateway and revokes the session", async () => {
   const f = fixture();
   const running = runShare({ port: 3000 }, f.deps);
