@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   identity:
-    runs-on: ubuntu-24.04
+    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -49,7 +49,9 @@ jobs:
     needs: [verify, standalone, systemd-upgrade]
     name: Release asset (${{ matrix.target }})
     # darwin binaries are re-signed by scripts/build-standalone.mjs, which needs codesign (bun's embedded signature is invalid and macOS kills the binary).
-    runs-on: ${{ startsWith(matrix.target, 'darwin') && 'macos-latest' || 'ubuntu-24.04' }}
+    # darwin targets build and codesign on the self-hosted MBP pool; linux/windows targets
+    # stay on GitHub-hosted runners (native verification matrix, free for this public repo).
+    runs-on: ${{ startsWith(matrix.target, 'darwin') && fromJSON('["self-hosted", "macOS", "ARM64", "wyatt-mbp"]') || fromJSON('"ubuntu-24.04"') }}
     permissions:
       contents: read
     strategy:
@@ -73,7 +75,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: ${{ startsWith(matrix.target, 'darwin') && ' ' || 'npm' }}
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2

@@ -31,7 +31,8 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: ubuntu-24.04
+    # Self-hosted MBP runner pool (GitHub-hosted minutes are unavailable to this account).
+    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
     permissions:
       contents: read
       pages: write

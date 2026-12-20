@@ -29,7 +29,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       vars.AUTO_RELEASE_ENABLED == 'true' &&
       vars.AUTO_RELEASE_DISABLED != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
     steps:
       - uses: actions/checkout@v5
         with:

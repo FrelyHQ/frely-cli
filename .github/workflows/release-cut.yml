@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   cut:
-    runs-on: ubuntu-24.04
+    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
     steps:
       - uses: actions/checkout@v5
         with:

@@ -26,7 +26,8 @@ permissions:
 jobs:
   audit:
     name: npm audit (production, high+)
-    runs-on: ubuntu-24.04
+    # Self-hosted MBP pool; a fork PR never reaches it (public repo).
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && fromJSON('"ubuntu-24.04"') || fromJSON('["self-hosted", "macOS", "ARM64", "wyatt-mbp"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@v5
