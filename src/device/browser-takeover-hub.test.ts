@@ -135,6 +135,13 @@ test("the session script wakes on input, applies settings and viewports, and giv
     // The whole zoomed-out page is captured into a picture the size of the phone.
     assert.deepEqual(calls.filter((call) => call.method === "Page.captureScreenshot").at(-1)!.params.clip, { x: 0, y: 0, width: 980, height: 2121, scale: 390 / 980 / 2 });
 
+    // A tap in the phone picture maps to CSS pixels for CDP: the picture center is the page center (490, 1061),
+    // not the screen-pixel center (195, 422), which would land toward the top-left and miss.
+    const pressesBefore = calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed").length;
+    sendInput({ type: "click", x: 195, y: 422 });
+    const phonePressed = await waitFor(() => calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")[pressesBefore]);
+    assert.deepEqual([phonePressed.params.x, phonePressed.params.y], [490, 1061]);
+
     const desktop = sendInput({ type: "viewport", mode: "desktop" });
     assert.deepEqual((await after(desktop.mark, "ready")).message, { t: "ready", w: 480, h: 320 });
 

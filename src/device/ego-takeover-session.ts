@@ -160,15 +160,17 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
     const measure = async () => {
       const metrics = await page.cdp("Page.getLayoutMetrics", {});
       const viewport = metrics.cssVisualViewport ?? metrics.visualViewport;
-      // A phone view of a page not made for phones is zoomed out (scale below 1): the clip is in CSS pixels, while input and the
-      // picture are in screen pixels, so a 390-wide phone gives a 390-wide picture however wide the page lays out.
+      // A phone view of a page not made for phones is zoomed out (scale below 1): the clip is in CSS pixels, while the
+      // picture is in screen pixels, so a 390-wide phone gives a 390-wide picture however wide the page lays out.
+      // CDP mouse input is in CSS pixels too, so a tap in picture pixels maps by clip/frame, not by screen/frame:
+      // with the screen ratio a phone-view tap lands scaled toward the top-left and misses every button.
       const scale = Number(viewport.scale) > 0 ? Number(viewport.scale) : 1;
       const clipWidth = viewport.clientWidth, clipHeight = viewport.clientHeight;
       const width = Math.round(clipWidth * scale), height = Math.round(clipHeight * scale);
       const dpr = Number(await page.evaluate(() => window.devicePixelRatio)) || 1;
       const frameWidth = Math.min(MAX_WIDTH, width);
       const frameHeight = Math.round(height * frameWidth / width);
-      return { width, height, clipWidth, clipHeight, dpr, frameWidth, frameHeight, ratio: width / frameWidth };
+      return { width, height, clipWidth, clipHeight, dpr, frameWidth, frameHeight, ratioX: clipWidth / frameWidth, ratioY: clipHeight / frameHeight };
     };
     size = await measure();
     send({ t: "ready", w: size.frameWidth, h: size.frameHeight });
@@ -179,13 +181,13 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
         const input = queue.shift();
         lastInput = Date.now();
         handled = true;
-        const x = Math.round(Number(input?.x) * size.ratio), y = Math.round(Number(input?.y) * size.ratio);
-        if (input?.type === "click" && x >= 0 && y >= 0 && x <= size.width && y <= size.height) {
+        const x = Math.round(Number(input?.x) * size.ratioX), y = Math.round(Number(input?.y) * size.ratioY);
+        if (input?.type === "click" && x >= 0 && y >= 0 && x <= size.clipWidth && y <= size.clipHeight) {
           await page.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
           await page.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
           await page.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
         } else if (input?.type === "scroll" && Number.isInteger(input.dx) && Number.isInteger(input.dy)) {
-          await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: Math.round(size.width / 2), y: Math.round(size.height / 2), deltaX: Math.round(input.dx * size.ratio), deltaY: Math.round(input.dy * size.ratio) });
+          await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: Math.round(size.clipWidth / 2), y: Math.round(size.clipHeight / 2), deltaX: Math.round(input.dx * size.ratioX), deltaY: Math.round(input.dy * size.ratioY) });
         } else if (input?.type === "text" && typeof input.text === "string" && input.text.length <= 1024) {
           await page.cdp("Input.insertText", { text: input.text });
         } else if (input?.type === "key" && Object.hasOwn(KEYS, input.key)) {
