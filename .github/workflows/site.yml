@@ -76,25 +76,72 @@ jobs:
           node site/build.mjs
           node -e 'require("node:fs").writeFileSync("_site/release.json", JSON.stringify({sourceSha: process.env.RELEASE_SHA, version: process.env.RELEASE_VERSION}) + "\n")'
 
-      # upload-pages-artifact archives with gtar on macOS; the MBP has only bsdtar.
-      - name: Ensure GNU tar for the Pages artifact
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v gtar >/dev/null; then
-            brew install gnu-tar
-          fi
-          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
-          gtar --version | head -1
-
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
+      # upload-pages-artifact archives with gtar on macOS, which the MBP does
+      # not have (bsdtar only, and installing GNU tar must not mutate the
+      # runner). Pack the same artifact.tar it would produce, with node.
+      - name: Pack the Pages artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const root = "_site";
+            const out = fs.createWriteStream(process.env.RUNNER_TEMP + "/artifact.tar");
+            const write = (buf) => new Promise((res) => out.write(buf, res));
+            const pad = (n) => Buffer.alloc((512 - (n % 512)) % 512);
+            const header = (name, size, type, mode) => {
+              const h = Buffer.alloc(512);
+              h.write(name, 0, 100);
+              h.write(mode.toString(8).padStart(7, "0") + "\0", 100);
+              h.write("0000000\0", 108);
+              h.write("0000000\0", 116);
+              h.write(size.toString(8).padStart(11, "0") + " ", 124);
+              h.write("00000000000 ", 136);
+              h.write("        ", 148);
+              h.write(type, 156);
+              h.write("ustar\0", 257);
+              h.write("00", 263);
+              let sum = 0;
+              for (const b of h) sum += b;
+              h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+              return h;
+            };
+            (async () => {
+              const walk = async (dir, rel) => {
+                for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+                  if (entry.name.startsWith(".")) continue;
+                  const full = path.join(dir, entry.name);
+                  const name = rel ? rel + "/" + entry.name : entry.name;
+                  const stat = fs.statSync(full);
+                  if (stat.isDirectory()) {
+                    await write(header(name + "/", 0, "5", 0o755));
+                    await walk(full, name);
+                  } else if (stat.isFile()) {
+                    const data = fs.readFileSync(full);
+                    await write(header(name, data.length, "0", stat.mode & 0o777));
+                    await write(data);
+                    await write(pad(data.length));
+                  }
+                }
+              };
+              await walk(root, "");
+              await write(Buffer.alloc(1024));
+              out.end();
+            })();
+          '
+          ls -lh "$RUNNER_TEMP/artifact.tar"
+
       - name: Upload website
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-artifact@v4
         with:
-          path: _site
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Deploy GitHub Pages
         id: deployment
