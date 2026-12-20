@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import test from "node:test";
-import { describeFrpcExit, httpShareLabel, parseFolderShareArguments, parseShareArguments, runShare, waitForTunnel, type FrpcProcess, type ShareDeps } from "./run.js";
+import { describeFrpcExit, httpShareLabel, parseFolderShareArguments, parseShareArguments, runShare, waitForTunnel, type FrpcProcess, type ShareDeps, type ShareEnded } from "./run.js";
 import { frpcConfigToml, sandboxProxyUrl, type ShareGrant } from "./frpc-config.js";
 import type { ShareControl, ShareHeartbeat } from "./control.js";
 
@@ -232,4 +232,46 @@ test("arguments: --label and folder --background", () => {
   assert.deepEqual([folder.folder, folder.background, folder.label, folder.folderVisibility, folder.folderDays, folder.json], ["docs", true, "Docs", "team", 3, true]);
   assert.equal(parseFolderShareArguments(["docs"]).background, undefined);
   assert.throws(() => parseFolderShareArguments(["docs", "--label"]), /--label/u);
+});
+
+test("onEnded classifies terminal and transient ends; a supervised transient failure does not revoke the grant", async () => {
+  // frpc login timeout before the proxy registers: transient frpc-exit, and keepGrantOnAbort leaves the grant for the supervisor.
+  const supervised = fixture();
+  const supervisedEnded: ShareEnded[] = [];
+  const supervisedDeps: ShareDeps = {
+    ...supervised.deps,
+    spawnFrpc: () => loggingFrpc(["[W] login to server failed: connection write timeout"], { code: 1 }),
+    onEnded: (ended) => { supervisedEnded.push(ended); },
+  };
+  await assert.rejects(runShare({ port: 3000, grant: grant(), keepGrantOnAbort: true, json: true }, supervisedDeps), /connection write timeout/u);
+  assert.deepEqual(supervisedEnded.map((ended) => ended.reason), ["frpc-exit"]);
+  assert.deepEqual(supervised.calls.revoke, [], "a supervised share's grant survives a transient failure");
+
+  // The same failure in the foreground still revokes, exactly as before.
+  const foreground = fixture();
+  const foregroundEnded: ShareEnded[] = [];
+  await assert.rejects(runShare({ port: 3000 }, {
+    ...foreground.deps,
+    spawnFrpc: () => loggingFrpc(["[W] login to server failed: connection write timeout"], { code: 1 }),
+    onEnded: (ended) => { foregroundEnded.push(ended); },
+  }), /connection write timeout/u);
+  assert.deepEqual(foregroundEnded.map((ended) => ended.reason), ["frpc-exit"]);
+  assert.equal(foreground.calls.revoke.length, 1);
+
+  // Heartbeat ends are terminal and classified; unreachable Frely is transient.
+  for (const [heartbeat, reason] of [
+    [async () => ({ active: false, reason: "expired", remainingBytes: 0, expiresAt: "x" }), "expired"],
+    [async () => ({ active: false, reason: "revoked", remainingBytes: 0, expiresAt: "x" }), "revoked"],
+    [async () => ({ active: false, reason: "quota_exhausted", remainingBytes: 0, expiresAt: "x" }), "quota"],
+  ] as const) {
+    const f = fixture({ heartbeat });
+    const seen: ShareEnded[] = [];
+    assert.equal(await runShare({ port: 3000, grant: grant(), keepGrantOnAbort: true, json: true }, { ...f.deps, onEnded: (ended) => { seen.push(ended); } }), 1);
+    assert.deepEqual(seen.map((ended) => ended.reason), [reason]);
+    assert.deepEqual(f.calls.revoke, [], "a supervised share is never revoked by runShare");
+  }
+  const offline = fixture({ heartbeat: async () => { throw new Error("offline"); } });
+  const offlineSeen: ShareEnded[] = [];
+  assert.equal(await runShare({ port: 3000, grant: grant(), keepGrantOnAbort: true, json: true }, { ...offline.deps, onEnded: (ended) => { offlineSeen.push(ended); } }), 1);
+  assert.deepEqual(offlineSeen.map((ended) => ended.reason), ["unreachable"]);
 });

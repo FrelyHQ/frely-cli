@@ -29,9 +29,23 @@ export interface ShareOptions {
   readonly background?: boolean;
   /** A session already opened (and approved) by `frely service share --background`; `runShare` then uses it instead of asking Frely for one. */
   readonly grant?: ShareGrant;
-  /** The daemon supervising an approved share: an abort (daemon restart, or the record was stopped and revoked elsewhere) disconnects frpc
-   * without revoking the grant, so the share can reconnect after a restart. Foreground shares revoke on Ctrl+C as before. */
+  /** The daemon supervising an approved share: `runShare` never revokes the grant — not on abort (daemon restart, or the record was
+   * stopped and revoked elsewhere), and not when the tunnel fails transiently (frpc login timeout, relay unreachable), so the supervisor
+   * can reconnect the same approved share instead of the share vanishing. The supervisor/stop path owns the grant's lifecycle.
+   * Foreground shares revoke on Ctrl+C and on failure as before. */
   readonly keepGrantOnAbort?: boolean;
+}
+
+/**
+ * Why a share ended. `expired`/`revoked`/`quota` are terminal: Frely has ended the session, so a supervised record is removed.
+ * `unreachable`/`frpc-exit`/`setup-error` are transient: the grant may still be live, so a supervised share keeps its record and
+ * grant and retries with backoff. `stopped` is the caller's abort.
+ */
+export type ShareEndReason = "stopped" | "expired" | "revoked" | "quota" | "unreachable" | "frpc-exit" | "setup-error";
+export interface ShareEnded {
+  readonly reason: ShareEndReason;
+  /** The same words shown to a foreground user (or the thrown error's message). */
+  readonly message: string;
 }
 
 /** `stderr` is frpc's own log tail (stdout and stderr together): frpc logs to stdout, so the reason for an exit is there. `onOutput` hands over each chunk of it. */
@@ -89,6 +103,10 @@ export interface ShareDeps {
   readonly configLifetimeMs?: number;
   /** How long to wait for frpc to reach the relay before the share fails instead of printing a link. */
   readonly readyMs?: number;
+  /** Told once how the share ended (see `ShareEndReason`), including when `runShare` then throws. Foreground behaviour is unchanged. */
+  readonly onEnded?: (ended: ShareEnded) => void;
+  /** Told once frpc has registered its proxy and the link can work, so a supervisor can clear a recorded tunnel error. */
+  readonly onConnected?: () => void;
 }
 
 const VISIBILITY_ERROR = "--visibility must be self (only you), team (your Teams) or link (anyone, no sign-in; works only if the platform allows public shares).";
@@ -187,18 +205,34 @@ export function httpShareLabel(port: number, label?: string): string {
 /** Shares http://127.0.0.1:<port> through Frely's relay until Ctrl+C, the link expires, the allowance is used up or Frely revokes it. Returns the exit code. */
 export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<number> {
   const say = (text: string) => { if (!options.json) deps.write(text); };
+  let endedNotified = false;
+  const notifyEnded = (reason: ShareEndReason, message: string): void => {
+    if (endedNotified) return;
+    endedNotified = true;
+    try { deps.onEnded?.({ reason, message }); } catch { /* a listener never breaks the share */ }
+  };
   let folderServer: FolderServer | undefined;
   let port = options.port;
-  if (options.folder !== undefined) {
-    folderServer = await (deps.startFolderServer ?? startFolderServer)({ root: options.folder });
-    port = folderServer.port;
-  } else if (options.grant === undefined && !(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
+  try {
+    if (options.folder !== undefined) {
+      folderServer = await (deps.startFolderServer ?? startFolderServer)({ root: options.folder });
+      port = folderServer.port;
+    } else if (options.grant === undefined && !(await deps.probe(options.port))) throw new Error(`Nothing is listening on 127.0.0.1:${options.port}. Start your service first.`);
+  } catch (error) {
+    await folderServer?.close().catch(() => undefined);
+    notifyEnded("setup-error", error instanceof Error ? error.message : String(error));
+    throw error;
+  }
   let control: ShareControl, grant: ShareGrant, binary: string;
   try {
     binary = await deps.ensureFrpc();
     control = await deps.control();
     grant = options.grant ?? await control.create({ ...(options.folderDays !== undefined ? { folderDays: options.folderDays } : options.ttlHours !== undefined ? { ttlSeconds: Math.round(options.ttlHours * 3600) } : {}), ...(options.folder !== undefined ? { folderLabel: options.label ?? (basename(folderServer!.root) || "folder"), folderPath: folderServer!.root, ...(options.label !== undefined ? { label: options.label } : {}) } : options.label !== undefined ? { label: httpShareLabel(options.port, options.label) } : {}), ...(options.folderVisibility !== undefined ? (options.folder !== undefined ? { folderVisibility: options.folderVisibility } : { visibility: options.folderVisibility }) : {}) });
-  } catch (error) { await folderServer?.close().catch(() => undefined); throw error; }
+  } catch (error) {
+    await folderServer?.close().catch(() => undefined);
+    notifyEnded("setup-error", error instanceof Error ? error.message : String(error));
+    throw error;
+  }
   interface Tunnel { grant: ShareGrant; gateway: Awaited<ReturnType<typeof startGateway>>; frpc: FrpcProcess; directory: string; configTimer: ReturnType<typeof setTimeout> }
   let current: Tunnel | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
@@ -225,39 +259,57 @@ export async function runShare(options: ShareOptions, deps: ShareDeps): Promise<
     t.frpc.kill();
     await t.gateway.close().catch(() => undefined);
     await rm(t.directory, { recursive: true, force: true }).catch(() => undefined);
-    if (!(options.keepGrantOnAbort && deps.signal.aborted)) await control.revoke(t.grant.id).catch(() => undefined);
+    if (!options.keepGrantOnAbort) await control.revoke(t.grant.id).catch(() => undefined);
   };
   try {
-    current = await openTunnel(grant);
+    try {
+      current = await openTunnel(grant);
+    } catch (error) {
+      notifyEnded("setup-error", error instanceof Error ? error.message : String(error));
+      throw error;
+    }
     const up = await Promise.race([waitForTunnel(current.frpc, deps.readyMs), new Promise<{ ok: true }>((resolve) => { if (deps.signal.aborted) resolve({ ok: true }); else deps.signal.addEventListener("abort", () => resolve({ ok: true }), { once: true }); })]);
-    if (!up.ok) throw new Error(up.reason);
-    if (deps.signal.aborted) return 0;
+    if (!up.ok) {
+      // frpc never registered its proxy (login timeout, refused registration, early exit): transient for a supervised share.
+      notifyEnded("frpc-exit", up.reason);
+      throw new Error(up.reason);
+    }
+    if (deps.signal.aborted) { notifyEnded("stopped", "Stopped."); return 0; }
+    try { deps.onConnected?.(); } catch { /* a listener never breaks the share */ }
     announce(grant, options, deps.write);
-    const stopped = new Promise<string>((resolve) => {
+    const stopped = new Promise<ShareEnded>((resolve) => {
       let failures = 0;
-      const stop = (reason: string) => resolve(reason);
-      deps.signal.addEventListener("abort", () => stop("Stopped."), { once: true });
-      const watch = (t: Tunnel) => { void t.frpc.done.then(({ code, stderr }) => { if (t === current) stop(describeFrpcExit(code, stderr)); }); };
-      expiry = setTimeout(() => stop("The link expired."), Math.max(0, Date.parse(current!.grant.expiresAt) - Date.now()));
+      const stop = (reason: ShareEndReason, message: string) => resolve({ reason, message });
+      deps.signal.addEventListener("abort", () => stop("stopped", "Stopped."), { once: true });
+      const watch = (t: Tunnel) => { void t.frpc.done.then(({ code, stderr }) => { if (t === current) stop("frpc-exit", describeFrpcExit(code, stderr)); }); };
+      expiry = setTimeout(() => stop("expired", "The link expired."), Math.max(0, Date.parse(current!.grant.expiresAt) - Date.now()));
       watch(current!);
       heartbeat = setInterval(() => {
         const id = current!.grant.id;
         void control.heartbeat(id).then((status) => {
           failures = 0;
-          if (!status.active && current!.grant.id === id) stop(describe(status.reason));
-        }, () => { failures += 1; if (failures >= HEARTBEAT_FAILURES) stop("Frely could not be reached."); });
+          if (!status.active && current!.grant.id === id) stop(classifyHeartbeat(status.reason), describe(status.reason));
+        }, () => { failures += 1; if (failures >= HEARTBEAT_FAILURES) stop("unreachable", "Frely could not be reached."); });
       }, deps.heartbeatMs ?? HEARTBEAT_MS);
     });
-    const reason = await stopped;
-    say(`\n${reason}\n`);
-    return reason === "Stopped." ? 0 : 1;
+    const ended = await stopped;
+    notifyEnded(ended.reason, ended.message);
+    say(`\n${ended.message}\n`);
+    return ended.reason === "stopped" ? 0 : 1;
   } finally {
     if (heartbeat) clearInterval(heartbeat);
     if (expiry) clearTimeout(expiry);
     await closeTunnel(current);
     await folderServer?.close().catch(() => undefined);
-    if (!current && !(options.keepGrantOnAbort && deps.signal.aborted)) await control.revoke(grant.id).catch(() => undefined);
+    if (!current && !options.keepGrantOnAbort) await control.revoke(grant.id).catch(() => undefined);
   }
+}
+
+/** A heartbeat saying the session is no longer active is terminal; only its wording differs. */
+function classifyHeartbeat(reason: string | undefined): ShareEndReason {
+  if (reason === "quota_exhausted") return "quota";
+  if (reason === "expired") return "expired";
+  return "revoked";
 }
 
 function describe(reason: string | undefined): string {

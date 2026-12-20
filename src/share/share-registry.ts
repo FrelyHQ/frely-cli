@@ -60,6 +60,8 @@ export function pageShareRow(share: PageShare): ShareListRow {
     visibility: share.grant.folder?.visibility ?? share.grant.share?.visibility ?? share.visibility ?? "self",
     expiresAt: share.grant.folder?.expiresAt ?? share.grant.expiresAt,
     background: true,
+    // The tunnel is not currently connected; the share is still approved and the daemon is retrying, so say why.
+    ...(share.lastError ? { error: share.lastError } : {}),
   };
 }
 
