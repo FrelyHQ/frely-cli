@@ -19,6 +19,8 @@ export const TAKEOVER_QUALITY = 35;
 export const TAKEOVER_SETTINGS_LIMITS = { width: [240, 1280], quality: [10, 80], fps: [1, 10] } as const;
 /** A phone-sized viewport the viewer may ask the tab to show, in CSS pixels. */
 export const TAKEOVER_PHONE_LIMITS = { width: [240, 1024], height: [320, 2048] } as const;
+/** Zoom level in percent of the whole viewport shown; 100 is unzoomed. */
+export const TAKEOVER_ZOOM_LIMITS = [100, 400] as const;
 /** An unchanged picture is repeated this often so the viewer knows it is current; the viewer stops sending taps on a picture older than 12 s. */
 export const TAKEOVER_KEEPALIVE_MS = 10_000;
 const LINE_LIMIT = Math.ceil(DEVICE_RELAY_TAKEOVER_MAX_JPEG_BYTES / 3) * 4 + 256;
@@ -32,7 +34,9 @@ export type TakeoverInput =
   | { type: "key"; key: TakeoverKey }
   | { type: "settings"; width: number; quality: number; fps: number }
   | { type: "viewport"; mode: "phone"; width: number; height: number }
-  | { type: "viewport"; mode: "desktop" };
+  | { type: "viewport"; mode: "desktop" }
+  /** Magnify around a tap point in frame pixels; level 100 is the whole viewport, 400 a quarter of it. Only that region is captured and sent. */
+  | { type: "zoom"; level: number; x: number; y: number };
 
 export interface TakeoverSpace { id: number; name: string; ownership: string; controllable: boolean; title?: string }
 export const CONTROLLABLE_OWNERSHIP = ["user", "agentDelegatedToUser"] as const;
@@ -62,6 +66,9 @@ export function parseTakeoverInput(value: unknown): TakeoverInput | undefined {
     return { type: "viewport", mode: "phone", width: input.width, height: input.height };
   }
   if (input.type === "viewport" && input.mode === "desktop" && keys === "mode,type") return { type: "viewport", mode: "desktop" };
+  if (input.type === "zoom" && keys === "level,type,x,y" && within(input.level, TAKEOVER_ZOOM_LIMITS) && int(input.x, 8192, 0) && int(input.y, 8192, 0)) {
+    return { type: "zoom", level: input.level, x: input.x, y: input.y };
+  }
 }
 
 export function takeoverAvailable(platform = process.platform, path = process.env.PATH ?? ""): boolean {
@@ -101,6 +108,7 @@ let QUALITY = ${JSON.stringify(input.quality ?? TAKEOVER_QUALITY)};
 const KEEPALIVE_MS = ${JSON.stringify(TAKEOVER_KEEPALIVE_MS)};
 const SETTINGS = ${JSON.stringify(TAKEOVER_SETTINGS_LIMITS)};
 const PHONE = ${JSON.stringify(TAKEOVER_PHONE_LIMITS)};
+const ZOOM = ${JSON.stringify(TAKEOVER_ZOOM_LIMITS)};
 const within = (value, [min, max]) => Number.isInteger(value) && value >= min && value <= max;
 const KEYS = {
   Enter: { code: "Enter", vk: 13, text: "\\r" }, Backspace: { code: "Backspace", vk: 8 }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
@@ -170,10 +178,40 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
       const dpr = Number(await page.evaluate(() => window.devicePixelRatio)) || 1;
       const frameWidth = Math.min(MAX_WIDTH, width);
       const frameHeight = Math.round(height * frameWidth / width);
-      return { width, height, clipWidth, clipHeight, dpr, frameWidth, frameHeight, ratioX: clipWidth / frameWidth, ratioY: clipHeight / frameHeight };
+      return { width, height, clipWidth, clipHeight, dpr, scale, frameWidth, frameHeight };
     };
     size = await measure();
     send({ t: "ready", w: size.frameWidth, h: size.frameHeight });
+    // Zoom shows only part of the viewport, captured at the picture width so the region arrives magnified, not upscaled from a small frame.
+    // Taps map through the region of the last frame actually sent and that frame's real JPEG size: the capture scale's
+    // interaction with devicePixelRatio differs across Chrome builds, so assuming the announced size can halve every tap.
+    let zoomLevel = 100, zoomCenter = null, scaleFix = 1;
+    let lastRegion = { x: 0, y: 0, width: size.clipWidth, height: size.clipHeight };
+    let lastPage = { x: 0, y: 0 };
+    let framePx = { w: size.frameWidth, h: size.frameHeight };
+    const jpegSize = (data) => {
+      try {
+        const bin = atob(data.slice(0, 65536));
+        for (let i = 2; i + 9 < bin.length; i++) {
+          if (bin.charCodeAt(i) === 0xff && (bin.charCodeAt(i + 1) === 0xc0 || bin.charCodeAt(i + 1) === 0xc2)) {
+            return { h: (bin.charCodeAt(i + 5) << 8) | bin.charCodeAt(i + 6), w: (bin.charCodeAt(i + 7) << 8) | bin.charCodeAt(i + 8) };
+          }
+        }
+      } catch {}
+      return null;
+    };
+    const mapTap = (x, y) => ({
+      x: Math.round((lastRegion.x - lastPage.x) + x * lastRegion.width / framePx.w),
+      y: Math.round((lastRegion.y - lastPage.y) + y * lastRegion.height / framePx.h),
+    });
+    const clampCenter = () => {
+      if (!zoomCenter) return;
+      const w = size.clipWidth * 100 / zoomLevel, h = size.clipHeight * 100 / zoomLevel;
+      zoomCenter = {
+        x: Math.max(w / 2, Math.min(size.clipWidth - w / 2, zoomCenter.x)),
+        y: Math.max(h / 2, Math.min(size.clipHeight - h / 2, zoomCenter.y)),
+      };
+    };
     let tick = 0, lastInput = Date.now(), lastFrame = "", lastSent = 0;
     while (!stopped) {
       let handled = false, reframe = false;
@@ -181,13 +219,29 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
         const input = queue.shift();
         lastInput = Date.now();
         handled = true;
-        const x = Math.round(Number(input?.x) * size.ratioX), y = Math.round(Number(input?.y) * size.ratioY);
-        if (input?.type === "click" && x >= 0 && y >= 0 && x <= size.clipWidth && y <= size.clipHeight) {
-          await page.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-          await page.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-          await page.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+        if (input?.type === "click" && Number.isInteger(input.x) && Number.isInteger(input.y)) {
+          const at = mapTap(input.x, input.y);
+          if (at.x >= 0 && at.y >= 0 && at.x <= size.clipWidth && at.y <= size.clipHeight) {
+            await page.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+            await page.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount: 1 });
+            await page.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount: 1 });
+          }
+        } else if (input?.type === "zoom" && within(input.level, ZOOM) && Number.isInteger(input.x) && Number.isInteger(input.y)) {
+          zoomCenter = mapTap(input.x, input.y);
+          zoomLevel = input.level;
+          if (zoomLevel <= 100) { zoomLevel = 100; zoomCenter = null; }
+          clampCenter();
+          reframe = true;
+        } else if (input?.type === "scroll" && Number.isInteger(input.dx) && Number.isInteger(input.dy) && zoomLevel > 100 && zoomCenter) {
+          // Dragging while zoomed pans the magnified region instead of scrolling the page.
+          zoomCenter = {
+            x: zoomCenter.x + input.dx * lastRegion.width / framePx.w,
+            y: zoomCenter.y + input.dy * lastRegion.height / framePx.h,
+          };
+          clampCenter();
+          reframe = true;
         } else if (input?.type === "scroll" && Number.isInteger(input.dx) && Number.isInteger(input.dy)) {
-          await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: Math.round(size.clipWidth / 2), y: Math.round(size.clipHeight / 2), deltaX: Math.round(input.dx * size.ratioX), deltaY: Math.round(input.dy * size.ratioY) });
+          await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: Math.round(size.clipWidth / 2), y: Math.round(size.clipHeight / 2), deltaX: Math.round(input.dx * size.clipWidth / framePx.w), deltaY: Math.round(input.dy * size.clipHeight / framePx.h) });
         } else if (input?.type === "text" && typeof input.text === "string" && input.text.length <= 1024) {
           await page.cdp("Input.insertText", { text: input.text });
         } else if (input?.type === "key" && Object.hasOwn(KEYS, input.key)) {
@@ -202,10 +256,12 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
         } else if (input?.type === "viewport" && input.mode === "phone" && within(input.width, PHONE.width) && within(input.height, PHONE.height)) {
           // Only the viewport size changes; the tab keeps its own user agent. A failed override leaves the view as it was.
           emulated = true;
+          zoomLevel = 100; zoomCenter = null;
           try { await page.cdp("Emulation.setDeviceMetricsOverride", { width: input.width, height: input.height, deviceScaleFactor: 0, mobile: true }); } catch {}
           reframe = true;
         } else if (input?.type === "viewport" && input.mode === "desktop") {
           try { await page.cdp("Emulation.clearDeviceMetricsOverride", {}); emulated = false; } catch {}
+          zoomLevel = 100; zoomCenter = null;
           reframe = true;
         }
       }
@@ -223,12 +279,31 @@ if (ownership !== "user" && ownership !== "agentDelegatedToUser") {
       // While the page is still scrolling the picture would be torn, so that frame is skipped and the settled one is sent.
       const scrollAt = async () => { const m = await page.cdp("Page.getLayoutMetrics", {}); const v = m.cssVisualViewport ?? m.visualViewport; return { x: Number(v.pageX) || 0, y: Number(v.pageY) || 0 }; };
       const at = await scrollAt();
+      clampCenter();
+      const region = zoomLevel > 100 && zoomCenter
+        ? { x: at.x + zoomCenter.x - size.clipWidth * 50 / zoomLevel, y: at.y + zoomCenter.y - size.clipHeight * 50 / zoomLevel, width: size.clipWidth * 100 / zoomLevel, height: size.clipHeight * 100 / zoomLevel }
+        : { x: at.x, y: at.y, width: size.clipWidth, height: size.clipHeight };
+      // A zoomed region is sent at up to the chosen picture width, so its pixels are the region's own, not a crop of a small frame.
+      const targetWidth = zoomLevel > 100 ? Math.min(MAX_WIDTH, Math.max(size.frameWidth, Math.round(region.width * size.scale * size.dpr))) : size.frameWidth;
       let shot = await page.cdp("Page.captureScreenshot", {
         format: "jpeg", quality: QUALITY, captureBeyondViewport: false,
-        clip: { x: at.x, y: at.y, width: size.clipWidth, height: size.clipHeight, scale: size.frameWidth / size.clipWidth / size.dpr },
+        clip: { x: region.x, y: region.y, width: region.width, height: region.height, scale: targetWidth / region.width / size.dpr * scaleFix },
       });
       const after = await scrollAt();
       if (after.x !== at.x || after.y !== at.y) shot = null;
+      if (shot && typeof shot.data === "string") {
+        lastRegion = region;
+        lastPage = at;
+        const actual = jpegSize(shot.data);
+        if (actual && actual.w > 0 && actual.h > 0) {
+          framePx = actual;
+          // Correct the capture scale toward the target width whatever this Chrome does with devicePixelRatio.
+          if (Math.abs(actual.w - targetWidth) > Math.max(2, targetWidth * 0.02)) {
+            scaleFix = Math.max(0.25, Math.min(4, scaleFix * targetWidth / actual.w));
+            lastFrame = "";
+          }
+        }
+      }
       const same = shot && shot.data === lastFrame;
       // An unchanged picture is not sent again, except as a keepalive every KEEPALIVE_MS so the viewer knows it is still current.
       if (shot && typeof shot.data === "string" && (!same || Date.now() - lastSent >= KEEPALIVE_MS)) { send({ t: "frame", data: shot.data }); lastFrame = shot.data; lastSent = Date.now(); }
