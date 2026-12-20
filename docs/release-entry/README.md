@@ -12,7 +12,7 @@
 | Network frely-mcp 包 | `./scripts/release-mcp` | Actions | `mcp/vX.Y.Z` |
 | Swarm | `./scripts/release` | 开发机 | `deploy/frely-swarm/vX.Y.Z` |
 | CLI npm、二进制及安装器 | `gh workflow run release-cut.yml -f version=X.Y.Z` | Actions（workflow_dispatch 建 tag 后 dispatch publish.yml；重试 `gh workflow run publish.yml --ref vX.Y.Z`） | `vX.Y.Z` |
-| CLI Landing | `./scripts/release-landing` | Actions / GitHub Pages | `landing/vX.Y.Z` |
+| CLI Landing | 合并 main（site/**、install/start 脚本）自动触发 site.yml；应急 `gh workflow run site.yml` | Actions / GitHub Pages | `landing/vX.Y.Z`（仅重试旧 tag） |
 
 Frely 服务包含 cliproxy-egress、cliproxy-control、gateway-srv、web、admin、db-ops 六个自有镜像，
 按现有 manifest 作为一组发布。CPA 是外部依赖，不在本仓库构建。
@@ -21,7 +21,7 @@ Network 的 apps/site 当前随服务 Docker 镜像构建与部署，尚无独�
 Explorer 与开发示例也没有生产发布目标。它们不能被计为已经具备独立部署能力的 Landing。
 
 以上为跨仓库发布单元概览；本仓库仅包含 CLI 与 CLI Landing。
-本仓库通过 `node scripts/release-entry.mjs --validate-tag` 校验发布身份。CLI 没有本地手动发版入口：手动发版走 release-cut.yml workflow_dispatch，本机全量发布（release-package-local）仅作应急；Landing 实际发布仍由 Actions 完成。
+本仓库通过 `node scripts/release-entry.mjs --validate-tag` 校验发布身份。CLI 没有本地手动发版入口：手动发版走 release-cut.yml workflow_dispatch，本机全量发布（release-package-local）仅作应急；Landing 持续部署：合并 main 自动由 site.yml 发布，应急 dispatch 走同一管线。
 
 ## 从命令发版
 
@@ -38,11 +38,10 @@ gh workflow run publish.yml --ref v1.2.3   # 已有 tag 重试发布
 ./scripts/release --executor actions --version 1.2.3
 ```
 
-独立 Landing：
+CLI Landing 持续部署，无需命令：合并 main 自动发布；应急重发：
 
 ```bash
-./scripts/release-landing --dry-run
-./scripts/release-landing --version 1.2.3
+gh workflow run site.yml
 ```
 
 Frely Landing 保留开发机备用执行：

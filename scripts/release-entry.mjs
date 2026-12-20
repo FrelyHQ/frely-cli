@@ -56,21 +56,21 @@ export function landingReminder(gitRun = git) {
     if (!tags.length) return null;
     const changed = gitRun("diff", "--name-only", tags[0], "HEAD", "--", ...INSTALL_SCRIPTS).split("\n").filter(Boolean);
     if (!changed.length) return null;
-    return `Reminder: ${changed.join(", ")} changed since ${tags[0]}. These scripts are served by the landing site, so users only get the change after ./scripts/release-landing (a landing/v* tag).`;
+    return `Reminder: ${changed.join(", ")} changed since ${tags[0]}. These scripts are served by the landing site; merging to main deploys them via site.yml CD.`;
   } catch { return null; }
 }
 
 function help(entryArtifact) {
   const isDefault = entryArtifact === catalog.defaultArtifact;
   // The CLI has no local manual entry: manual releases dispatch release-cut.yml, which tags and runs publish.yml.
-  const command = isDefault ? "gh workflow run release-cut.yml [-f version=<semver>]" : "./scripts/release-" + entryArtifact + " [--executor local|actions] [--version <semver>] [--dry-run] [--detach]";
+  const command = isDefault ? "gh workflow run release-cut.yml [-f version=<semver>]" : "gh workflow run site.yml  # redeploy landing from main (CD)";
   console.log("Usage: " + command);
   if (isDefault) console.log("       gh workflow run publish.yml --ref v<semver>   # retry publishing an existing tag");
   console.log("       node scripts/release-entry.mjs --list");
   console.log("       node scripts/release-entry.mjs --validate-tag <tag>");
   console.log("Command\tDefault executor\tActions tag\tContents");
-  for (const item of catalog.artifacts) console.log([item.id === catalog.defaultArtifact ? "gh workflow run release-cut.yml" : "./scripts/release-" + item.id, item.defaultExecutor, item.tagPrefix + "X.Y.Z", item.description].join("\t"));
-  console.log("Manual CLI releases run through release-cut.yml workflow_dispatch (package.json on main must already carry the version); Landing submits tags to Actions via ./scripts/release-landing.");
+  for (const item of catalog.artifacts) console.log([item.id === catalog.defaultArtifact ? "gh workflow run release-cut.yml" : "site.yml (CD from main)", item.defaultExecutor, item.tagPrefix + "X.Y.Z", item.description].join("\t"));
+  console.log("Manual CLI releases run through release-cut.yml workflow_dispatch (package.json on main must already carry the version); Landing deploys continuously from main via site.yml (dispatch site.yml to redeploy).");
 }
 // Runs this command again in its own session with output in a log file and returns at once. A release started from a
 // remote tool (FrelyMCP) otherwise dies when that tool disconnects, for example when a Frely release restarts the Device Relay.

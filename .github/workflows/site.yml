@@ -1,13 +1,25 @@
 name: Deploy CLI landing
 
+# Continuous deployment: merging site or installer changes to main deploys cli.frely.cloud.
+# Tag pushes keep working for landing/v* retries (path filters are not evaluated for tag pushes);
+# workflow_dispatch without a tag redeploys main HEAD through the same pipeline (emergency path).
 on:
   push:
+    branches: [main]
     tags: ['landing/v*']
+    paths:
+      - 'site/**'
+      - 'install.sh'
+      - 'install.ps1'
+      - 'start.sh'
+      - 'start.ps1'
+      - '.github/workflows/site.yml'
+      - 'scripts/verify-site-release.mjs'
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing annotated landing/v tag to retry
-        required: true
+        description: Existing annotated landing/v tag to retry (empty = deploy main HEAD)
+        required: false
         type: string
 
 permissions:
@@ -42,8 +54,15 @@ jobs:
       - name: Validate tag and source
         id: identity
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: node scripts/release-entry.mjs --validate-tag "$RELEASE_TAG"
+          RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            node scripts/release-entry.mjs --validate-tag "$RELEASE_TAG"
+          else
+            # CD from main: the checked-out commit is the release identity.
+            echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "version=main-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Prepare static website
         env:
