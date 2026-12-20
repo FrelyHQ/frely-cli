@@ -44,8 +44,9 @@ repository, never here. Answers use paragraphs, lists, fenced code, `code`, **bo
 renderer is `docs-source.mjs`.
 
 `docs.pin.json` holds the docs repository and the full commit SHA to build from. The build fetches
-that commit into `.docs/` (ignored by Git; it needs `git` and network access). To pick up a docs
-change, merge it in the docs repository, then set `sha` to the merged commit. Set `DOCS_DIR=/path/to/docs`
+that commit into `.docs/` (ignored by Git; it needs `git` and network access). The pin moves by
+itself: `.github/workflows/docs-pin-sync.yml` fast-forwards it to docs `main` every 15 minutes
+and dispatches the site deploy, so merging a docs change is enough. Set `DOCS_DIR=/path/to/docs`
 to read a local checkout without fetching. The tests read `site/test-docs/`, a small fixture, and never
 fetch.
 

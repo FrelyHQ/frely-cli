@@ -20,14 +20,14 @@ When a command, flag, output field or an operation the CLI calls changes, update
 | `skills/frely-cli/SKILL.md` | the Skill that teaches agents the CLI; commands, triggers and flows | CLI release (installed by `frely`) |
 | `README.md`, `README.zh-CN.md` | command examples | merge to main |
 | `site/commands.json` and `site/locales/*.json` | the command strings shown on the CLI site (`{{command.name}}`) | landing tag |
-| `FrelyHQ/docs` repository, `en/cli/<slug>.md` (and the other languages) | the CLI help pages rendered at `https://cli.frely.cloud/docs/help/<slug>/` | docs commit, then `site/docs.pin.json` points at it, then a landing tag |
+| `FrelyHQ/docs` repository, `en/cli/<slug>.md` (and the other languages) | the CLI help pages rendered at `https://cli.frely.cloud/docs/help/<slug>/` | docs commit; `docs-pin-sync.yml` bumps `site/docs.pin.json` and dispatches the site deploy automatically |
 | `FrelyHQ/docs`, `en/guides/` and `en/faq/` | client guides and FAQ that quote commands | same as above |
 | friday-relay `apps/landing/src/content/` (`install-prompt.ts`, `client-guides.ts`) | install prompts and guides on `frely.cloud` that quote commands | friday-relay release |
 | friday-relay MCP tool descriptions and `list_devices` text | tool names and arguments the CLI exposes | friday-relay release |
 
 Rules of thumb:
 
-- The CLI site shows the docs commit named in `site/docs.pin.json`, not the docs `main`. Changing the docs repository alone changes nothing there; bump the pin and deploy a landing tag.
+- The CLI site builds from the docs commit named in `site/docs.pin.json`. `.github/workflows/docs-pin-sync.yml` fast-forwards the pin to docs `main` every 15 minutes (only to commits whose docs check passed) and dispatches the site deploy, so merging a docs change is enough; dispatch that workflow manually to sync immediately.
 - Only English is written by hand; translations are filled in later (the other languages fall back to English).
 - A breaking command change also needs an older-client plan: devices already installed keep the old command until they update.
 

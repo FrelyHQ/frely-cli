@@ -1,0 +1,121 @@
+name: Sync docs pin
+
+# Docs auto-sync: after FrelyHQ/docs merges to main, this workflow
+# fast-forwards site/docs.pin.json to the docs main head on a schedule
+# (the pin stays; builds still fetch exactly the pinned commit), commits
+# the bump to main, then dispatches site.yml to deploy cli.frely.cloud.
+# No cross-repo token: docs is public (read-only ls-remote + check-runs)
+# and writing this repo's main uses the built-in GITHUB_TOKEN.
+# A GITHUB_TOKEN push does not trigger push workflows, so the deploy is
+# dispatched explicitly (workflow_dispatch is the exception GITHUB_TOKEN
+# may trigger). Contract: the CD site.yml must accept workflow_dispatch
+# with no required inputs and deploy main HEAD; until that lands site.yml
+# still requires a tag input, so the dispatch step skips with a warning
+# and the bumped pin ships with the next site deploy.
+# No loops: this workflow has no push trigger, and an up-to-date pin is
+# a no-op with no commit. Instant trigger (optional): a fine-grained PAT
+# in the docs repo scoped to contents:write on friday-relay + frely-cli
+# could send repository_dispatch type=docs-updated (optional
+# client_payload.sha) on docs push; without it the 15-minute schedule
+# is the trigger. Disable this workflow to stop syncing.
+
+on:
+  schedule:
+    - cron: '3,18,33,48 * * * *'
+  workflow_dispatch:
+    inputs:
+      docs_sha:
+        description: Docs commit to pin (default docs main HEAD)
+        required: false
+        type: string
+      dry_run:
+        description: Only report what would change
+        required: false
+        type: boolean
+        default: false
+      deploy:
+        description: Dispatch the site deploy even if the pin does not change
+        required: false
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [docs-updated]
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: docs-pin-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Test the sync logic
+        run: node --test .github/scripts/docs-pin-sync.test.mjs
+      - name: Bump the pin if docs main moved
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCS_TARGET_SHA: ${{ inputs.docs_sha || github.event.client_payload.sha || '' }}
+        run: |
+          set -euo pipefail
+          args=(--pin site/docs.pin.json)
+          if [ "${{ inputs.dry_run }}" = "true" ]; then args+=(--dry-run); fi
+          node .github/scripts/docs-pin-sync.mjs "${args[@]}"
+      - name: Commit and push the bump
+        id: push
+        if: steps.sync.outputs.changed == 'true' && inputs.dry_run != true
+        env:
+          OLD_SHA: ${{ steps.sync.outputs.old_sha }}
+          NEW_SHA: ${{ steps.sync.outputs.new_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/docs.pin.json
+          git commit -m "docs(site): bump docs pin to ${NEW_SHA:0:12}" \
+            -m "FrelyHQ/docs ${OLD_SHA} -> ${NEW_SHA}, synced by docs-pin-sync." \
+            -m "https://github.com/FrelyHQ/docs/compare/${OLD_SHA}...${NEW_SHA}"
+          for attempt in 1 2 3; do
+            echo "push attempt $attempt"
+            if git push origin HEAD:main; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git fetch origin main
+            remote_pin="$(git show origin/main:site/docs.pin.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).sha))')"
+            if [ "$remote_pin" != "$OLD_SHA" ]; then
+              echo "main already carries docs pin ${remote_pin}; another bump won, nothing to push." >> "$GITHUB_STEP_SUMMARY"
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git rebase origin/main
+          done
+          echo "push kept failing after rebases" >&2
+          exit 1
+      - name: Dispatch the site deploy
+        if: >-
+          inputs.dry_run != true &&
+          (steps.push.outputs.pushed == 'true' || inputs.deploy == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(node .github/scripts/docs-pin-sync.mjs --print-deploy-dispatchable .github/workflows/site.yml)" = "true" ]; then
+            gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref main
+            echo "Dispatched site.yml on main." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::site.yml still requires a tag input (site CD not merged yet); pin bumped, deploy skipped until CD lands or the next site deploy."
+            echo "Deploy skipped: site.yml requires a tag input (CD not merged yet)." >> "$GITHUB_STEP_SUMMARY"
+          fi
