@@ -28,6 +28,7 @@ import type { PortShareHub } from "../share/port-share.js";
 import { PORT_SHARE_TOOL } from "../share/port-target.js";
 import { BROWSER_TAKEOVER_TOOL, type BrowserTakeoverHub } from "../device/browser-takeover-hub.js";
 import { DESKTOP_TAKEOVER_TOOL, type DesktopTakeoverHub } from "../device/desktop-takeover-hub.js";
+import { DEVICE_ADMIN_TOOL, type DeviceAdminHub } from "../device/device-admin.js";
 import { customWritePath, pathGrantsFromMeta } from "./sandbox.js";
 import { networkAllowFromMeta, webFetch } from "./web-fetch.js";
 import { TRANSFER_TOOLS, transferAllowedFromMeta, transferCheck, transferDownload, transferPrepare, transferUpload, type TransferTarget } from "./transfer.js";
@@ -60,6 +61,8 @@ export interface McpRuntimeOptions {
   browserTakeover?: BrowserTakeoverHub;
   /** The relay-made `desktop_takeover` tool: the owner drives one screen of this Mac from the Frely web page. Never listed. */
   desktopTakeover?: DesktopTakeoverHub;
+  /** The relay-made `device_admin` tool (upgrade/doctor for this computer), behind the relay's owner-channel stamp. Never listed. */
+  deviceAdmin?: DeviceAdminHub;
   /**
    * Managed service only. Called when a client runs exactly `frely self update`: the service upgrades itself (outside the command sandbox, release signature required,
    * idle-only) and switches over without anyone logging in. Resolves true when it took the request; false runs the command as usual.
@@ -190,8 +193,9 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
     let complete: (() => void) | undefined;
     const active = new Promise<void>((resolve) => { complete = resolve; });
     activeCalls.add(active);
-    const finish = options.maintenance?.track();
     const name = request.params.name;
+    // device_admin starts the upgrade that waits for this gate to go idle; counting the call itself would make it always busy.
+    const finish = name === DEVICE_ADMIN_TOOL ? undefined : options.maintenance?.track();
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
     let vault: VaultEnv | undefined;
     try {
@@ -223,6 +227,12 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         const models = args.models === undefined ? undefined : arrayArg(args, "models", 1, 256).map((model) => { if (typeof model !== "string") throw new Error("models must be strings."); return model.trim(); }).filter(Boolean);
         const providerName = optionalTextArg(args, "name");
         return { content: [{ type: "text" as const, text: JSON.stringify(await options.localModels.share({ url, origin: "agent", ...(models?.length ? { models } : {}), ...(providerName ? { name: providerName.slice(0, 128) } : {}) }, signal)) }] };
+      }
+      if (name === DEVICE_ADMIN_TOOL) {
+        // Relay-made, never listed. Every call carries the relay's owner-channel stamp bound to the action; the hub checks it,
+        // so an agent naming this tool directly is refused. No workspace: doctor/upgrade must work even if the registry is broken.
+        if (!options.deviceAdmin) throw new Error("Device administration is not available on this connection.");
+        return { content: [{ type: "text" as const, text: JSON.stringify(await options.deviceAdmin.handle(args, request.params._meta, AbortSignal.any([lifecycle.signal, extra.signal]))) }] };
       }
       // `frely link workspace add|remove` edits the registry while this runtime keeps running; pick the change up per call.
       const primaryRoot = await syncWorkspaces(workspaces, launchRoot);

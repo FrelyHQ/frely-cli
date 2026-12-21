@@ -3,7 +3,8 @@ import { syncRequiredSkills } from "../skill/required-sync.js";
 import { callCloudRead } from "../cloud.js";
 import { remoteLocked } from "../remote-lock.js";
 import { watchServiceInstallation } from "../update/service-refresh.js";
-import { removeLegacyAutoUpdate, restartWindowsService, startSelfUpgrade, Upgrader } from "../update/upgrade.js";
+import { removeLegacyAutoUpdate, restartWindowsService, startSelfUpgrade, upgradeStatus, Upgrader } from "../update/upgrade.js";
+import { createDeviceAdminHub, isDeviceAdminToolCall } from "./device-admin.js";
 import { applyPendingUpdate } from "../update/windows-pending.js";
 import { inspectInstallation } from "../update/installation.js";
 import { MaintenanceGate, serveMaintenance } from "../update/maintenance.js";
@@ -235,6 +236,22 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
     if (installation && await applyPendingUpdate(installation).catch(() => null)) { restartWindowsService(installation); options.restartForUpdate(); }
   }
   activeUpgrader = maintenance && options.restartForUpdate ? new Upgrader({ gate: maintenance, restart: options.restartForUpdate, log }) : undefined;
+  // The relay-made `device_admin` tool (capability deviceAdmin:1): the relay's `device` tool stamps its authorized
+  // upgrade/doctor calls for this device; the hub refuses anything else. Upgrade runs the same signed, idle-only
+  // upgrader as the web console, in-process, so no shell or maintenance socket is involved.
+  const deviceAdmin = createDeviceAdminHub({
+    deviceId: device.deviceId,
+    upgrade: async () => {
+      if (!activeUpgrader || !maintenance) return { outcome: "unsupported_service" as const };
+      // Answer busy without a release lookup while other work runs; the hub waits and retries.
+      if (!maintenance.idle) return { outcome: "busy" as const };
+      const outcome = await activeUpgrader.runOnce();
+      const status = upgradeStatus();
+      return { outcome, ...(status.target ? { target: status.target } : {}), ...(status.command ? { command: status.command } : {}) };
+    },
+    doctor: async () => (await import("../diagnostics.js")).doctor(),
+    lastUpgrade: () => upgradeStatus(),
+  });
   // Watch the current installation from the existing runtime, without an updater daemon.
   const closeRefresh = maintenance && options.restartForUpdate
     ? watchServiceInstallation({ gate: maintenance, signal: options.signal, restart: options.restartForUpdate, log, onEnabled: () => reporter.report({ type: "upgrade_watch", enabled: true }) })
@@ -314,6 +331,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
                 ...(options.portShare ? { portShare: options.portShare } : {}),
                 ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
                 ...(options.desktopTakeover ? { desktopTakeover: options.desktopTakeover } : {}),
+                deviceAdmin,
                 ...(activeUpgrader ? { requestUpgrade: () => startSelfUpgrade(activeUpgrader!) } : {}),
               });
               const activeSession = session;
@@ -887,7 +905,11 @@ async function handleFrame(
   if (inflight.has(envelope.id)) { diagnostic(log, "relay.request_rejected", { requestId: envelope.id }, new Error("Duplicate Device Relay request id.")); send(socket, errorResponse(envelope.id, "duplicate_request", "Duplicate Device Relay request id."), log); return; }
   if (inflight.size >= DEVICE_RELAY_DEFAULT_MAX_INFLIGHT) { diagnostic(log, "relay.request_rejected", { requestId: envelope.id }); send(socket, errorResponse(envelope.id, "inflight_limit", "Device Relay request window is full."), log); return; }
   let release: (() => void) | undefined;
-  try { release = maintenance?.enter(); }
+  // device_admin is left out of the gate: its upgrade waits for the gate to go idle, so counting the call itself would
+  // make it always busy, and its doctor stays readable while an update pauses admission. The hub's owner-stamp check
+  // is what keeps an agent from using the exemption.
+  const gateExempt = envelope.method === "mcp" && isDeviceAdminToolCall(envelope.payload);
+  try { release = gateExempt ? undefined : maintenance?.enter(); }
   catch { send(socket, errorResponse(envelope.id, "upgrade_in_progress", "Frely is preparing an update. Retry after it completes."), log); return; }
   const controller = new AbortController();
   inflight.set(envelope.id, { request: envelope, controller, socket });
