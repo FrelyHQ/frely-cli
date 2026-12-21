@@ -42,9 +42,14 @@ export const CONTROLLER_USAGE = `Control your Frely devices from this computer.
   frely device ls [<device>:<path>]                     List a folder (no argument: the workspace roots)
   frely device grep <device>:<path> <text> [--regex] [--case] [--max <n>]
   frely device edit <device>:<path> (--from <local file> | --patch <json file>) [--overwrite]
-  frely device permission request <device> --resource <name> --reason <text> --command <text> [--cwd <dir>] [--mode once|window|authorization]
-  frely device permission confirm <code> [A|B|C]        Finish an approval by authenticator or emailed code
+  frely device permission request <device> --resource <name> --reason <text> [--command <text>] [--cwd <dir>] [--mode once|lease|window|week|authorization|permanent]
+  frely device permission confirm <code> [A|B|C|D|E|F]  Finish an approval by authenticator or emailed code
   frely device permission wait <short code> [--then '<command>'] [--timeout <s>]
+    Durations (default is the narrowest): once = this command only (default with --command); lease = 15 minutes (default without a command);
+    window = 12 hours; week = 7 days; long-term = authorization (until the device authorization ends; Cloud up to 1 year)
+    or permanent (a narrow folder only; a strong factor — passkey or authenticator — is required, never an emailed code).
+    High-risk resources are capped at 12 hours by the server; the output names the actual mode when it caps or refuses a request.
+    Confirm choices: A once, E lease (15 minutes), B window (12 hours), F week (7 days), C authorization (long-term), D permanent (long-term, narrow folder only).
   frely file put <local file | device:path>... [--json]  Share one file or 2–20 files as one link; prints the link first
   frely file drop [<file>] [--shell sh|powershell]   Get a one-time command for a machine without Frely to upload a file to you (valid 30 minutes)
   frely file get <id> [<local path> | <device>:<path>] [--overwrite]   Fetch a shared file to this computer or a device
@@ -557,31 +562,114 @@ async function callCommand(args: string[], io: Output): Promise<number> {
   return toolCall(io, parsed, name, arguments_);
 }
 
+/**
+ * The four authorization durations, plus `once` for a named command. Long-term has two spellings by resource:
+ * `authorization` for ordinary resources (until the device authorization ends; Cloud up to 1 year) and
+ * `permanent` for a narrow folder only, which needs a strong factor. The server enforces the high-risk
+ * cap (12 hours); this CLI only suggests a mode and reports the actual mode the server answers with.
+ */
+export const PERMISSION_MODES = ["once", "lease", "window", "week", "authorization", "permanent"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+export const PERMISSION_MODE_LABELS: Readonly<Record<PermissionMode, string>> = {
+  once: "this command only",
+  lease: "15 minutes",
+  window: "12 hours",
+  week: "7 days",
+  authorization: "long-term, until the device authorization ends (Cloud up to 1 year)",
+  permanent: "long-term permanent, a narrow folder only; a strong factor (passkey or authenticator) is required, never an emailed code",
+};
+/** The letters an owner answers with, as the server maps them (A–E existing, F for the 7-day tier). */
+export const PERMISSION_CHOICES = { A: "once", B: "window", C: "authorization", D: "permanent", E: "lease", F: "week" } as const satisfies Readonly<Record<string, PermissionMode>>;
+export type PermissionChoice = keyof typeof PERMISSION_CHOICES;
+
+/** A `path:` folder narrow enough for `permanent`: not `~`, not the root or a top-level folder, not a home directory itself. */
+export function isNarrowFolderResource(resource: string): boolean {
+  if (!resource.startsWith("path:")) return false;
+  const raw = resource.slice("path:".length).replaceAll("\\", "/");
+  const segments = raw.replace(/^[A-Za-z]:(?=\/)/u, "").split("/").filter((segment) => segment !== "" && segment !== ".");
+  if (raw.startsWith("~")) return segments.length > 1;
+  const homeParent = ["users", "home"].includes(segments[0]?.toLowerCase() ?? "");
+  return segments.length > 1 && !(homeParent && segments.length === 2);
+}
+
+/**
+ * The mode a request suggests: the narrowest by default (`once` when a command is named, else the
+ * 15-minute `lease`). Long-term maps by resource without ever widening: `permanent` on anything but a
+ * narrow folder becomes `authorization`, and the note names the actual mode.
+ */
+export function resolvePermissionMode(requested: string | undefined, resource: string, command: string | undefined): { mode: PermissionMode; note?: string } {
+  if (requested === undefined) {
+    return command
+      ? { mode: "once", note: "Defaulted to the narrowest mode, once, because --command names one command." }
+      : { mode: "lease", note: "Defaulted to the narrowest mode, lease (15 minutes), because no --command was named." };
+  }
+  if (!(PERMISSION_MODES as readonly string[]).includes(requested)) {
+    throw new ControllerError(`--mode must be ${PERMISSION_MODES.join(", ")}. Durations: lease 15 minutes, window 12 hours, week 7 days, authorization/permanent long-term.`, EXIT.cli);
+  }
+  const mode = requested as PermissionMode;
+  if (mode === "once" && !command) throw new ControllerError("--mode once needs --command <text> naming the one command; without a command use --mode lease (15 minutes).", EXIT.cli);
+  if (mode === "permanent" && !isNarrowFolderResource(resource)) {
+    return { mode: "authorization", note: `Long-term for ${resource} maps to authorization, not permanent: permanent is only for a narrow folder (path:<folder>) and needs a strong factor. Actual mode: authorization.` };
+  }
+  if (mode === "permanent") return { mode, note: "Permanent is long-term for this narrow folder only and needs a strong factor (passkey or authenticator); an emailed code cannot grant it." };
+  return { mode };
+}
+
+/** What to tell the caller about the duration after the server answers: the actual mode, and a cap or refusal in plain words. */
+function permissionModeNote(mode: PermissionMode, resolvedNote: string | undefined, result: ToolResult): string {
+  const data = resultData(result);
+  const actual = [data?.mode, data?.actualMode, data?.grantedMode, data?.suggestedMode, data?.cappedTo, data?.maxMode]
+    .find((value): value is PermissionMode => typeof value === "string" && (PERMISSION_MODES as readonly string[]).includes(value));
+  const lines: string[] = [];
+  if (resolvedNote) lines.push(resolvedNote);
+  if (result.isError === true) {
+    lines.push(`The server refused this request, so no duration was granted (requested mode: ${mode} — ${PERMISSION_MODE_LABELS[mode]}). High-risk resources are capped at 12 hours (window); if the refusal above is that cap, ask again with --mode window or narrower.`);
+  } else if (actual !== undefined && actual !== mode) {
+    lines.push(`The server capped the duration: requested ${mode} (${PERMISSION_MODE_LABELS[mode]}), actual mode ${actual} (${PERMISSION_MODE_LABELS[actual]}). High-risk resources are capped at 12 hours (window).`);
+  } else {
+    lines.push(`Duration mode: ${actual ?? mode} (${PERMISSION_MODE_LABELS[actual ?? mode]}), as suggested to the owner; the owner can choose a narrower one.`);
+  }
+  if (data?.capped === true && actual === undefined) lines.push("The server reports this duration was capped (high-risk resources are capped at 12 hours).");
+  return lines.join("\n");
+}
+
 async function permissionCommand(args: string[], io: Output): Promise<number> {
   const [action, ...rest] = args;
   if (action === "request") {
     const parsed = parseArgs(rest, { flags: [...COMMON_FLAGS, "--no-wait"], values: [...COMMON_VALUES, "--resource", "--reason", "--command", "--cwd", "--mode"] });
     const [device] = parsed.positionals;
     const resource = parsed.values.get("--resource"), reason = parsed.values.get("--reason"), command = parsed.values.get("--command");
-    if (!device || parsed.positionals.length !== 1 || !resource || !reason || !command) throw new ControllerError("Usage: frely device permission request <device> --resource <name> --reason <text> --command <text> [--cwd <dir>] [--mode once|window|authorization]", EXIT.cli);
-    const mode = parsed.values.get("--mode");
-    if (mode !== undefined && !["once", "window", "authorization"].includes(mode)) throw new ControllerError("--mode must be once, window or authorization.", EXIT.cli);
+    if (!device || parsed.positionals.length !== 1 || !resource || !reason) throw new ControllerError("Usage: frely device permission request <device> --resource <name> --reason <text> [--command <text>] [--cwd <dir>] [--mode once|lease|window|week|authorization|permanent]", EXIT.cli);
+    const { mode, note } = resolvePermissionMode(parsed.values.get("--mode"), resource, command);
     return withController(io, async (controller) => {
-      const result = await controller.call("request_permission", { device, resource, reason, command, ...(parsed.values.has("--cwd") ? { cwd: parsed.values.get("--cwd") } : {}), ...(mode ? { mode } : {}) });
+      const result = await controller.call("request_permission", { device, resource, reason, ...(command ? { command } : {}), ...(parsed.values.has("--cwd") ? { cwd: parsed.values.get("--cwd") } : {}), mode });
       const outcome = outcomeOf(result);
+      const modeNote = permissionModeNote(mode, note, result);
+      const shownOutcome: Outcome = { ...outcome, note: outcome.note ? `${modeNote}\n${outcome.note}` : modeNote };
       // A person at a terminal waits here for the approval; a script or an AI gets the link and the wait command, and the exit code 3.
       const code = resultData(result)?.shortCode;
-      if (outcome.exitCode !== EXIT.approval || typeof code !== "string" || !isInteractive() || parsed.flags.has("--no-wait") || parsed.flags.has("--json")) return emit(shownOf(result), outcome, parsed, io);
+      if (outcome.exitCode !== EXIT.approval || typeof code !== "string" || !isInteractive() || parsed.flags.has("--no-wait") || parsed.flags.has("--json")) return emit(shownOf(result), shownOutcome, parsed, io);
       io.out(resultText(result) + "\n");
-      io.err("Waiting for the owner to decide…\n");
+      io.err(modeNote + "\nWaiting for the owner to decide…\n");
       return waitForPermission(controller, { code }, 2 * 3_600_000, io);
     });
   }
   if (action === "confirm") {
     const parsed = parseArgs(rest, { flags: COMMON_FLAGS, values: COMMON_VALUES });
-    const [code, choice] = parsed.positionals;
-    if (!code || parsed.positionals.length > 2 || (choice !== undefined && !/^[ABC]$/u.test(choice))) throw new ControllerError("Usage: frely device permission confirm <code> [A|B|C]", EXIT.cli);
-    return toolCall(io, parsed, "confirm_permission", { code, ...(choice ? { choice } : {}) });
+    const [code, rawChoice] = parsed.positionals;
+    const choice = rawChoice?.toUpperCase();
+    if (!code || parsed.positionals.length > 2 || (choice !== undefined && !(choice in PERMISSION_CHOICES))) {
+      throw new ControllerError("Usage: frely device permission confirm <code> [A|B|C|D|E|F]  (A once, E lease 15 minutes, B window 12 hours, F week 7 days, C authorization long-term, D permanent long-term narrow folder only)", EXIT.cli);
+    }
+    return withController(io, async (controller) => {
+      const result = await controller.call("confirm_permission", { code, ...(choice ? { choice } : {}) });
+      const outcome = outcomeOf(result);
+      const mode = choice ? PERMISSION_CHOICES[choice as PermissionChoice] : undefined;
+      const note = mode
+        ? `Sent choice ${choice} = ${mode} (${PERMISSION_MODE_LABELS[mode]}).${mode === "permanent" ? " Permanent needs a strong factor (passkey or authenticator); an emailed code cannot grant it, so a refusal above means the owner must approve that way." : ""}`
+        : undefined;
+      return emit(shownOf(result), note ? { ...outcome, note: outcome.note ? `${note}\n${outcome.note}` : note } : outcome, parsed, io);
+    });
   }
   if (action === "wait") {
     const parsed = parseArgs(rest, { values: ["--then", "--timeout"] });
@@ -609,7 +697,9 @@ export async function waitForPermission(controller: Pick<Controller, "call">, re
   switch (outcome.status) {
     case "approved": {
       const again = data?.kind === "cloud_confirmation" ? `Run the call again once, with approvalCode ${ref.code} added.` : "Run the command again unchanged.";
-      io.out(`Approved${typeof data?.mode === "string" ? ` (${data.mode})` : ""}${typeof data?.expiresAt === "string" ? ` until ${data.expiresAt}` : ""}. ${again}\n`);
+      const mode = typeof data?.mode === "string" ? data.mode : undefined;
+      const label = mode && (PERMISSION_MODES as readonly string[]).includes(mode) ? PERMISSION_MODE_LABELS[mode as PermissionMode] : undefined;
+      io.out(`Approved${mode ? ` (${mode}${label ? ` — ${label}` : ""})` : ""}${typeof data?.expiresAt === "string" ? ` until ${data.expiresAt}` : ""}. ${again}\n`);
       return EXIT.ok;
     }
     case "denied": io.err("The owner denied this request.\n"); return EXIT.tool;

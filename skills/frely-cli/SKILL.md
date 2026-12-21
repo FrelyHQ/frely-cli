@@ -32,6 +32,10 @@ Run `frely doctor --json` once before account operations. Its output is the sour
 
 Run `frely doctor --json` to see whether the CLI is signed in. If not, run `frely login` and show the pairing page and code. The user enters the code in their own signed-in Frely browser while the CLI waits. Run `frely login --wait` to resume before expiry if interrupted. Email sign-in remains available via explicit `--email` and `--code` options. A prefilled pairing code (`--pairing-code`) registers one pending request with its issuer; it does not log in or turn on remote control. The owner still approves in Frely. Never interpret a prefill code as approval.
 
+## Permission durations
+
+Ask for the narrowest authorization duration that works, on every surface (`request_permission`, `frely device permission request --mode ...`, confirm choices): `once` = this command only (the default when a command is named), `lease` = 15 minutes (the default without a command), `window` = 12 hours, `week` = 7 days, long-term = `authorization` (until the device authorization ends; Cloud up to 1 year) for ordinary resources or `permanent` for a narrow folder only, which needs a strong factor (passkey or authenticator, never an emailed code). Confirm choices: A once, E lease, B window, F week, C authorization, D permanent. High-risk resources are capped at 12 hours by the server; when a request is capped or refused, report the actual mode the output names instead of retrying wider.
+
 ## Scheduled jobs
 
 - Do not write crontab, launchd (`~/Library/LaunchAgents`), systemd timers or other autostart entries for recurring work: use a Frely scheduled task (below). The sandbox refuses them; only when one really must exist on this computer, ask for `request_permission` with resource `unsandboxed` and that exact command, which the owner confirms on the web with a passkey or authenticator code.

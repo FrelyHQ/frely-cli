@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Controller, ToolResult } from "./client.js";
-import { controllerArguments, runControllerCommand, useControllerOpener, waitForPermission } from "./commands.js";
+import { controllerArguments, isNarrowFolderResource, PERMISSION_CHOICES, resolvePermissionMode, runControllerCommand, useControllerOpener, waitForPermission } from "./commands.js";
 import { EXIT } from "./client.js";
 
 const text = (value: unknown, extra: Partial<ToolResult> = {}): ToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...extra });
@@ -64,7 +64,76 @@ test("a device that needs approval ends with 3 and the wait command", async () =
   const result = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--command", "ssh host true", "--no-wait"], () => text("Approval required", { structuredContent: { status: "pending", device: "box", approveUrl: "https://frely.test/device?g=QWERTY", shortCode: "QWERTY" } }));
   assert.equal(result.code, EXIT.approval);
   assert.match(result.err, /frely device permission wait QWERTY/u);
-  assert.deepEqual(result.calls[0]!.input, { device: "box", resource: "ssh", reason: "deploy", command: "ssh host true" });
+  assert.match(result.err, /narrowest mode, once/u);
+  assert.deepEqual(result.calls[0]!.input, { device: "box", resource: "ssh", reason: "deploy", command: "ssh host true", mode: "once" });
+});
+
+test("permission durations: four tiers, narrowest default, long-term mapping by resource", async () => {
+  const pending = () => text("Approval required", { structuredContent: { status: "pending", shortCode: "QWERTY" } });
+  // No command named: the default suggestion is the 15-minute lease, and no command is sent.
+  const lease = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--no-wait"], pending);
+  assert.deepEqual(lease.calls[0]!.input, { device: "box", resource: "ssh", reason: "deploy", mode: "lease" });
+  assert.match(lease.err, /lease \(15 minutes\)/u);
+  for (const mode of ["lease", "window", "week", "authorization"] as const) {
+    const result = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--command", "ssh host true", "--mode", mode, "--no-wait"], pending);
+    assert.equal(result.calls[0]!.input.mode, mode, mode);
+    assert.match(result.err, new RegExp(`Duration mode: ${mode}`, "u"), mode);
+  }
+  // Long-term: permanent only for a narrow folder (strong factor); anything else maps down to authorization, never up.
+  const narrow = await run(["permission", "request", "box", "--resource", "path:/Users/wyatt/projects/app", "--reason", "build", "--mode", "permanent", "--no-wait"], pending);
+  assert.equal(narrow.calls[0]!.input.mode, "permanent");
+  assert.match(narrow.err, /strong factor/u);
+  for (const resource of ["ssh", "path:~", "path:/Users/wyatt", "path:/"]) {
+    const mapped = await run(["permission", "request", "box", "--resource", resource, "--reason", "x", "--mode", "permanent", "--no-wait"], pending);
+    assert.equal(mapped.calls[0]!.input.mode, "authorization", resource);
+    assert.match(mapped.err, /Actual mode: authorization/u, resource);
+  }
+  assert.equal(resolvePermissionMode(undefined, "ssh", "ssh host").mode, "once");
+  assert.equal(resolvePermissionMode(undefined, "ssh", undefined).mode, "lease");
+  assert.equal(resolvePermissionMode("authorization", "path:/Users/wyatt/projects/app", undefined).mode, "authorization");
+  assert.ok(isNarrowFolderResource("path:~/projects/app"));
+  assert.ok(!isNarrowFolderResource("path:~/"));
+  // once needs a named command; unknown modes are a usage error and never reach the server.
+  const noCommand = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "x", "--mode", "once", "--no-wait"], pending);
+  assert.equal(noCommand.code, EXIT.cli);
+  assert.equal(noCommand.calls.length, 0);
+  const bad = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "x", "--mode", "forever", "--no-wait"], pending);
+  assert.equal(bad.code, EXIT.cli);
+  assert.match(bad.err, /--mode must be once, lease, window, week, authorization, permanent/u);
+  assert.equal(bad.calls.length, 0);
+});
+
+test("permission request shows the server cap and refusal instead of the requested mode", async () => {
+  const capped = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--mode", "week", "--no-wait"],
+    () => text("Approval required", { structuredContent: { status: "pending", shortCode: "QWERTY", mode: "window" } }));
+  assert.equal(capped.code, EXIT.approval);
+  assert.match(capped.err, /capped the duration: requested week \(7 days\), actual mode window \(12 hours\)/u);
+  const refused = await run(["permission", "request", "box", "--resource", "unsandboxed", "--reason", "x", "--mode", "authorization", "--no-wait"],
+    () => text("High-risk resources are capped at 12 hours.", { isError: true, structuredContent: { status: "error" } }));
+  assert.equal(refused.code, EXIT.tool);
+  assert.match(refused.out, /capped at 12 hours/u);
+  assert.match(refused.err, /no duration was granted \(requested mode: authorization/u);
+  assert.match(refused.err, /--mode window or narrower/u);
+});
+
+test("permission confirm takes every server choice letter and names its duration", async () => {
+  assert.deepEqual({ ...PERMISSION_CHOICES }, { A: "once", B: "window", C: "authorization", D: "permanent", E: "lease", F: "week" });
+  for (const [choice, mode] of Object.entries(PERMISSION_CHOICES)) {
+    const result = await run(["permission", "confirm", "123456", choice], () => text("Approved"));
+    assert.equal(result.code, EXIT.ok, choice);
+    assert.deepEqual(result.calls[0], { name: "confirm_permission", input: { code: "123456", choice } }, choice);
+    assert.match(result.err, new RegExp(`Sent choice ${choice} = ${mode}`, "u"), choice);
+  }
+  const lower = await run(["permission", "confirm", "123456", "e"], () => text("Approved"));
+  assert.deepEqual(lower.calls[0]!.input, { code: "123456", choice: "E" });
+  assert.match(lower.err, /15 minutes/u);
+  const permanent = await run(["permission", "confirm", "123456", "D"], () => text("An emailed code cannot grant permanent.", { isError: true }));
+  assert.equal(permanent.code, EXIT.tool);
+  assert.match(permanent.err, /strong factor/u);
+  const bad = await run(["permission", "confirm", "123456", "G"], () => text("Approved"));
+  assert.equal(bad.code, EXIT.cli);
+  assert.match(bad.err, /A once, E lease 15 minutes, B window 12 hours, F week 7 days, C authorization long-term, D permanent/u);
+  assert.equal(bad.calls.length, 0);
 });
 
 test("an offline device ends with 5", async () => {
@@ -126,7 +195,7 @@ test("waiting for a permission: approved is 0, denied 2, expired or out of time 
   const fast = { intervalMs: 1, sleep: async () => undefined };
   const approved = io();
   assert.equal(await waitForPermission(statuses("pending", "pending", "approved"), { code: "ABCDEFGH" }, 60_000, approved.io, fast), EXIT.ok);
-  assert.match(approved.output.out, /Approved \(once\)/u);
+  assert.match(approved.output.out, /Approved \(once — this command only\)/u);
   assert.equal(await waitForPermission(statuses("denied"), { code: "ABCDEFGH" }, 60_000, io().io, fast), EXIT.tool);
   assert.equal(await waitForPermission(statuses("expired"), { code: "ABCDEFGH" }, 60_000, io().io, fast), EXIT.approval);
   const used = io();
