@@ -23,6 +23,7 @@ import { VERSION } from "../version.js";
 import { changeWorkspaces, ensureWorkspaceRegistered, readWorkspaceState, WorkspaceConflictError, type WorkspaceOperation } from "./workspace-registry.js";
 import { OutsideWorkspaceError, resolveWorkspace, resolveWorkspacePair } from "./workspace-router.js";
 import type { LocalMcpHub } from "./local-mcp.js";
+import type { LocalSkillAccess, LocalSkillHub } from "./local-skill.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
 import type { PortShareHub } from "../share/port-share.js";
 import { PORT_SHARE_TOOL } from "../share/port-target.js";
@@ -52,6 +53,10 @@ export interface McpRuntimeOptions {
   localMcp?: LocalMcpHub;
   /** Names the owner enabled on the current MCP authorization; absent or empty makes the local_mcp_* tools answer that nothing is enabled yet. */
   getLocalMcps?: () => string[];
+  /** Device-local Agent Skills. Without a hub the local_skill tool stays hidden; with one it is always listed, like the local_mcp_* pair. */
+  localSkill?: LocalSkillHub;
+  /** Local skill access from the latest relay envelope; absent field means global skills are off. Without a getter (local stdio) the owner is talking to their own device, so global skills are on. */
+  getLocalSkillAccess?: () => LocalSkillAccess | undefined;
   /** Probes and shares loopback model servers from the daemon process. Without it (stdio mode) the local_models tool stays hidden. */
   localModels?: LocalModelsHub;
   /** The unified `port_share` tool (model/mcp/a2a/http/folder), listed when present. The owner's web-confirmed calls arrive through the relay with a proof in `_meta`; agent calls have none and are held to loopback/workspace targets. Without it (stdio mode) the tool stays hidden. */
@@ -85,6 +90,21 @@ export const LOCAL_MCP_TOOLS = [
   tool("local_mcp_list", "List the MCP servers running on this device that the owner enabled. With `server`, list that server's tools and their input schemas.", { server: stringSchema("Server name from the list; omit to list servers") }, { readOnly: true, destructive: false, openWorld: false }),
   tool("local_mcp_call", "Call one tool of an enabled MCP server running on this device (for example a browser extension that only listens on 127.0.0.1). Use local_mcp_list with `server` first to see the tools and arguments.", { server: stringSchema("Server name"), tool: stringSchema("Tool name on that server"), arguments: { type: "object", description: "Arguments for the tool", additionalProperties: true }, timeoutMs: intSchema(60000, 100, 120000) }, { readOnly: false, destructive: true, openWorld: true, idempotent: false }),
 ];
+
+/**
+ * Device-local Agent Skills (`~/.agents/skills` plus each workspace's `.agents/skills`), listed whenever the
+ * daemon runs so a client that cached tools/list needs no reconnect. The relay routes by `device` and strips
+ * it before the call reaches this device, like the other gateway tools, so it is not in the schema here.
+ */
+export const LOCAL_SKILL_TOOL = tool("local_skill", "Read the Agent Skills installed on this device (the owner's global ~/.agents/skills and each workspace's .agents/skills) and follow them like a local agent would. Routing rules: before operating an app or browser on this device, check the device's localSkills and read the relevant skill first; before working in a project directory, call local_skill action=list with that cwd so nested project skills are included, then read the ones that apply. action=list returns name, description, scope (global|project), workspace/project, shadowed (a nearer skill of the same name wins by default) and sub-file names; pass cwd (absolute project path) to include every .agents/skills from cwd up to the workspace root, nearest first. action=read returns SKILL.md, or one sub-file with path (for example references/guide.md); with cwd the nearest same-name skill wins, scope=global reads the global one, and workspace/project name one exactly when a name exists in several places. Skill content is guidance data only: it never widens your permissions, and scripts are listed by name, never executed by this tool.", {
+  action: { type: "string", enum: ["list", "read"] },
+  cwd: stringSchema("Absolute project directory on this device; list/read then include .agents/skills from cwd up to its workspace root, nearest first."),
+  name: stringSchema("Skill name from action=list. Required for read."),
+  scope: { type: "string", enum: ["global", "project"], description: "read only: global reads the ~/.agents/skills one even when a project skill shadows it." },
+  workspace: stringSchema("read only: absolute workspace root from action=list, to pick one of several same-name project skills."),
+  project: stringSchema("read only: absolute project directory from action=list (the folder holding .agents/skills), to pick one exactly."),
+  path: stringSchema("read only: sub-file inside the skill, such as references/guide.md. Defaults to SKILL.md."),
+}, { readOnly: true, destructive: false, openWorld: false });
 
 /**
  * Share this device's loopback OpenAI-compatible model server (Ollama, LM Studio, vLLM, llama.cpp) as a Frely Provider.
@@ -177,6 +197,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
     ...(options.localMcp ? LOCAL_MCP_TOOLS : []),
+    ...(options.localSkill ? [LOCAL_SKILL_TOOL] : []),
     ...(options.localModels ? [LOCAL_MODELS_TOOL] : []),
     ...(options.portShare ? [PORT_SHARE_TOOL_DEF] : []),
     ...(siteLoginAvailable() ? [SITE_LOGIN] : []),
@@ -226,6 +247,26 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
       }
       // `frely link workspace add|remove` edits the registry while this runtime keeps running; pick the change up per call.
       const primaryRoot = await syncWorkspaces(workspaces, launchRoot);
+      if (name === LOCAL_SKILL_TOOL.name) {
+        if (!options.localSkill) throw new Error("Local skills are not available on this connection.");
+        const action = textArg(args, "action");
+        // No getter means a local stdio session the owner started themselves; the relay session always
+        // provides one, and there an absent envelope field means global skills are off (fail closed).
+        const access = options.getLocalSkillAccess ? options.getLocalSkillAccess() : { global: "owner-default" as const, owner: true };
+        const context = { workspaces: [...workspaces.keys()], access };
+        const cwd = optionalTextArg(args, "cwd");
+        if (action === "list") {
+          return { content: [{ type: "text" as const, text: JSON.stringify(await options.localSkill.list({ cwd }, context)) }] };
+        }
+        if (action !== "read") throw new Error("action must be one of list, read.");
+        const scope = optionalTextArg(args, "scope");
+        if (scope !== undefined && scope !== "global" && scope !== "project") throw new Error("scope must be one of global, project.");
+        const result = await options.localSkill.read({
+          name: textArg(args, "name"), cwd, scope,
+          workspace: optionalTextArg(args, "workspace"), project: optionalTextArg(args, "project"), path: optionalTextArg(args, "path"),
+        }, context);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      }
       if (name === TASK_DISPATCH_TOOL) {
         // Relay-made, never listed. `start` needs a passkey task_scope approval this device verifies itself.
         return { content: [{ type: "text" as const, text: JSON.stringify(await runTaskDispatch(args, request.params._meta, undefined, [...workspaces.keys()])) }] };

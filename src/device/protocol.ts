@@ -12,6 +12,15 @@ export type DeviceRelayRequest = {
   toolsets?: string[];
   /** Device-local MCP servers the owner enabled on the authorization (relay server -> device). Absent means none. */
   localMcps?: string[];
+  /**
+   * Local skill access on the authorization (relay server -> device). `global: "owner-default"` lets the
+   * owner's connection list/read `~/.agents/skills`; `"off"` hides them (shared/team connections, or the
+   * owner turned them off). Absent (older relays) means "off", like `localMcps`: a new exposure never
+   * switches itself on. `owner` marks the owner's own connection; absent, the device derives it from
+   * `global` (only the owner is offered global skills), which fails closed for shared connections.
+   * Project skills need no field: they follow the registered-workspace read access the `read` tool has.
+   */
+  localSkillAccess?: { global: "owner-default" | "off"; owner?: boolean };
   payload: unknown;
 };
 
@@ -135,10 +144,11 @@ export function validateDeviceRelayEnvelope(value: unknown): asserts value is De
   if (record.protocol !== DEVICE_RELAY_PROTOCOL || typeof record.type !== "string" || typeof record.id !== "string") throw new DeviceRelayProtocolError("frame_invalid");
   assertRequestId(record.id);
   if (record.type === "request") {
-    exactKeys(record, ["protocol", "type", "id", "method", "payload", ...(record.authorizationId !== undefined ? ["authorizationId"] : []), ...(record.toolsets !== undefined ? ["toolsets"] : []), ...(record.localMcps !== undefined ? ["localMcps"] : [])]);
+    exactKeys(record, ["protocol", "type", "id", "method", "payload", ...(record.authorizationId !== undefined ? ["authorizationId"] : []), ...(record.toolsets !== undefined ? ["toolsets"] : []), ...(record.localMcps !== undefined ? ["localMcps"] : []), ...(record.localSkillAccess !== undefined ? ["localSkillAccess"] : [])]);
     if (record.authorizationId !== undefined && (record.method !== "mcp" || typeof record.authorizationId !== "string" || !/^mca_[a-f0-9]{32}$/u.test(record.authorizationId))) throw new DeviceRelayProtocolError("frame_invalid");
     if (record.toolsets !== undefined && (record.method !== "mcp" || !isToolsetList(record.toolsets))) throw new DeviceRelayProtocolError("frame_invalid");
     if (record.localMcps !== undefined && (record.method !== "mcp" || !isLocalMcpList(record.localMcps))) throw new DeviceRelayProtocolError("frame_invalid");
+    if (record.localSkillAccess !== undefined && (record.method !== "mcp" || !isLocalSkillAccess(record.localSkillAccess))) throw new DeviceRelayProtocolError("frame_invalid");
     if (record.method !== "mcp" && record.method !== "provider") throw new DeviceRelayProtocolError("frame_invalid");
     return;
   }
@@ -229,6 +239,16 @@ export function validateDeviceRelayEnvelope(value: unknown): asserts value is De
     return;
   }
   throw new DeviceRelayProtocolError("frame_invalid");
+}
+
+function isLocalSkillAccess(value: unknown): value is { global: "owner-default" | "off"; owner?: boolean } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const expected = record.owner !== undefined ? ["global", "owner"] : ["global"];
+  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) return false;
+  if (record.global !== "owner-default" && record.global !== "off") return false;
+  return record.owner === undefined || typeof record.owner === "boolean";
 }
 
 function isLocalMcpList(value: unknown): value is string[] {

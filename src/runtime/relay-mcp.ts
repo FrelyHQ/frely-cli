@@ -3,6 +3,7 @@ import { diagnostic, mcpDiagnosticContext, type DiagnosticLog } from "./diagnost
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { createMcpServer, type McpRuntimeOptions } from "./mcp.js";
+import type { LocalSkillAccess } from "./local-skill.js";
 import type { RelaySession } from "./relay-session.js";
 
 type RequestId = string | number;
@@ -24,6 +25,8 @@ export class RelayMcpSession implements RelaySession {
   private toolsets: string[] = ["workspace"];
   /** Local MCP names enabled on the latest mcp frame. Unlike toolsets, an absent field means none, so revoking takes effect on the next request. */
   private localMcps: string[] = [];
+  /** Local skill access on the latest mcp frame; absent (older relays) means global skills are off, so revoking takes effect on the next request. */
+  private localSkillAccess: LocalSkillAccess | undefined;
   private constructor(private readonly log?: DiagnosticLog) {}
 
   static async create(workspace: string, options: McpRuntimeOptions & { log?: DiagnosticLog } = {}): Promise<RelayMcpSession> {
@@ -32,6 +35,7 @@ export class RelayMcpSession implements RelaySession {
       ...options,
       getToolsets: options.getToolsets ?? (() => session.toolsets),
       getLocalMcps: options.getLocalMcps ?? (() => session.localMcps),
+      getLocalSkillAccess: options.getLocalSkillAccess ?? (() => session.localSkillAccess),
       onToolError: (requestId, tool, error) => {
         const pending = session.pending.get(requestId);
         if (pending) diagnostic(options.log, "mcp.tool_failed", { requestId: pending.relayId, tool }, error);
@@ -43,9 +47,10 @@ export class RelayMcpSession implements RelaySession {
     return session;
   }
 
-  async execute(payload: unknown, relayId: string = randomUUID(), toolsets?: string[], localMcps?: string[]): Promise<unknown> {
+  async execute(payload: unknown, relayId: string = randomUUID(), toolsets?: string[], localMcps?: string[], localSkillAccess?: LocalSkillAccess): Promise<unknown> {
     if (Array.isArray(toolsets) && toolsets.length > 0) this.toolsets = toolsets;
     this.localMcps = Array.isArray(localMcps) ? localMcps : [];
+    this.localSkillAccess = localSkillAccess;
     const context = { requestId: relayId, ...mcpDiagnosticContext(payload) };
     const started = performance.now();
     diagnostic(this.log, "mcp.request_started", context);
