@@ -110,3 +110,14 @@ test("unknown statuses remain unknown; forced guide cannot run headless or along
   await assert.rejects(headless.run(["--guide", "--json"]), /cannot be combined/);
   assert.deepEqual(headless.opened, []);
 });
+
+test("--open-settings <pane> opens the named pane even when granted; all opens both", async () => {
+  const one = fixture({ terminal: false, states: [granted] });
+  await one.run(["--open-settings", "screen-recording"]);
+  assert.deepEqual(one.opened, [screen]);
+  const both = fixture({ terminal: false, states: [granted] });
+  await both.run(["--open-settings=all"]);
+  assert.deepEqual(both.opened, [accessibility, screen]);
+  const bad = fixture({ terminal: false, states: [granted] });
+  await assert.rejects(bad.run(["--open-settings=bogus"]), /takes accessibility/);
+});

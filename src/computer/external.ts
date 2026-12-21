@@ -1,7 +1,7 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { access, chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { managedOcuBinaryPath, OCU_MAC_BUNDLE_ID, OCU_MAC_TEAM_ID, OCU_VERSION, pinnedOcuVersion } from "./ocu.js";
 import { computerDir, readRuntimeChoiceSync, runtimeChoicePath, type OcuRuntimeChoice } from "./state.js";
@@ -54,7 +54,8 @@ export async function detectExternalOcu(deps: ExternalDeps = {}): Promise<Extern
   const consider = async (binary: string, origin: string, appPath?: string) => {
     const real = await realpath(binary).catch(() => null);
     if (!real || found.has(real)) return;
-    if (real.startsWith(managedRoot + "/") || resolve(binary).startsWith(shimDir + "/")) return;
+    const under = (root: string, path: string) => { const rel = relative(root, path); return Boolean(rel) && !rel.startsWith("..") && !rel.startsWith(sep); };
+    if (under(managedRoot, real) || under(shimDir, resolve(binary))) return;
     if (!await exists(real)) return;
     found.set(real, { binary: real, origin, ...(appPath ? { appPath } : {}) });
   };
@@ -139,19 +140,25 @@ export async function describeOcuRuntime(): Promise<RuntimeDescription> {
 }
 
 const SHIM_MARKER = "# frely-managed-shim: open-computer-use";
-export interface ShimResult { name: string; path: string; action: "installed" | "updated" | "skipped-conflict" | "unsupported" }
+export interface ShimResult { name: string; path: string; action: "installed" | "updated" | "skipped-conflict" | "skipped-invalid" | "unsupported" }
 
 /**
  * Puts `ocu` and `open-computer-use` in ~/.local/bin pointing at the runtime Frely uses, so the
  * bare command works in a terminal. A pre-existing file Frely did not write is never overwritten.
  */
-export async function installOcuShims(binary: string, deps: { home?: string; platform?: NodeJS.Platform } = {}): Promise<ShimResult[]> {
+export async function installOcuShims(binary: string, deps: { home?: string; platform?: NodeJS.Platform; allowTempTarget?: boolean } = {}): Promise<ShimResult[]> {
   const platform = deps.platform ?? process.platform;
+  // A shim must never point at a temporary binary (test stub, unpacked download): it would break
+  // the terminal command as soon as the temp directory is cleaned up.
+  const target = resolve(binary);
+  const tempRoots = [tmpdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"].map(root => resolve(root));
+  const tempTarget = tempRoots.some(root => target === root || target.startsWith(root + sep));
   const dir = join(deps.home ?? homedir(), ".local", "bin");
   const results: ShimResult[] = [];
   for (const name of ["ocu", "open-computer-use"]) {
     const path = join(dir, name);
     if (platform === "win32") { results.push({ name, path, action: "unsupported" }); continue; }
+    if (tempTarget && !deps.allowTempTarget) { results.push({ name, path, action: "skipped-invalid" }); continue; }
     const current = await readFile(path, "utf8").catch(() => null);
     if (current !== null && !current.includes(SHIM_MARKER)) { results.push({ name, path, action: "skipped-conflict" }); continue; }
     await mkdir(dir, { recursive: true });
@@ -168,5 +175,6 @@ export function shimSummary(results: ShimResult[]): string {
   const lines: string[] = [];
   if (done.length) lines.push(`Terminal commands ready: ${done.map(r => `\`${r.name}\``).join(", ")} (${done[0]!.path.replace(/\/[^/]+$/u, "")}; make sure it is on your PATH).`);
   for (const r of skipped) lines.push(`Left ${r.path} untouched: it already exists and was not written by Frely.`);
+  for (const r of results.filter(r => r.action === "skipped-invalid")) lines.push(`Did not point ${r.path} at a temporary binary; the shim only targets the installed runtime.`);
   return lines.join("\n");
 }

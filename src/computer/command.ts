@@ -8,6 +8,7 @@ import {
 } from "./external.js";
 import { OCU_VERSION, ocuBinaryPath, runOcuDoctor } from "./ocu.js";
 import { pruneManagedOcuVersions, reachableOcuBinary } from "./managed-upgrade.js";
+import { fetchLockedUseStatus, formatLockedUse, lockedUseBlocker, runLockedUseCommand } from "./locked-use.js";
 
 /** An entry named `computer` that an earlier `frely link computer on` registered by hand; the built-in entry replaces it. */
 async function removeLegacyEntry(): Promise<boolean> {
@@ -75,6 +76,7 @@ export async function runComputerCommand(args: string[]): Promise<string> {
   const action = args[0];
   if (action === undefined) return subcommandUsage("computer");
   if (action === "runtime") return runRuntimeCommand(args.slice(1));
+  if (action === "locked-use") return runLockedUseCommand(args.slice(1));
   if (action === "on") {
     // Lifting the veto is all that is needed; downloading the pinned runtimes (checksums verified) now only saves the wait on first use.
     // The computer-use runtime and Frely Desktop Helper (macOS) install together, and their permission prompts are walked once, in order.
@@ -121,10 +123,13 @@ export async function runComputerCommand(args: string[]): Promise<string> {
     const runtime = await describeOcuRuntime();
     const addon = await desktopAddonState();
     const fallback = !runtime.installed && runtime.source === "managed" ? await reachableOcuBinary() : null;
+    const lockedUse = process.platform === "darwin"
+      ? await fetchLockedUseStatus(fallback ?? runtime.binary).catch(() => null) : null;
     const value = { enabled, runtimeVersion: runtime.version, runtimeSource: runtime.source, runtimePath: runtime.appPath ?? runtime.binary,
-      runtimeInstalled: runtime.installed || Boolean(fallback), ...(fallback ? { runtimeFallback: true } : {}), addon };
+      runtimeInstalled: runtime.installed || Boolean(fallback), ...(fallback ? { runtimeFallback: true } : {}), addon,
+      ...(process.platform === "darwin" ? { lockedUse, ...(lockedUseBlocker(lockedUse) ? { lockedUseBlocker: lockedUseBlocker(lockedUse) } : {}) } : {}) };
     if (args.includes("--json")) return `${JSON.stringify(value)}\n`;
-    return `Computer use: ${enabled ? "allowed here (turn it on for this device on the Frely connections page)" : "blocked on this device (run `frely link computer on` to allow it)"}\nRuntime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.installed ? "installed" : fallback ? "previous verified runtime remains available" : `not installed yet; it installs on first use`}\nPath: ${runtime.appPath ?? runtime.binary}\n`;
+    return `Computer use: ${enabled ? "allowed here (turn it on for this device on the Frely connections page)" : "blocked on this device (run `frely link computer on` to allow it)"}\nRuntime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.installed ? "installed" : fallback ? "previous verified runtime remains available" : `not installed yet; it installs on first use`}\nPath: ${runtime.appPath ?? runtime.binary}\n${process.platform === "darwin" ? formatLockedUse(lockedUse) : ""}`;
   }
   throw new Error(`Unknown computer command.\n${subcommandUsage("computer")}`);
 }
