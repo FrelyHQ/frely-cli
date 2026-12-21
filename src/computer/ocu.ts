@@ -15,9 +15,10 @@ export function pinnedOcuVersion(platform = process.platform): string {
 }
 export const OCU_VERSION = pinnedOcuVersion();
 
-/** The managed child must use ordinary app-scoped execution, not optional upstream helpers. */
+/** Scoped upstream options. The app-agent proxy stays enabled: disabling it makes macOS attribute
+ * TCC checks to the responsible (daemon) process instead of the Open Computer Use app, so doctor
+ * and tool calls report missing permissions even after the user grants them to the app. */
 export const MAC_OCU_SCOPED_ENV: Readonly<Record<string, string>> = Object.freeze({
-  OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY: "1",
   OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS: "0",
   OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "false",
   OPEN_COMPUTER_USE_VISUAL_CURSOR: "0",
@@ -120,8 +121,8 @@ export function needsPermissionText(text: string): boolean {
 export async function runOcuDoctor(binary: string = ocuBinaryPath()): Promise<string> {
   await access(binary).catch(() => { throw new OcuNotInstalledError(binary); });
   if (process.platform === "darwin") {
-    // Use the ordinary OS settings if permissions are missing. Do not proxy to a resident
-    // agent or start the upstream app's permission/LockedUse onboarding from Frely.
+    // Permissions are granted to the app in ordinary OS settings; the probe must run through the
+    // app-agent proxy so macOS attributes TCC to the app, not to this daemon process.
     const { stdout, stderr } = await execFile(binary, ["doctor", "--json"], {
       timeout: 15_000, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...MAC_OCU_SCOPED_ENV },
     }).catch((error: { stdout?: string; stderr?: string; message?: string }) => ({ stdout: error.stdout ?? "", stderr: error.stderr ?? error.message ?? "doctor failed" }));

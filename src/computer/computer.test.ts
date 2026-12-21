@@ -151,7 +151,6 @@ test("new upstream tools, target arguments and native pointer policies stay outs
   assert.equal(pinnedOcuVersion("linux"), "0.3.6");
   assert.equal(pinnedOcuVersion("win32"), "0.3.6");
   assert.deepEqual(MAC_OCU_SCOPED_ENV, {
-    OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY: "1",
     OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS: "0",
     OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "false",
     OPEN_COMPUTER_USE_VISUAL_CURSOR: "0",
