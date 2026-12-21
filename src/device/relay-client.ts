@@ -34,6 +34,7 @@ import {
 import { diagnostic, mcpDiagnosticContext, type DiagnosticLog } from "../runtime/diagnostics.js";
 import { RelayMcpSession } from "../runtime/relay-mcp.js";
 import type { LocalMcpHub } from "../runtime/local-mcp.js";
+import type { LocalSkillHub } from "../runtime/local-skill.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
 import { OWNER_HTTP_PREVIEW_CAPABILITY, createOwnerPreviewDaemon, ownerPreviewSigner } from "../share/owner-http-preview.js";
 import { loadOrCreateDeviceIdentity } from "./identity.js";
@@ -74,6 +75,8 @@ export interface RelayServeOptions {
   capabilities?: () => Record<string, unknown> | Promise<Record<string, unknown>> | undefined;
   /** Device-local MCP servers; enabled names arrive on each mcp request (plan mcp/本机MCP转发-方案.md). */
   localMcp?: LocalMcpHub;
+  /** Device-local Agent Skills; who may read the global ones arrives on each mcp request (`localSkillAccess`). */
+  localSkill?: LocalSkillHub;
   /** Lets device MCP probe and share loopback model servers (the local_models tool). */
   localModels?: LocalModelsHub;
   /** Lets the web page share an endpoint this device can reach (the relay-made port_share tool). */
@@ -327,6 +330,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
               session = await RelayMcpSession.create(options.workspace, {
                 assertAuthorized: () => guard.assert(), signal: guard.controller.signal, log, ...(maintenance ? { maintenance } : {}),
                 ...(options.localMcp ? { localMcp: options.localMcp } : {}),
+                ...(options.localSkill ? { localSkill: options.localSkill } : {}),
                 ...(options.localModels ? { localModels: options.localModels } : {}),
                 ...(options.portShare ? { portShare: options.portShare } : {}),
                 ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
@@ -938,7 +942,7 @@ async function executeMcpRequest(request: DeviceRelayRequest, session: RelaySess
   if (await remoteLocked()) throw new Error("Remote control is turned off on this computer. Run `frely link on` on it to allow it again.");
   // Observation only (plan P1): count whether the signed approvals riding on this request verify; never blocks.
   await observeApprovals(request.payload, log);
-  return session.execute(request.payload, request.id, request.toolsets, request.localMcps);
+  return session.execute(request.payload, request.id, request.toolsets, request.localMcps, request.localSkillAccess);
 }
 
 function relayErrorCode(method: string): string {

@@ -1,4 +1,5 @@
 import { diagnostic, type DiagnosticLog } from "./diagnostics.js";
+import type { LocalSkillAccess } from "./local-skill.js";
 
 /**
  * A device-relay session bridges a remote client (through the relay transport)
@@ -16,7 +17,7 @@ import { diagnostic, type DiagnosticLog } from "./diagnostics.js";
  * the relay never hard-codes MCP.
  */
 export interface RelaySession {
-  execute(payload: unknown, relayId: string, toolsets?: string[], localMcps?: string[]): Promise<unknown>;
+  execute(payload: unknown, relayId: string, toolsets?: string[], localMcps?: string[], localSkillAccess?: LocalSkillAccess): Promise<unknown>;
   cancel(relayId: string): void;
   close(): Promise<void>;
 }
@@ -47,7 +48,7 @@ export class RelayNodeSession implements RelaySession {
     private readonly log?: DiagnosticLog,
   ) {}
 
-  async execute(payload: unknown, relayId: string, _toolsets?: string[], _localMcps?: string[]): Promise<unknown> {
+  async execute(payload: unknown, relayId: string, _toolsets?: string[], _localMcps?: string[], _localSkillAccess?: LocalSkillAccess): Promise<unknown> {
     const frame = decodeNodeFrame(payload);
     const controller = new AbortController();
     this.pending.set(relayId, controller);

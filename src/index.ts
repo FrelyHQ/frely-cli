@@ -74,6 +74,7 @@ import { readAppInstall } from "./agent/app-install.js";
 import { appInstallStatus, installApp, openApp, uninstallApp, updateApp } from "./app-manager.js";
 import { detectSandboxBackend } from "./runtime/sandbox.js";
 import { LocalMcpHub, loadManualEntries } from "./runtime/local-mcp.js";
+import { fitLocalSkillCapabilities, LocalSkillHub } from "./runtime/local-skill.js";
 import { reportedWorkspaceInfo } from "./runtime/workspace-registry.js";
 import { VERSION } from "./version.js";
 import { runVaultCommand } from "./vault/command.js";
@@ -1093,6 +1094,9 @@ async function main(): Promise<void> {
     }
     localMcp?.start();
     piNode?.start();
+    // Device-local Agent Skills are only served with device MCP, never for a provider-only relay. The hub is
+    // stateless (it scans on demand), so there is nothing to start or close.
+    const localSkill = providerOnly ? undefined : new LocalSkillHub({ log: nodeLog });
     // Standby waits for the web to turn remote control on; full mode waits for the web to turn it off. Both restart the service.
     void watchLinkClaim({ signal: controller.signal, log: nodeLog, onClaimed: stop, onLocked: stop });
     // Services saved with `frely service share --background` stay connected for as long as the daemon runs.
@@ -1113,7 +1117,7 @@ async function main(): Promise<void> {
       const capabilities = async () => {
         const install = await readAppInstall().then((value) => value, () => null);
         await localMcp?.ensureFresh(5 * 60_000).catch(() => undefined);
-        return {
+        const report: Record<string, unknown> = {
           app: { ...(install ? { installed: true, version: install.appVersion } : { installed: false }) },
           sandbox: detectSandboxBackend(),
           // Lets the web console show an Upgrade button for this computer; `status` is the last result of such a request.
@@ -1127,8 +1131,19 @@ async function main(): Promise<void> {
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
         };
+        if (localSkill) {
+          // Presence names for routing (localSkill:1, localSkills, localProjectSkills). The relay drops a
+          // capability report over 4 KB whole, so the names are fitted into whatever room the rest of the
+          // report leaves, deterministically, with localSkillsTruncated when some are left out.
+          const workspaces = Array.isArray(report.workspaces) ? report.workspaces.filter((root): root is string => typeof root === "string") : [];
+          const names = await localSkill.capabilityNames(workspaces).catch(() => ({ localSkills: [], localProjectSkills: {} }));
+          const budget = 4096 - Buffer.byteLength(JSON.stringify(report)) - 1;
+          // No room even for the marker: leave the fields out rather than push the whole report over.
+          if (budget >= 96) Object.assign(report, fitLocalSkillCapabilities(names, budget));
+        }
+        return report;
       };
-      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(providerOnly ? {} : { localModels, portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}), ...(process.platform === "darwin" ? { desktopTakeover: createDesktopTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
+      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(localSkill ? { localSkill } : {}), ...(providerOnly ? {} : { localModels, portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}), ...(process.platform === "darwin" ? { desktopTakeover: createDesktopTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
@@ -1251,7 +1266,7 @@ async function main(): Promise<void> {
     const workspace = resolve(option(args, "--workspace") || process.cwd());
     const authorization = await requireMcpAuthorization(workspace);
     const lease = new McpLease(authorization.grant.id, Date.parse(authorization.grant.expiresAt!));
-    await startStdioMcp(workspace, { assertAuthorized: () => lease.assert(), signal: lease.controller.signal });
+    await startStdioMcp(workspace, { assertAuthorized: () => lease.assert(), signal: lease.controller.signal, localSkill: new LocalSkillHub() });
     const verify = setInterval(() => { void requireMcpAuthorization(workspace).catch(() => lease.close()); }, 5000);
     verify.unref?.();
     lease.controller.signal.addEventListener("abort", () => clearInterval(verify), { once: true });

@@ -62,6 +62,25 @@ test("device relay request localMcps round trip, validate and stay mcp-only", ()
   assert.throws(() => decodeDeviceRelayEnvelope(JSON.stringify({ ...good, method: "provider", authorizationId: undefined })));
 });
 
+test("device relay request localSkillAccess round trips, validates and stays mcp-only", () => {
+  const good = {
+    protocol: DEVICE_RELAY_PROTOCOL,
+    type: "request" as const,
+    id: "abcdefghijklmnop",
+    method: "mcp" as const,
+    authorizationId: "mca_" + "a".repeat(32),
+    localSkillAccess: { global: "owner-default" as const },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  };
+  assert.deepEqual(decodeDeviceRelayEnvelope(encodeDeviceRelayEnvelope(good)), good);
+  const withOwner = { ...good, localSkillAccess: { global: "off" as const, owner: true } };
+  assert.deepEqual(decodeDeviceRelayEnvelope(encodeDeviceRelayEnvelope(withOwner)), withOwner);
+  for (const localSkillAccess of [{}, { global: "on" }, { global: "off", extra: 1 }, { global: "off", owner: "yes" }, "off", [], null]) {
+    assert.throws(() => decodeDeviceRelayEnvelope(JSON.stringify({ ...good, localSkillAccess })), /frame_invalid/);
+  }
+  assert.throws(() => decodeDeviceRelayEnvelope(JSON.stringify({ ...good, method: "provider", authorizationId: undefined })));
+});
+
 test("the removed autoUpdate request field is rejected and upgrade is a bare envelope", () => {
   const good = { protocol: DEVICE_RELAY_PROTOCOL, type: "request" as const, id: "abcdefghijklmnop", method: "mcp" as const,
     authorizationId: "mca_" + "a".repeat(32), payload: { jsonrpc: "2.0", id: 1, method: "tools/list" } };
