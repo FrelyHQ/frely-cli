@@ -64,7 +64,8 @@ export async function detectExternalOcu(deps: ExternalDeps = {}): Promise<Extern
     }
   }
   const names = platform === "win32" ? ["open-computer-use.exe", "ocu.exe"] : ["open-computer-use", "ocu"];
-  const dirs = [...(deps.pathEnv ?? process.env.PATH ?? "").split(platform === "win32" ? ";" : ":"),
+  const pathEnv = deps.pathEnv ?? process.env.PATH ?? "";
+  const dirs = [...pathEnv.split(pathEnv.includes(";") ? ";" : ":"),
     "/opt/homebrew/bin", "/usr/local/bin", join(home, ".npm-global", "bin")];
   for (const dir of dirs) {
     if (!dir) continue;

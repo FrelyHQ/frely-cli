@@ -33,7 +33,7 @@ test("detection finds PATH copies but never Frely shims or the managed copy", as
   const home = join(root, "home");
   await put(join(root, "brew", "bin", "open-computer-use"), "external");
   await put(join(home, ".local", "bin", "ocu"), "# frely-managed-shim: open-computer-use\n");
-  const found = await detectExternalOcu({ platform: "linux", home, pathEnv: [join(root, "brew", "bin"), join(home, ".local", "bin")].join(":") });
+  const found = await detectExternalOcu({ platform: "linux", home, pathEnv: [join(root, "brew", "bin"), join(home, ".local", "bin")].join(";") });
   assert.deepEqual(found.map(c => c.binary), [await realpath(join(root, "brew", "bin", "open-computer-use"))]);
 });
 
