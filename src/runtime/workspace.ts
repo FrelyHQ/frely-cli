@@ -1,4 +1,4 @@
-import { CommandFailedError, runShellCommand } from "./process-tree.js";
+import { CommandFailedError, runShellCommand, type CommandTiming } from "./process-tree.js";
 import { checkRememberedGitConfigs, GitConfigGuard, guardNote, joinNotes, LEFTOVERS_NOTE, rememberGitConfigs } from "./git-config-guard.js";
 import { sandboxCommandDetailed, sandboxDenialHint, sandboxViolationLines, sshConfigReadable } from "./sandbox.js";
 import { pathProtection, type PathProtection } from "./protected-paths.js";
@@ -385,14 +385,17 @@ export class Workspace {
   }
 
   /** `extraEnv` adds variables on top of the safe environment (the fields of a vault note, see `process` vaultItem). */
-  async runCommand(command: string, cwdInput: string, timeoutMs: number, signal?: AbortSignal, pathGrants: readonly string[] = [], extraEnv: Record<string, string> = {}) {
+  async runCommand(command: string, cwdInput: string, timeoutMs: number, signal?: AbortSignal, pathGrants: readonly string[] = [], extraEnv: Record<string, string> = {}, timing?: CommandTiming) {
     if (!command.trim()) throw new Error("command is required.");
+    const prepStart = performance.now();
     const cwd = await this.existingPath(cwdInput || ".", "directory");
     // A process that escaped the previous command's cleanup may have written .git/config since: check before anything new runs.
     const late = await checkRememberedGitConfigs(this.root);
     const lateNote = late ? guardNote(late) : undefined;
     const prepared = await sandboxCommandDetailed(command, this.root, pathGrants, { allowGitConfig: true, ...(signal ? { signal } : {}) });
     const guard = prepared.gitConfig ? await GitConfigGuard.snapshot(this.root) : undefined;
+    const execStart = performance.now();
+    if (timing) timing.prepMs = Math.round(execStart - prepStart);
     let leftovers = false;
     let outcome: { ok: true; value: { stdout: string; stderr: string } } | { ok: false; error: unknown };
     try {
@@ -400,6 +403,7 @@ export class Workspace {
     } catch (error) {
       outcome = { ok: false, error };
     }
+    if (timing) timing.execMs = Math.round(performance.now() - execStart);
     // The command has exited: undo any .git/config setting it made that would make git run a program, and say so in the result.
     const note = joinNotes(lateNote, leftovers ? LEFTOVERS_NOTE : undefined, guard ? guardNote(await guard.restore()) : undefined);
     if (guard) await rememberGitConfigs(this.root);

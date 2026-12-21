@@ -12,6 +12,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ProcessManager } from "./process-manager.js";
+import type { CommandTiming } from "./process-tree.js";
 import { FairRwScheduler } from "./scheduler.js";
 import { safeEnv, Workspace } from "./workspace.js";
 
@@ -48,6 +49,8 @@ export interface McpRuntimeOptions {
   signal?: AbortSignal;
   maxConcurrentCommands?: number;
   onToolError?: (requestId: string | number, tool: string, error: unknown) => void;
+  /** Called once per call that measured where its time went (shell commands), before the result is sent. */
+  onCommandTiming?: (requestId: string | number, tool: string, timing: CommandTiming) => void;
   /** Enabled toolsets on the current MCP authorization; absent or empty means workspace only (plan §6.4). */
   getToolsets?: () => string[];
   /** Device-local MCP servers (plan mcp/本机MCP转发-方案.md). Without a hub the local_mcp_* tools stay hidden; with one they are always listed so an MCP client that cached tools/list before the owner enabled a name needs no reconnect. */
@@ -219,6 +222,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
     const finish = name === DEVICE_ADMIN_TOOL ? undefined : options.maintenance?.track();
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
     let vault: VaultEnv | undefined;
+    const timing: CommandTiming = {};
     try {
       if (name === "local_mcp_list" || name === "local_mcp_call") {
         const enabled = enabledLocalMcps(options);
@@ -314,7 +318,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         return { content: [{ type: "text" as const, text: "The service is upgrading itself to the latest signed Frely release. No approval is needed. It installs once running work is finished, then restarts and reconnects on its own; this connection may drop briefly. Check with frely doctor." }] };
       }
       vault = await vaultEnvFor(name, args, request.params._meta);
-      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault);
+      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault, timing);
       const result = vault ? hideSecrets(dispatched, vault.secrets) : dispatched;
       if (result instanceof ImageResult) {
         return { content: [{ type: "image" as const, data: result.data, mimeType: result.mimeType }, { type: "text" as const, text: JSON.stringify(result.meta) }] };
@@ -325,6 +329,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
       const message = error instanceof Error ? error.message : "Local tool failed.";
       return { isError: true, content: [{ type: "text" as const, text: vault ? hideSecrets(message, vault.secrets) : message }] };
     } finally {
+      if (Object.keys(timing).length > 0) { try { options.onCommandTiming?.(extra.requestId, name, timing); } catch { /* Diagnostics cannot change tool results. */ } }
       finish?.();
       complete?.();
       activeCalls.delete(active);
@@ -389,6 +394,7 @@ async function dispatch(
   networkAllow: readonly string[] = [],
   transferAllowed = false,
   vault?: VaultEnv,
+  timing: CommandTiming = {},
 ): Promise<unknown> {
   const guarded = <T>(work: () => Promise<T>) => async () => { signal.throwIfAborted(); return work(); };
   // Directories the owner approved on the web (`path:` grants) act as workspaces for this call only; nothing is stored here.
@@ -525,13 +531,16 @@ async function dispatch(
     const command = textArg(args, "command");
     const timeoutMs = intArg(args, "timeoutMs", 30000, 100, 120000);
     let started = false;
-    const work = () => { started = true; return workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env); };
+    const entered = performance.now();
+    const work = () => { started = true; timing.queueMs = Math.round(performance.now() - entered); return workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env, timing); };
     // Waiting for a free slot counts against the same timeout: otherwise queue time plus run time outlasts the relay's wait,
     // the call is cancelled with no answer, and the client retries into a longer queue.
     const queueLimit = AbortSignal.timeout(timeoutMs);
     const queued = AbortSignal.any([signal, queueLimit]);
     const run = concurrencyArg(args) === "exclusive" ? commandScheduler.write(guarded(work), queued) : commandScheduler.read(guarded(work), queued);
     return run.catch((error: unknown) => {
+      // A command that never got a slot still reports how long it waited.
+      if (!started) timing.queueMs = Math.round(performance.now() - entered);
       if (!started && queueLimit.aborted && !signal.aborted) throw new Error(`The device is busy: the command waited ${timeoutMs} ms for other commands to finish and did not start. Try again, or use process start for long commands.`);
       throw error;
     });
