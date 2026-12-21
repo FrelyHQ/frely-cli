@@ -1,7 +1,7 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { access, chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { managedOcuBinaryPath, OCU_MAC_BUNDLE_ID, OCU_MAC_TEAM_ID, OCU_VERSION, pinnedOcuVersion } from "./ocu.js";
 import { computerDir, readRuntimeChoiceSync, runtimeChoicePath, type OcuRuntimeChoice } from "./state.js";
@@ -54,7 +54,8 @@ export async function detectExternalOcu(deps: ExternalDeps = {}): Promise<Extern
   const consider = async (binary: string, origin: string, appPath?: string) => {
     const real = await realpath(binary).catch(() => null);
     if (!real || found.has(real)) return;
-    if (real.startsWith(managedRoot + "/") || resolve(binary).startsWith(shimDir + "/")) return;
+    const under = (root: string, path: string) => { const rel = relative(root, path); return Boolean(rel) && !rel.startsWith("..") && !rel.startsWith(sep); };
+    if (under(managedRoot, real) || under(shimDir, resolve(binary))) return;
     if (!await exists(real)) return;
     found.set(real, { binary: real, origin, ...(appPath ? { appPath } : {}) });
   };
