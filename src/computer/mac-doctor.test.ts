@@ -46,11 +46,29 @@ test("piped and --json output preserve compact upstream JSON and never prompt or
   for (const [args, terminal] of [[[], false], [["--json"], true]] as const) {
     const f = fixture({ terminal });
     await f.run([...args]);
-    assert.deepEqual(f.stdout, [missing + "\n"]);
+    const payload = JSON.parse(f.stdout.join(""));
+    assert.equal(payload.accessibilityTrusted, false);
+    assert.equal(payload.upstreamField, "preserved");
+    assert.match(payload.settingsCommands.accessibility, /Privacy_Accessibility/);
+    assert.match(payload.settingsCommands.screenRecording, /Privacy_ScreenCapture/);
     assert.deepEqual(f.opened, []);
     assert.deepEqual(f.prompts, []);
     assert.equal(f.probes(), 1);
   }
+});
+
+test("--open-settings jumps to missing panes even headless and prints copyable commands", async () => {
+  const headless = fixture({ terminal: false });
+  await headless.run(["--open-settings"]);
+  assert.deepEqual(headless.opened, [accessibility, screen]);
+  assert.deepEqual(headless.prompts, []);
+  const grantedRun = fixture({ terminal: false, states: [granted] });
+  await grantedRun.run(["--open-settings"]);
+  assert.deepEqual(grantedRun.opened, []);
+  const tty = fixture({ states: [missing, granted] });
+  await tty.run(["--open-settings"]);
+  assert.deepEqual(tty.opened, [accessibility, screen]);
+  assert.match(tty.stdout.join(""), /Open Accessibility settings: open "x-apple\.systempreferences:[^"]*Privacy_Accessibility"/);
 });
 
 test("already granted does not open settings automatically, but --guide explicitly opens both", async () => {

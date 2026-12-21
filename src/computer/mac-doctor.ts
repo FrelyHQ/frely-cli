@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
+import { describeOcuRuntime, type RuntimeDescription } from "./external.js";
 import { reachableOcuBinary } from "./managed-upgrade.js";
 import { ocuBinaryPath, runOcuDoctor } from "./ocu.js";
 
@@ -19,14 +20,20 @@ interface DoctorIo {
 }
 interface DoctorDeps {
   runtime(): Promise<string>;
+  describe?(): Promise<RuntimeDescription>;
   status(binary: string): Promise<string>;
   openPane(url: string): Promise<unknown>;
 }
 const defaults: DoctorDeps = {
   runtime: async () => await reachableOcuBinary() ?? ocuBinaryPath(),
+  describe: describeOcuRuntime,
   status: runOcuDoctor,
   openPane: url => promisify(execFile)("/usr/bin/open", [url], { timeout: 10_000 }),
 };
+
+const settingsCommand = (url: string) => `open "${url}"`;
+const sourceLabel = (source: RuntimeDescription["source"]) =>
+  source === "external" ? "user-installed, opted in" : source === "override" ? "FRELY_COMPUTER_BIN override" : "Frely-managed";
 
 function parseStatus(raw: string): DoctorStatus | null {
   try {
@@ -55,22 +62,45 @@ function expectedApp(binary: string) {
 export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: DoctorDeps = defaults): Promise<void> {
   const json = args.includes("--json");
   const guide = args.includes("--guide");
+  const openSettings = args.includes("--open-settings");
   if (guide && (json || !io.isTerminal)) throw new Error("--guide needs an interactive terminal and cannot be combined with --json.");
   const binary = await deps.runtime();
+  const runtime = await deps.describe?.().catch(() => undefined);
   const probe = async () => {
     try { return (await deps.status(binary)).trim(); }
     catch (error) { return error instanceof Error ? error.message : "Permission check failed."; }
   };
   const raw = await probe();
   const status = parseStatus(raw);
+  const missing: Permission[] = (Object.keys(panes) as Permission[]).filter(
+    key => !status || !(key === "accessibility" ? status.accessibilityTrusted : status.screenCaptureGranted));
+  if (openSettings) {
+    // Explicit request: jump straight to the missing panes, terminal or not. Never grants anything.
+    for (const key of missing) await deps.openPane(panes[key][1]).catch(() => undefined);
+  }
   if (json || !io.isTerminal) {
-    // Existing pipelines keep the same compact structured payload, without write or UI side effects.
-    io.write(status ? `${raw}\n` : `${JSON.stringify({ platform: "macos", error: "permission_check_failed", detail: raw })}\n`);
+    // Compact structured payload; --open-settings is the only UI side effect, and only when asked.
+    const extra = {
+      ...(runtime ? { runtime: { source: runtime.source, version: runtime.version, binary: runtime.binary, ...(runtime.appPath ? { appPath: runtime.appPath } : {}), installed: runtime.installed } } : {}),
+      ...(missing.length ? { settingsCommands: Object.fromEntries(missing.map(key => [key, settingsCommand(panes[key][1])])) } : {}),
+    };
+    if (status) {
+      let payload: Record<string, unknown> = {};
+      try { payload = JSON.parse(raw) as Record<string, unknown>; } catch { /* status parsed, raw is JSON */ }
+      io.write(`${JSON.stringify({ ...payload, ...extra })}\n`);
+    } else {
+      io.write(`${JSON.stringify({ platform: "macos", error: "permission_check_failed", detail: raw, ...extra })}\n`);
+    }
     return;
   }
   if (status) io.write(formatStatus(status));
   else io.write(`Open Computer Use permission status unavailable: ${raw || "no response"}\n`);
-  io.write(`  Runtime: ${expectedApp(binary)}\n`);
+  io.write(runtime
+    ? `  Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)})\n  Path: ${runtime.appPath ?? runtime.binary}\n`
+    : `  Runtime: ${expectedApp(binary)}\n`);
+  if (missing.length && !guide) {
+    for (const key of missing) io.write(`  Open ${panes[key][0]} settings: ${settingsCommand(panes[key][1])}  (or rerun with --open-settings)\n`);
+  }
   if ((!status && !guide) || (status?.allGranted && !guide)) return;
 
   const steps: Permission[] = (Object.keys(panes) as Permission[]).filter(
@@ -80,7 +110,7 @@ export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: D
   for (const key of steps) {
     const [label, url] = panes[key];
     io.write(`\n${label}: enable Open Computer Use under Privacy & Security. If it is missing, add the runtime shown above.\n`);
-    try { await deps.openPane(url); }
+    try { if (!openSettings) await deps.openPane(url); }
     catch { io.write("Could not open System Settings automatically; open this section manually.\n"); }
     if ((await io.question("Press Enter to continue after checking the setting, or type q to quit: ")).trim().toLowerCase() === "q") return;
   }

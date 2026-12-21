@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { promisify } from "node:util";
-import { computerDir } from "./state.js";
+import { computerDir, readRuntimeChoiceSync } from "./state.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -14,6 +14,29 @@ export function pinnedOcuVersion(platform = process.platform): string {
   return platform === "darwin" ? "1.1.7" : "0.3.6";
 }
 export const OCU_VERSION = pinnedOcuVersion();
+
+/** Identity of the genuine upstream macOS bundle; an external copy must match both to be reused. */
+export const OCU_MAC_BUNDLE_ID = "com.ifuryst.opencomputeruse";
+export const OCU_MAC_TEAM_ID = "J9P29FA5BX";
+
+/**
+ * sha256 of the managed binary per release/platform, from the checksum-pinned tarballs. Verified
+ * before every launch of a managed copy, so a replaced or corrupted binary is never run silently.
+ */
+export const OCU_BINARY_SHA256: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
+  "1.1.7": {
+    "darwin-arm64": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81",
+    "darwin-x64": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81",
+  },
+  "0.3.6": {
+    "darwin-arm64": "abe51795827df19404de662beb69f5bc6262a1d1fdf35bab99f9978476678a58",
+    "darwin-x64": "abe51795827df19404de662beb69f5bc6262a1d1fdf35bab99f9978476678a58",
+    "linux-x64": "1e8d4cff6e6d96a5174d83934dc5b6eb11c4ccb9de794ad55c3e25dd070f5b6c",
+    "linux-arm64": "3f1fe9878c7f3341e4595e088f331e9da109c492733de8a01e8cce1c3b302794",
+    "win32-x64": "4c70eb1ed8c3fb77e4b8f7c8a89e4ed1ddaa475ff5a8f7c987493bc8b71b82b9",
+    "win32-arm64": "5534a0f21f50d2fcccb91b29fc8540b45fa1e2a4a1c81b8e30e204b0dc1c9fc5",
+  },
+});
 
 /** Scoped upstream options. The app-agent proxy stays enabled: disabling it makes macOS attribute
  * TCC checks to the responsible (daemon) process instead of the Open Computer Use app, so doctor
@@ -42,8 +65,15 @@ export function managedOcuBinaryPath(version = OCU_VERSION, platform = process.p
   return join(dir, platform === "win32" ? "open-computer-use.exe" : "open-computer-use");
 }
 
+/**
+ * The binary Frely runs: FRELY_COMPUTER_BIN override first, then a user-installed copy the owner
+ * explicitly opted into (verified at opt-in time), otherwise the pinned managed download.
+ */
 export function ocuBinaryPath(): string {
-  return process.env.FRELY_COMPUTER_BIN || managedOcuBinaryPath();
+  if (process.env.FRELY_COMPUTER_BIN) return process.env.FRELY_COMPUTER_BIN;
+  const choice = readRuntimeChoiceSync();
+  if (choice.source === "external" && choice.binary) return choice.binary;
+  return managedOcuBinaryPath();
 }
 
 export class OcuNotInstalledError extends Error {
@@ -116,7 +146,8 @@ export function needsPermissionText(text: string): boolean {
 
 /**
  * Checks permissions with the upstream runtime. macOS uses a passive JSON probe; the explicit CLI owns the macOS guide.
- * The binary lives under the Frely data directory, not on PATH, so the bare command is never available to the user.
+ * The managed binary lives under the Frely data directory; `frely link computer on` also installs
+ * `ocu`/`open-computer-use` shims in ~/.local/bin so the bare command works in a terminal.
  */
 export async function runOcuDoctor(binary: string = ocuBinaryPath()): Promise<string> {
   await access(binary).catch(() => { throw new OcuNotInstalledError(binary); });

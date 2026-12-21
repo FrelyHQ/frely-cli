@@ -50,7 +50,7 @@ test("digest-matching symlinks still do not qualify", { skip: process.platform =
   assert.equal(await upgradeManagedOcu({ ...options, install: async () => assert.fail("must not download") }), "skipped");
 });
 
-test("pinned tar verification and extraction fail safely then a later upgrade installs beside the old runtime", async (t) => {
+test("pinned tar verification and extraction fail safely then a later upgrade installs and prunes the old runtime", async (t) => {
   const { root, options, previous, target, put } = await setup(t);
   await put(previous, "previous-shipped-binary");
   const staging = join(root, "archive-input");
@@ -83,7 +83,8 @@ test("pinned tar verification and extraction fail safely then a later upgrade in
   assert.ok(results.every((result) => ["current", "updated"].includes(result)));
   assert.equal(await reachableOcuBinary(options), target);
   assert.equal(await readFile(target, "utf8"), "next-shipped-binary");
-  assert.equal(await readFile(previous, "utf8"), "previous-shipped-binary");
+  // Superseded managed versions are pruned once the pinned runtime is verified in place.
+  await assert.rejects(lstat(previous));
   if (process.platform !== "win32") await chmod(target, 0o755);
 });
 
