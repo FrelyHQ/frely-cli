@@ -127,7 +127,7 @@ test("same name in two workspaces is ambiguous without a selector and lists cand
   await skill(projectSkills(wsB), "test", "name: test\ndescription: b", "b body");
 
   const error = await rejectsCode(f.hub.read({ name: "test" }, f.context([wsA, wsB])), "skill_ambiguous");
-  assert.match(error.message, new RegExp(`project\\|${wsA.replaceAll("/", "\\/")}`, "u"));
+  assert.ok(error.message.includes(`project|${wsA}`));
   assert.match(error.message, /workspace and\/or project/u);
   assert.match((await f.hub.read({ name: "test", workspace: wsB }, f.context([wsA, wsB]))).content, /b body/u);
   await rejectsCode(f.hub.read({ name: "test", workspace: join(f.root, "elsewhere") }, f.context([wsA, wsB])), "skill_forbidden");
