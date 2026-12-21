@@ -71,8 +71,8 @@ test("a device that needs approval ends with 3 and the wait command", async () =
 test("permission durations: four tiers, narrowest default, long-term mapping by resource", async () => {
   const pending = () => text("Approval required", { structuredContent: { status: "pending", shortCode: "QWERTY" } });
   // No command named: the default suggestion is the 15-minute lease, and no command is sent.
-  const lease = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--no-wait"], pending);
-  assert.deepEqual(lease.calls[0]!.input, { device: "box", resource: "ssh", reason: "deploy", mode: "lease" });
+  const lease = await run(["permission", "request", "box", "--resource", "path:~/projects/app", "--reason", "build", "--no-wait"], pending);
+  assert.deepEqual(lease.calls[0]!.input, { device: "box", resource: "path:~/projects/app", reason: "build", tool: "files", mode: "lease" });
   assert.match(lease.err, /lease \(15 minutes\)/u);
   for (const mode of ["lease", "window", "week", "authorization"] as const) {
     const result = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--command", "ssh host true", "--mode", mode, "--no-wait"], pending);
@@ -81,8 +81,9 @@ test("permission durations: four tiers, narrowest default, long-term mapping by 
   }
   // Long-term: permanent only for a narrow folder (strong factor); anything else maps down to authorization, never up.
   const narrow = await run(["permission", "request", "box", "--resource", "path:/Users/wyatt/projects/app", "--reason", "build", "--mode", "permanent", "--no-wait"], pending);
-  assert.equal(narrow.calls[0]!.input.mode, "permanent");
-  assert.match(narrow.err, /strong factor/u);
+  assert.equal(narrow.calls[0]!.input.mode, "authorization");
+  assert.match(narrow.err, /actual mode: authorization/u);
+  assert.match(narrow.err, /owner may choose permanent \(choice D\).*strong factor/u);
   for (const resource of ["ssh", "path:~", "path:/Users/wyatt", "path:/"]) {
     const mapped = await run(["permission", "request", "box", "--resource", resource, "--reason", "x", "--mode", "permanent", "--no-wait"], pending);
     assert.equal(mapped.calls[0]!.input.mode, "authorization", resource);

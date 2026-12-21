@@ -47,7 +47,7 @@ export const CONTROLLER_USAGE = `Control your Frely devices from this computer.
   frely device permission wait <short code> [--then '<command>'] [--timeout <s>]
     Durations (default is the narrowest): once = this command only (default with --command); lease = 15 minutes (default without a command);
     window = 12 hours; week = 7 days; long-term = authorization (until the device authorization ends; Cloud up to 1 year)
-    or permanent (a narrow folder only; a strong factor — passkey or authenticator — is required, never an emailed code).
+    or permanent (the owner may choose it for a narrow folder only; a strong factor — passkey or authenticator — is required, never an emailed code; --mode permanent is sent as authorization).
     High-risk resources are capped at 12 hours by the server; the output names the actual mode when it caps or refuses a request.
     Confirm choices: A once, E lease (15 minutes), B window (12 hours), F week (7 days), C authorization (long-term), D permanent (long-term, narrow folder only).
   frely file put <local file | device:path>... [--json]  Share one file or 2–20 files as one link; prints the link first
@@ -608,10 +608,13 @@ export function resolvePermissionMode(requested: string | undefined, resource: s
   }
   const mode = requested as PermissionMode;
   if (mode === "once" && !command) throw new ControllerError("--mode once needs --command <text> naming the one command; without a command use --mode lease (15 minutes).", EXIT.cli);
-  if (mode === "permanent" && !isNarrowFolderResource(resource)) {
-    return { mode: "authorization", note: `Long-term for ${resource} maps to authorization, not permanent: permanent is only for a narrow folder (path:<folder>) and needs a strong factor. Actual mode: authorization.` };
+  if (mode === "permanent") {
+    // Permanent is the owner's to grant (choice D), never a client's to suggest: the request itself
+    // carries the long-term tier, authorization, and the owner may widen a narrow folder to permanent.
+    return isNarrowFolderResource(resource)
+      ? { mode: "authorization", note: "Long-term for this narrow folder is requested as authorization (actual mode: authorization); the owner may choose permanent (choice D) instead, which needs a strong factor (passkey or authenticator) and cannot be granted by an emailed code." }
+      : { mode: "authorization", note: `Long-term for ${resource} maps to authorization, not permanent: permanent is only for a narrow folder (path:<folder>) and needs a strong factor. Actual mode: authorization.` };
   }
-  if (mode === "permanent") return { mode, note: "Permanent is long-term for this narrow folder only and needs a strong factor (passkey or authenticator); an emailed code cannot grant it." };
   return { mode };
 }
 
@@ -623,7 +626,8 @@ function permissionModeNote(mode: PermissionMode, resolvedNote: string | undefin
   const lines: string[] = [];
   if (resolvedNote) lines.push(resolvedNote);
   if (result.isError === true) {
-    lines.push(`The server refused this request, so no duration was granted (requested mode: ${mode} — ${PERMISSION_MODE_LABELS[mode]}). High-risk resources are capped at 12 hours (window); if the refusal above is that cap, ask again with --mode window or narrower.`);
+    const capped = /cap|12 hours|high-risk/iu.test(resultText(result));
+    lines.push(`The server refused this request, so no duration was granted (requested mode: ${mode} — ${PERMISSION_MODE_LABELS[mode]}).${capped ? " High-risk resources are capped at 12 hours (window); ask again with --mode window or narrower." : ""}`);
   } else if (actual !== undefined && actual !== mode) {
     lines.push(`The server capped the duration: requested ${mode} (${PERMISSION_MODE_LABELS[mode]}), actual mode ${actual} (${PERMISSION_MODE_LABELS[actual]}). High-risk resources are capped at 12 hours (window).`);
   } else {
@@ -642,7 +646,9 @@ async function permissionCommand(args: string[], io: Output): Promise<number> {
     if (!device || parsed.positionals.length !== 1 || !resource || !reason) throw new ControllerError("Usage: frely device permission request <device> --resource <name> --reason <text> [--command <text>] [--cwd <dir>] [--mode once|lease|window|week|authorization|permanent]", EXIT.cli);
     const { mode, note } = resolvePermissionMode(parsed.values.get("--mode"), resource, command);
     return withController(io, async (controller) => {
-      const result = await controller.call("request_permission", { device, resource, reason, ...(command ? { command } : {}), ...(parsed.values.has("--cwd") ? { cwd: parsed.values.get("--cwd") } : {}), mode });
+      // No command named for a folder: that is the file-tools opening (tool=files), the one
+      // command-less device request the server takes; its default suggestion is the lease above.
+      const result = await controller.call("request_permission", { device, resource, reason, ...(command ? { command } : resource.startsWith("path:") ? { tool: "files" } : {}), ...(parsed.values.has("--cwd") ? { cwd: parsed.values.get("--cwd") } : {}), mode });
       const outcome = outcomeOf(result);
       const modeNote = permissionModeNote(mode, note, result);
       const shownOutcome: Outcome = { ...outcome, note: outcome.note ? `${modeNote}\n${outcome.note}` : modeNote };
