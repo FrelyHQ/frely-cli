@@ -1,9 +1,10 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, cp, lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { OCU_VERSION, ocuBinaryPath, pinnedOcuVersion } from "./ocu.js";
+import { OCU_BINARY_SHA256, OCU_VERSION, ocuBinaryPath, pinnedOcuVersion } from "./ocu.js";
+import { readRuntimeChoiceSync } from "./state.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -50,11 +51,24 @@ function layout(platform: NodeJS.Platform, arch: string): { member: string; kind
 /** Download the pinned tarball, verify its integrity, and install this platform's runtime. Idempotent. */
 export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promise<string> {
   if (!options.binaryPath && process.env.FRELY_COMPUTER_BIN) throw new OcuRuntimeError("extract_failed", "The computer-use override is not managed by Frely.");
+  if (!options.binaryPath && readRuntimeChoiceSync().source === "external") throw new OcuRuntimeError("extract_failed", "A user-installed open-computer-use is selected; switch back with `frely link computer runtime use managed` to use the managed runtime.");
   const target = options.binaryPath ?? ocuBinaryPath();
   const platform = options.platform ?? process.platform;
   const plan = layout(platform, options.arch ?? process.arch);
-  if (await lstat(target).then((entry) => entry.isFile(), () => false)) return target;
   const release = pinnedOcuVersion(platform);
+  if (await lstat(target).then((entry) => entry.isFile(), () => false)) {
+    // Re-verify the installed binary against the pinned hash before trusting it. A mismatch is
+    // moved aside (never run, never silently deleted) and the pinned release is installed fresh.
+    const expected = OCU_BINARY_SHA256[release]?.[`${platform}-${options.arch ?? process.arch}`];
+    if (!expected || options.integrity) return target;
+    const bytes = await readFile(target).catch(() => null);
+    if (bytes && createHash("sha256").update(bytes).digest("hex") === expected) return target;
+    const installDir = plan.kind === "app" ? dirname(dirname(dirname(dirname(target)))) : dirname(target);
+    await rename(installDir, `${installDir}.mismatch-${Date.now()}`).catch(() => undefined);
+    if (await lstat(target).then((entry) => entry.isFile(), () => false)) {
+      throw new OcuRuntimeError("integrity_mismatch", "The installed computer-use runtime does not match the pinned checksum and could not be replaced; remove it and run `frely link computer on` again.");
+    }
+  }
   const url = options.url ?? `https://registry.npmjs.org/open-computer-use/-/open-computer-use-${release}.tgz`;
   if (!url.startsWith("https://") && !(options.url && options.fetchImpl)) throw new OcuRuntimeError("download_failed", "The runtime must be downloaded over HTTPS.");
   const timeout = AbortSignal.timeout(45_000);

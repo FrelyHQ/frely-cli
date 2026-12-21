@@ -24,7 +24,7 @@ test("Agent help runs offline without authentication or credential-store access"
   for (const removed of ["whoami", "key.budget", "agent.invoke", "mcp.renew", "mcp.revoke", "mcp.service", "provider.finalize"]) {
     assert.ok(!help.commands.some(command => command.id === removed), removed);
   }
-  assert.equal(help.commands.find(command => command.id === "doctor")?.usage, "frely doctor [-v] [--json] | frely doctor computer [--json | --guide] | frely doctor agent [<id>] [--json]");
+  assert.equal(help.commands.find(command => command.id === "doctor")?.usage, "frely doctor [-v] [--json] | frely doctor computer [--json | --guide | --open-settings] | frely doctor agent [<id>] [--json]");
   assert.ok(!help.commands.some(command => ["status"].includes(command.id)));
   const ordinary = await execute(process.execPath, [fileURLToPath(new URL("./index.js", import.meta.url)), "--help"]);
   assert.ok(ordinary.stdout.includes("frely help --agent --json"));

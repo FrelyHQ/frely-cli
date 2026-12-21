@@ -945,7 +945,7 @@ async function main(): Promise<void> {
     if (area === "computer") {
       if (process.platform !== "darwin") {
         if (args.includes("--guide")) throw new Error("--guide is available on macOS only.");
-        stdout.write(await runComputerCommand(["doctor"]));
+        stdout.write(await runComputerCommand(["doctor", ...args.slice(2)]));
         return;
       }
       let guideInput: ReturnType<typeof createInterface> | undefined;
