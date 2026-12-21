@@ -100,3 +100,10 @@ test("a hash-mismatched pinned binary is not reachable; the verified previous re
   await put(managedOcuBinaryPath("1.1.7", "linux", binRoot), "genuine");
   assert.equal(await reachableOcuBinary(options), managedOcuBinaryPath("1.1.7", "linux", binRoot));
 });
+
+test("shims refuse a temporary target binary", async (t) => {
+  const { root } = await setup(t);
+  const home = join(root, "home");
+  const results = await installOcuShims(join(tmpdir(), "ocu-stub"), { home, platform: "darwin" });
+  assert.deepEqual(results.map(r => r.action), ["skipped-invalid", "skipped-invalid"]);
+});
