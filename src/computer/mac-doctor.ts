@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { describeOcuRuntime, type RuntimeDescription } from "./external.js";
 import { reachableOcuBinary } from "./managed-upgrade.js";
 import { ocuBinaryPath, runOcuDoctor } from "./ocu.js";
+import { fetchLockedUseStatus, formatLockedUse, lockedUseBlocker, type LockedUseStatus } from "./locked-use.js";
 
 const panes = {
   accessibility: ["Accessibility", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
@@ -23,12 +24,14 @@ interface DoctorDeps {
   describe?(): Promise<RuntimeDescription>;
   status(binary: string): Promise<string>;
   openPane(url: string): Promise<unknown>;
+  lockedUse?(binary: string): Promise<LockedUseStatus | null>;
 }
 const defaults: DoctorDeps = {
   runtime: async () => await reachableOcuBinary() ?? ocuBinaryPath(),
   describe: describeOcuRuntime,
   status: runOcuDoctor,
   openPane: url => promisify(execFile)("/usr/bin/open", [url], { timeout: 10_000 }),
+  lockedUse: fetchLockedUseStatus,
 };
 
 const settingsCommand = (url: string) => `open "${url}"`;
@@ -62,7 +65,14 @@ function expectedApp(binary: string) {
 export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: DoctorDeps = defaults): Promise<void> {
   const json = args.includes("--json");
   const guide = args.includes("--guide");
-  const openSettings = args.includes("--open-settings");
+  const openIndex = args.findIndex(arg => arg === "--open-settings" || arg.startsWith("--open-settings="));
+  const openSettings = openIndex >= 0;
+  const openValue = openIndex < 0 ? undefined
+    : args[openIndex]!.startsWith("--open-settings=") ? args[openIndex]!.slice("--open-settings=".length)
+    : ["accessibility", "screen-recording", "all"].includes(args[openIndex + 1] ?? "") ? args[openIndex + 1] : undefined;
+  if (openValue !== undefined && !["accessibility", "screen-recording", "all"].includes(openValue)) {
+    throw new Error("--open-settings takes accessibility, screen-recording or all; without a value it opens the missing panes.");
+  }
   if (guide && (json || !io.isTerminal)) throw new Error("--guide needs an interactive terminal and cannot be combined with --json.");
   const binary = await deps.runtime();
   const runtime = await deps.describe?.().catch(() => undefined);
@@ -75,14 +85,20 @@ export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: D
   const missing: Permission[] = (Object.keys(panes) as Permission[]).filter(
     key => !status || !(key === "accessibility" ? status.accessibilityTrusted : status.screenCaptureGranted));
   if (openSettings) {
-    // Explicit request: jump straight to the missing panes, terminal or not. Never grants anything.
-    for (const key of missing) await deps.openPane(panes[key][1]).catch(() => undefined);
+    // Explicit request: jump straight to the named pane(s), or the missing ones without a value.
+    // Terminal or not; never grants anything.
+    const targets: Permission[] = openValue === "all" ? ["accessibility", "screenRecording"]
+      : openValue === "accessibility" ? ["accessibility"]
+      : openValue === "screen-recording" ? ["screenRecording"] : missing;
+    for (const key of targets) await deps.openPane(panes[key][1]).catch(() => undefined);
   }
+  const lockedUse = await deps.lockedUse?.(binary).catch(() => null) ?? null;
   if (json || !io.isTerminal) {
     // Compact structured payload; --open-settings is the only UI side effect, and only when asked.
     const extra = {
       ...(runtime ? { runtime: { source: runtime.source, version: runtime.version, binary: runtime.binary, ...(runtime.appPath ? { appPath: runtime.appPath } : {}), installed: runtime.installed } } : {}),
       ...(missing.length ? { settingsCommands: Object.fromEntries(missing.map(key => [key, settingsCommand(panes[key][1])])) } : {}),
+      lockedUse, ...(lockedUseBlocker(lockedUse) ? { lockedUseBlocker: lockedUseBlocker(lockedUse) } : {}),
     };
     if (status) {
       let payload: Record<string, unknown> = {};
@@ -99,8 +115,9 @@ export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: D
     ? `  Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)})\n  Path: ${runtime.appPath ?? runtime.binary}\n`
     : `  Runtime: ${expectedApp(binary)}\n`);
   if (missing.length && !guide) {
-    for (const key of missing) io.write(`  Open ${panes[key][0]} settings: ${settingsCommand(panes[key][1])}  (or rerun with --open-settings)\n`);
+    for (const key of missing) io.write(`  Open ${panes[key][0]} settings: ${settingsCommand(panes[key][1])}  (or rerun with --open-settings ${key === "accessibility" ? "accessibility" : "screen-recording"})\n`);
   }
+  io.write(formatLockedUse(lockedUse));
   if ((!status && !guide) || (status?.allGranted && !guide)) return;
 
   const steps: Permission[] = (Object.keys(panes) as Permission[]).filter(

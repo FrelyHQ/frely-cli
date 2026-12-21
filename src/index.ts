@@ -86,6 +86,7 @@ import { getKeyBudget, KeyBudgetError, publicKeyBudgetError } from "./key-budget
 import { runNetwork, publicNetworkError } from "./network.js";
 import { runComputerCommand } from "./computer/command.js";
 import { runMacComputerDoctor } from "./computer/mac-doctor.js";
+import { runLockedUseCommand } from "./computer/locked-use.js";
 import { runComputerMcpServer } from "./computer/server.js";
 import { agentManifestUrl, installSkillAdapter, publicSkillAccessError, removeSkillAdapter, resolveAgentTarget, SkillAccessError, skillAdapterStatus } from "./skill/access.js";
 import { SKILL_HOSTS, type SkillHost, type SkillScope } from "./skill/managed.js";
@@ -943,6 +944,7 @@ async function main(): Promise<void> {
     const area = args[1] !== undefined && !args[1].startsWith("-") ? args[1] : undefined;
     const json = args.includes("--json");
     if (area === "computer") {
+      if (args[2] === "locked-use") { stdout.write(await runLockedUseCommand(args.slice(3))); return; }
       if (process.platform !== "darwin") {
         if (args.includes("--guide")) throw new Error("--guide is available on macOS only.");
         stdout.write(await runComputerCommand(["doctor", ...args.slice(2)]));
