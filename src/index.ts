@@ -121,12 +121,14 @@ import { registerEmail } from "./skill/registration.js";
 import { claimInstall, ItemNotFoundError, resolveItem, type ResolvedItem } from "./skill/resolve.js";
 import { ApprovalRequiredError, type Approval } from "./skill/cloud-item.js";
 import { createInterface } from "node:readline/promises";
+import { configSetupJson, runConfigWizard } from "./wizard-cli.js";
+import { formatConfigSetup } from "./skill/config-wizard.js";
 import { runUninstall } from "./uninstall.js";
 
 
 
 const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--manifest <file>] [--json]";
-const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--api-key-stdin] [--json]";
+const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
 
 /**
  * Where to ask for the current entry Skill text. A relay that cannot be read from the local config, or a configured address that is not
@@ -625,6 +627,34 @@ async function main(): Promise<void> {
       }
       return;
     }
+    if (args[1] === "config-setup") {
+      const usage = "Usage: frely item config-setup <username/name> [--config-scope global|project|skip] [--project <dir>] [--json]";
+      const ref = args[2];
+      if (!ref || ref.startsWith("-") || !/^[^/@]+\/[^/@]+$/u.test(ref)) throw new Error(usage);
+      const configScopeArg = option(args, "--config-scope");
+      if (configScopeArg !== undefined && !["global", "project", "skip"].includes(configScopeArg)) throw new Error(usage);
+      const resolvedItem = await resolveItem(ref, callCloudTool);
+      if (resolvedItem === null || resolvedItem.kind !== "skill") throw new Error(`${ref} is not a Skill this account can see.`);
+      const slug = ref.split("/")[1]!.split("@")[0]!;
+      const outcome = await runConfigWizard({
+        skill: slug, manifest: (resolvedItem.manifest ?? null) as SkillCapabilityManifest,
+        interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) && !args.includes("--json"),
+        ...(configScopeArg ? { configScope: configScopeArg as "global" | "project" | "skip" } : {}),
+        ...(option(args, "--project") ? { projectDir: option(args, "--project")! } : {}),
+        write: (text) => { stdout.write(text); },
+      });
+      if (outcome === null) {
+        if (args.includes("--json")) stdout.write(`${JSON.stringify({ skill: slug, complete: true, fields: [] })}\n`);
+        else stdout.write(`${ref} declares no saved-data fields; nothing to configure.\n`);
+        return;
+      }
+      if (args.includes("--json")) { stdout.write(`${JSON.stringify(configSetupJson(outcome))}\n`); return; }
+      if (outcome.writtenScope === null) {
+        stdout.write(formatConfigSetup(outcome.plan));
+        if (!outcome.plan.complete) stdout.write("Run this in a terminal to type the missing fields here, or have the agent call secret_drop with the targets --json prints; values never pass through the agent.\n");
+      }
+      return;
+    }
     if (args[1] === "config-sync") {
       const action = args[2] && !args[2].startsWith("-") ? args[2] : "status";
       const usage = "Usage: frely item config-sync [status|sync|pull|push|recover] [--project <dir>] [--secret on|off] [--attachments <skill> on|off] [--json]";
@@ -795,7 +825,7 @@ async function main(): Promise<void> {
     const itemRef = args[2];
     if (!itemRef || itemRef.startsWith("-")) throw new Error(ITEM_INSTALL_USAGE);
     // An option this command does not know is an error, not a silent no-op (a host that adds --wait would otherwise think it waited).
-    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait", "--confirm-requirements"]);
+    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code", "--config-scope"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait", "--confirm-requirements"]);
     for (let i = 3; i < args.length; i++) {
       const arg = args[i]!;
       if (valueFlags.has(arg)) { i++; continue; }
@@ -924,8 +954,21 @@ async function main(): Promise<void> {
       stdout.write(`${accountLine}MCP: ${value.name}\nPath: ${value.path}\n${linkLines(value.links)}Tools: ${value.tools}\nThe Skill calls this MCP through frely item tools|call; no MCP client configuration is needed. Restart or reload the agent session so it rescans Skills.\n`);
       return;
     }
-    if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ...value, ...extra, ...(entry ? { entrySkill: entry.path } : {}) })}\n`); return; }
+    const configScopeArg = option(args, "--config-scope");
+    if (configScopeArg !== undefined && !["global", "project", "skip"].includes(configScopeArg)) throw new Error(`--config-scope must be global, project or skip.\n${ITEM_INSTALL_USAGE}`);
+    const wizard = value.kind === "skill" ? await runConfigWizard({
+      skill: value.slug, manifest: value.capabilityManifest,
+      interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) && !args.includes("--json"),
+      ...(configScopeArg ? { configScope: configScopeArg as "global" | "project" | "skip" } : {}),
+      ...(dir ? { projectDir: dir } : {}),
+      write: (text) => { stdout.write(text); },
+    }).catch(() => null) : null;
+    if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ...value, ...extra, ...(entry ? { entrySkill: entry.path } : {}), ...(wizard ? { configSetup: configSetupJson(wizard) } : {}) })}\n`); return; }
     stdout.write(`${accountLine}${value.kind === "prompt" ? "Prompt" : "Skill"}: ${value.name} (v${value.version})\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
+    if (wizard && !wizard.plan.complete && wizard.writtenScope === null) {
+      stdout.write(formatConfigSetup(wizard.plan));
+      stdout.write(`Fill them without telling an agent the values: run frely item config-setup ${itemRef} in a terminal, or have the agent use secret_drop with the targets frely item config-setup ${itemRef} --json prints.\n`);
+    } else if (wizard?.plan.complete && wizard.writtenScope === null) stdout.write(formatConfigSetup(wizard.plan));
     if (value.preflight.checks.length > 0 || value.preflight.unsandboxed) stdout.write(`${formatPreflight(value.preflight)}\n`);
     if (value.premium === "installed") stdout.write("Paid part: installed\n");
     if (value.premium === "pass_required") stdout.write(`Paid part: not installed. Buy a pass in the marketplace or with frely api call passes.buy --json '{"productKind":"cloud_skill","productId":"${value.id}","duration":"monthly"}', then run this command again.\n`);

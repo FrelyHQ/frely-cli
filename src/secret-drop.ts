@@ -1,5 +1,7 @@
 import { createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, type KeyObject } from "node:crypto";
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { mergeFlatYaml } from "./yaml-fields.js";
 import { userInfo } from "node:os";
 import { isAbsolute } from "node:path";
 import { observeIdentity } from "./trust/observe.js";
@@ -32,7 +34,7 @@ const HOST = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MODE = /^[0-7]{3,4}$/u;
 
 export const SECRET_DROP_FIELD_TYPES = ["password", "text", "number", "textarea"] as const;
-export const SECRET_DROP_FORMATS = ["raw", "env", "json"] as const;
+export const SECRET_DROP_FORMATS = ["raw", "env", "json", "yaml"] as const;
 export interface SecretDropField { name: string; label: string; type: (typeof SECRET_DROP_FIELD_TYPES)[number]; required: boolean; max?: number }
 export interface SecretDropFileTarget { kind: "file" | "ssh_file"; path: string; owner: string; group: string; mode: string; host?: string; fields?: SecretDropField[]; format?: (typeof SECRET_DROP_FORMATS)[number] }
 /** Unlocks the Bitwarden vault on this computer; the value is its master password and goes to `unlockVault`, never to a file. */
@@ -72,6 +74,7 @@ function parseFields(t: Record<string, unknown>): { fields?: SecretDropField[]; 
   if (!(SECRET_DROP_FORMATS as readonly unknown[]).includes(format)) return bad("unknown format");
   if (format === "raw" && fields.length !== 1) return bad("raw needs exactly one field");
   if (format === "env" && fields.some((f) => f.type === "textarea")) return bad("env cannot hold a multi-line field");
+  if (format === "yaml" && fields.some((f) => f.type === "textarea")) return bad("yaml cannot hold a multi-line field");
   return { fields, format: format as (typeof SECRET_DROP_FORMATS)[number] };
 }
 
@@ -92,6 +95,7 @@ export function renderSecretFields(target: Pick<SecretDropFileTarget, "fields" |
   }
   if (target.format === "raw") return Buffer.from(out[target.fields[0]!.name]!, "utf8");
   if (target.format === "json") return Buffer.from(`${JSON.stringify(out, null, 2)}\n`, "utf8");
+  if (target.format === "yaml") return Buffer.from(mergeFlatYaml("", Object.entries(out).filter(([, v]) => v !== "")), "utf8");
   return Buffer.from(Object.entries(out).map(([k, v]) => `${k}=${v}\n`).join(""), "utf8");
 }
 
@@ -124,6 +128,7 @@ export function parseSecretDropTarget(value: unknown): SecretDropTarget {
   if (t.kind === "ssh_file" && (typeof t.host !== "string" || !HOST.test(t.host))) return bad("host must be an ssh alias");
   if (t.kind === "file" && t.host !== undefined) return bad("a local file has no host");
   if (Object.keys(t).some((key) => !["kind", "path", "owner", "group", "mode", "host", "fields", "format"].includes(key))) return bad("unknown property");
+  if (t.format === "yaml" && t.kind === "ssh_file") return bad("yaml merges into a local file only, not an ssh_file");
   return { kind: t.kind, path: t.path, owner: t.owner, group: t.group, mode: t.mode, ...(t.kind === "ssh_file" ? { host: t.host as string } : {}), ...parseFields(t) };
 }
 
@@ -278,6 +283,21 @@ export async function applySecretDrop(args: Record<string, unknown>, deps: Secre
   let secret: Buffer;
   try { secret = renderSecretFields(target, decrypted); } catch (error) { decrypted.fill(0); throw error; }
   if (secret !== decrypted) decrypted.fill(0);
+  if (target.format === "yaml") {
+    // A Skill config file keeps the keys it already has: the typed fields merge into the flat mapping instead of
+    // replacing the file. An existing file this account cannot read is refused, never clobbered.
+    const existing = await readFile(target.path, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return "";
+      throw new Error(`The existing file at ${target.path} could not be read to merge into, so nothing was written.`);
+    });
+    const entries = secret.toString("utf8").split("\n").filter(Boolean).map((line) => {
+      const at = line.indexOf(": ");
+      return [line.slice(0, at), JSON.parse(line.slice(at + 2)) as string] as const;
+    });
+    const merged = Buffer.from(mergeFlatYaml(existing, entries), "utf8");
+    secret.fill(0);
+    secret = merged;
+  }
   try {
     const { command, args: argv } = writerCommand(target);
     const result = await (deps.run ?? defaultRunner)(command, argv, secret);
