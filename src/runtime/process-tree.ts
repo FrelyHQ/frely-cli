@@ -28,6 +28,9 @@ export async function terminateProcessTree(child: ChildProcess): Promise<void> {
 /** Output kept per stream when a command fails, so the caller can see why (for example a sandbox denial). */
 const FAILURE_OUTPUT_BYTES = 4096;
 
+/** Where one command's time went on the device, in milliseconds. `queueMs` waiting for a free slot, `prepMs` sandbox wrap and git guard, `execMs` the command itself. */
+export interface CommandTiming { queueMs?: number; prepMs?: number; execMs?: number }
+
 /** A non-zero exit. The first message line is stable; stderr/stdout tails and an optional hint follow it. */
 export class CommandFailedError extends Error {
   constructor(readonly exitCode: number | null, readonly stdout: string, readonly stderr: string, hint?: string) {

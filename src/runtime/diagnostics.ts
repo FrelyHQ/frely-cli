@@ -7,6 +7,10 @@ export interface DiagnosticContext {
   method?: string;
   tool?: string;
   durationMs?: number;
+  /** Where a shell command spent its time on the device: waiting for a slot, preparing the sandbox, running. */
+  queueMs?: number;
+  prepMs?: number;
+  execMs?: number;
   inflight?: number;
   rpcErrorCode?: number;
   /** WebSocket close code received from the relay; absent when the connection dropped without a close frame. */
@@ -50,6 +54,9 @@ export function diagnostic(log: DiagnosticLog | undefined, event: string, contex
       ...(context.method ? { method: methods.has(context.method) ? context.method : "unknown" } : {}),
       ...(context.tool ? { tool: tools.has(context.tool) ? context.tool : "unknown" } : {}),
       ...(context.durationMs !== undefined ? { durationMs: Math.max(0, Math.round(context.durationMs)) } : {}),
+      ...(context.queueMs !== undefined ? { queueMs: Math.max(0, Math.round(context.queueMs)) } : {}),
+      ...(context.prepMs !== undefined ? { prepMs: Math.max(0, Math.round(context.prepMs)) } : {}),
+      ...(context.execMs !== undefined ? { execMs: Math.max(0, Math.round(context.execMs)) } : {}),
       ...(context.inflight !== undefined ? { inflight: Math.max(0, Math.min(1_000, Math.round(context.inflight))) } : {}),
       ...(Number.isSafeInteger(context.rpcErrorCode) ? { rpcErrorCode: context.rpcErrorCode } : {}),
       ...(Number.isSafeInteger(context.closeCode) ? { closeCode: context.closeCode } : {}),

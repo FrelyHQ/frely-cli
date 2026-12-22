@@ -84,7 +84,11 @@ test("real Relay frames isolate reused client IDs and cancel only the addressed 
     for (const [id, text] of [["relay-request-aaa", "client A"], ["relay-request-bbb", "client B"]]) {
       const result = await response(id!);
       assert.equal(result.ok, true);
-      assert.deepEqual(result.payload, { jsonrpc: "2.0", id: 0, result: { content: [{ type: "text", text }] } });
+      // The device adds the relay id and its own timing to a tool result's _meta; the rest of the response is unchanged.
+      const payload = result.payload as { jsonrpc: string; id: number; result: { content: unknown[]; _meta: Record<string, unknown> } };
+      assert.deepEqual({ ...payload, result: { content: payload.result.content } }, { jsonrpc: "2.0", id: 0, result: { content: [{ type: "text", text }] } });
+      assert.equal(payload.result._meta["frely/requestId"], id);
+      assert.equal(typeof (payload.result._meta["frely/timing"] as { daemonMs?: unknown }).daemonMs, "number");
     }
     call("relay-request-ccc", "run_command", { command: "node hold.cjs", timeoutMs: 5000 });
     let pid = 0;

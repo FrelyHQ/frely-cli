@@ -5,6 +5,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { createMcpServer, type McpRuntimeOptions } from "./mcp.js";
 import type { LocalSkillAccess } from "./local-skill.js";
 import type { RelaySession } from "./relay-session.js";
+import type { CommandTiming } from "./process-tree.js";
 
 type RequestId = string | number;
 
@@ -18,6 +19,8 @@ type Pending = {
 export class RelayMcpSession implements RelaySession {
   private readonly pending = new Map<RequestId, Pending>();
   private readonly relayRequests = new Map<string, string>();
+  /** Device-side timing of the shell command behind a relay id, held until its response is built. */
+  private readonly timings = new Map<string, CommandTiming>();
   private readonly transport = new RelayMcpTransport(this.pending, this.relayRequests);
 
   private server: Awaited<ReturnType<typeof createMcpServer>> | undefined;
@@ -41,6 +44,14 @@ export class RelayMcpSession implements RelaySession {
         if (pending) diagnostic(options.log, "mcp.tool_failed", { requestId: pending.relayId, tool }, error);
         options.onToolError?.(requestId, tool, error);
       },
+      onCommandTiming: (requestId, tool, timing) => {
+        const pending = session.pending.get(requestId);
+        if (pending) {
+          session.timings.set(pending.relayId, { ...timing });
+          diagnostic(options.log, "mcp.command_timing", { requestId: pending.relayId, tool, ...timing });
+        }
+        options.onCommandTiming?.(requestId, tool, timing);
+      },
     });
     session.server = server;
     await server.connect(session.transport);
@@ -55,7 +66,8 @@ export class RelayMcpSession implements RelaySession {
     const started = performance.now();
     diagnostic(this.log, "mcp.request_started", context);
     try {
-      const response = await this.dispatch(payload, relayId);
+      const response = withFrelyMeta(await this.dispatch(payload, relayId), context.method, relayId, this.timings.get(relayId), performance.now() - started);
+      this.timings.delete(relayId);
       const result = response as { error?: { code?: number }; result?: { isError?: boolean } } | null;
       diagnostic(this.log, "mcp.request_completed", {
         ...context, durationMs: performance.now() - started,
@@ -64,6 +76,7 @@ export class RelayMcpSession implements RelaySession {
       });
       return response;
     } catch (error) {
+      this.timings.delete(relayId);
       diagnostic(this.log, "mcp.request_failed", { ...context, durationMs: performance.now() - started }, error);
       throw error;
     }
@@ -114,6 +127,19 @@ export class RelayMcpSession implements RelaySession {
     await this.server?.close();
     await this.transport.close();
   }
+}
+
+/**
+ * Put the relay envelope id and the device-side timing into a tool result's `_meta`, so a client can see where a slow command spent its time
+ * and line the call up with the relay and device logs. Only `tools/call` results get it; every other response is returned as it is.
+ */
+export function withFrelyMeta(response: unknown, method: string | undefined, relayId: string, timing: CommandTiming | undefined, daemonMs: number): unknown {
+  if (method !== "tools/call" || !response || typeof response !== "object") return response;
+  const message = response as { result?: unknown };
+  if (!message.result || typeof message.result !== "object" || Array.isArray(message.result)) return response;
+  const result = message.result as { _meta?: unknown };
+  const meta = result._meta && typeof result._meta === "object" && !Array.isArray(result._meta) ? result._meta as Record<string, unknown> : {};
+  return { ...message, result: { ...result, _meta: { ...meta, "frely/requestId": relayId, "frely/timing": { ...timing, daemonMs: Math.max(0, Math.round(daemonMs)) } } } };
 }
 
 class RelayMcpTransport implements Transport {
