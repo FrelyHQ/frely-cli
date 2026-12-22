@@ -11,8 +11,9 @@ import type { MaintenanceGate } from "../update/maintenance.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { ProcessManager } from "./process-manager.js";
-import type { CommandTiming } from "./process-tree.js";
+import { ProcessManager, type ProcessExit } from "./process-manager.js";
+import { CommandFailedError, type CommandTiming } from "./process-tree.js";
+import { CommandRecordStore, commandFingerprint, type CommandRecord } from "./command-records.js";
 import { FairRwScheduler } from "./scheduler.js";
 import { safeEnv, Workspace } from "./workspace.js";
 
@@ -44,6 +45,8 @@ interface ToolFlags {
 }
 
 export interface McpRuntimeOptions {
+  /** The device service's record of commands, shared by its sessions so an idempotency key and a process outlive one session. Without it the session keeps its own, in memory. */
+  records?: CommandRecordStore;
   maintenance?: MaintenanceGate;
   assertAuthorized?: () => void | Promise<void>;
   signal?: AbortSignal;
@@ -163,7 +166,8 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
   const workspaceScheduler = new FairRwScheduler(4, assertAuthorized);
   const commandScheduler = new FairRwScheduler(maxConcurrentCommands, assertAuthorized);
   const processScheduler = new FairRwScheduler(64, assertAuthorized);
-  const processes = new ProcessManager();
+  const records = options.records ?? new CommandRecordStore();
+  const processes = new ProcessManager({ onExit: (exit) => records.finishProcess(exit.id, exitPatch(exit)) });
   const unregister = options.maintenance?.registerProcesses(() => processes.list().filter((p) => p.running).length);
   const server = new Server({ name: "frely-cli", version: VERSION }, { capabilities: { tools: {} } });
 
@@ -210,7 +214,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
     tool("read", "Read the workspace. action=list lists a directory, or returns type/size/mtime for a file; read returns a UTF-8 file (max 1 MiB), or lines startLine..endLine; encoding=base64 returns any file as base64 with its sha256, encoding=image returns a png/jpeg/gif/webp the model can see (both max 1 MiB); search finds `query` in file contents; find matches file names (*, **, ?); roots lists workspace roots. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { action: { type: "string", enum: ["list", "read", "search", "find", "roots"] }, path: stringSchema("Relative path", "."), encoding: { type: "string", enum: ["utf8", "base64", "image"], default: "utf8" }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, query: { type: "string" }, regex: boolSchema(false), caseSensitive: boolSchema(false), maxResults: intSchema(100, 1, 1000), contextLines: intSchema(0, 0, 10) }, { readOnly: true, destructive: false, openWorld: false }),
     tool("edit_file", "Change a UTF-8 workspace file: `content` atomically writes the whole file, creating parent directories (overwrite=true to replace one); `contentBase64` does the same for binary data (max 1 MiB decoded); `edits` replaces line ranges. Delete, move and mkdir with process. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { path: stringSchema("Relative path"), content: { type: "string" }, contentBase64: { type: "string" }, overwrite: boolSchema(false), edits: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", additionalProperties: false, required: ["startLine", "endLine", "replacement"], properties: { startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, replacement: { type: "string" } } } } }, { readOnly: false, destructive: true, openWorld: false, idempotent: false }),
     tool("web_fetch", "Read a public http(s) URL (GET or HEAD, ports 80, 443) from this device's network; private addresses are refused. Read-only: it cannot send a request body. Returns status, content type and body text up to maxBytes. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { url: { type: "string" }, method: { type: "string", enum: ["GET", "HEAD"], default: "GET" }, headers: { type: "object", additionalProperties: { type: "string" } }, maxBytes: intSchema(262144, 1, 1048576), timeoutMs: intSchema(30000, 100, 120000) }, { readOnly: true, destructive: false, openWorld: true }),
-    tool("process", "Run shell commands as the current OS user, inside the OS sandbox, and refused when this device cannot sandbox them unless the owner turned the sandbox off: credential folders blocked (ask with request_permission), writes limited to workspace and temp, network to HTTP(S) and ssh (the connection needs no approval, but reading ~/.ssh config and keys does: request_permission resource=ssh). action=run waits up to timeoutMs and returns output; start returns an id for longer tasks; read returns output after stdoutCursor/stderrCursor; write sends `input` to stdin; list; stop. concurrency=exclusive for commands that change shared repo, dependency or build state.", { action: { type: "string", enum: ["run", "start", "read", "write", "list", "stop"] }, command: { type: "string" }, cwd: stringSchema("Relative path", "."), timeoutMs: intSchema(30000, 100, 120000), concurrency: { type: "string", enum: ["parallel", "exclusive"], default: "parallel" }, processId: { type: "string" }, stdoutCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), stderrCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), input: { type: "string" }, vaultItem: stringSchema("run/start only: name of a Bitwarden secure note on this device; its fields become environment variables of the command (values never shown; replaced with *** in output). Save one with secret_drop target vault_item name+fields.") }, { readOnly: false, destructive: true, openWorld: true, idempotent: false }),
+    tool("process", "Run shell commands as the current OS user, inside the OS sandbox, and refused when this device cannot sandbox them unless the owner turned the sandbox off: credential folders blocked (ask with request_permission), writes limited to workspace and temp, network to HTTP(S) and ssh (the connection needs no approval, but reading ~/.ssh config and keys does: request_permission resource=ssh). action=run waits up to timeoutMs and returns output; start returns an id for longer tasks; read returns output after stdoutCursor/stderrCursor; write sends `input` to stdin; list; stop; status returns the record of an earlier run or start (state, exit code, output tail) by idempotencyKey or processId, or the recent ones. Give run or start an idempotencyKey to retry safely: the same key with the same command never runs twice, a repeat returns the stored result (a command stopped before it finished may run again). concurrency=exclusive for commands that change shared repo, dependency or build state.", { action: { type: "string", enum: ["run", "start", "read", "write", "list", "stop", "status"] }, command: { type: "string" }, cwd: stringSchema("Relative path", "."), timeoutMs: intSchema(30000, 100, 120000), concurrency: { type: "string", enum: ["parallel", "exclusive"], default: "parallel" }, idempotencyKey: stringSchema("run/start: a key you choose (1-128 of letters, digits, . _ : -) so a retried call never runs the command twice; status: look the record up by it."), processId: { type: "string" }, stdoutCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), stderrCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), input: { type: "string" }, vaultItem: stringSchema("run/start only: name of a Bitwarden secure note on this device; its fields become environment variables of the command (values never shown; replaced with *** in output). Save one with secret_drop target vault_item name+fields.") }, { readOnly: false, destructive: true, openWorld: true, idempotent: false }),
   ] }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -318,7 +322,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         return { content: [{ type: "text" as const, text: "The service is upgrading itself to the latest signed Frely release. No approval is needed. It installs once running work is finished, then restarts and reconnects on its own; this connection may drop briefly. Check with frely doctor." }] };
       }
       vault = await vaultEnvFor(name, args, request.params._meta);
-      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault, timing);
+      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault, timing, records);
       const result = vault ? hideSecrets(dispatched, vault.secrets) : dispatched;
       if (result instanceof ImageResult) {
         return { content: [{ type: "image" as const, data: result.data, mimeType: result.mimeType }, { type: "text" as const, text: JSON.stringify(result.meta) }] };
@@ -395,6 +399,7 @@ async function dispatch(
   transferAllowed = false,
   vault?: VaultEnv,
   timing: CommandTiming = {},
+  records?: CommandRecordStore,
 ): Promise<unknown> {
   const guarded = <T>(work: () => Promise<T>) => async () => { signal.throwIfAborted(); return work(); };
   // Directories the owner approved on the web (`path:` grants) act as workspaces for this call only; nothing is stored here.
@@ -424,22 +429,23 @@ async function dispatch(
   // Merged tools route to the former per-action tools, which still answer under their old names.
   const merged = ({
     read: { list: "list_directory", read: "read_file", search: "search_files", find: "find_files", roots: "workspace_info" },
-    process: { run: "run_command", start: "start_process", list: "list_processes", read: "read_process", write: "write_process", stop: "stop_process" },
+    process: { run: "run_command", start: "start_process", list: "list_processes", read: "read_process", write: "write_process", stop: "stop_process", status: "process_status" },
   } as Record<string, Record<string, string>>)[name];
   if (merged) {
     const action = textArg(args, "action");
     const mapped = Object.hasOwn(merged, action) ? merged[action] : undefined;
     if (!mapped) throw new Error(`action must be one of ${Object.keys(merged).join(", ")}.`);
     const routed = mapped === "find_files" ? { ...args, pattern: args.query } : args;
-    return dispatch(mapped, routed, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault);
+    return dispatch(mapped, routed, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault, timing, records);
   }
   if (name === "edit_file") {
     if ([args.content, args.contentBase64, args.edits].filter((value) => value !== undefined).length !== 1) throw new Error("Pass exactly one of content, contentBase64 or edits.");
-    return dispatch(args.edits === undefined ? "write_file" : "apply_patch", args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault);
+    return dispatch(args.edits === undefined ? "write_file" : "apply_patch", args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault, timing, records);
   }
 
   // Process-management tools address a process id, not a path: no workspace routing.
   if (name === "list_processes") return processRead(async () => processes.list());
+  if (name === "process_status") return processRead(async () => recordStatus(records, processes, args));
   if (name === "read_process") return processRead(async () => processes.read(textArg(args, "processId"), intArg(args, "stdoutCursor", 0, 0, Number.MAX_SAFE_INTEGER), intArg(args, "stderrCursor", 0, 0, Number.MAX_SAFE_INTEGER)));
   if (name === "write_process") return processRead(() => processes.write(textArg(args, "processId"), textArg(args, "input")));
   if (name === "stop_process") return processRead(() => processes.stop(textArg(args, "processId")));
@@ -530,30 +536,137 @@ async function dispatch(
   if (name === "run_command") {
     const command = textArg(args, "command");
     const timeoutMs = intArg(args, "timeoutMs", 30000, 100, 120000);
-    let started = false;
-    const entered = performance.now();
-    const work = () => { started = true; timing.queueMs = Math.round(performance.now() - entered); return workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env, timing); };
-    // Waiting for a free slot counts against the same timeout: otherwise queue time plus run time outlasts the relay's wait,
-    // the call is cancelled with no answer, and the client retries into a longer queue.
-    const queueLimit = AbortSignal.timeout(timeoutMs);
-    const queued = AbortSignal.any([signal, queueLimit]);
-    const run = concurrencyArg(args) === "exclusive" ? commandScheduler.write(guarded(work), queued) : commandScheduler.read(guarded(work), queued);
-    return run.catch((error: unknown) => {
-      // A command that never got a slot still reports how long it waited.
-      if (!started) timing.queueMs = Math.round(performance.now() - entered);
-      if (!started && queueLimit.aborted && !signal.aborted) throw new Error(`The device is busy: the command waited ${timeoutMs} ms for other commands to finish and did not start. Try again, or use process start for long commands.`);
-      throw error;
-    });
+    const execute = () => {
+      let started = false;
+      const entered = performance.now();
+      const work = () => { started = true; timing.queueMs = Math.round(performance.now() - entered); return workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env, timing); };
+      // Waiting for a free slot counts against the same timeout: otherwise queue time plus run time outlasts the relay's wait,
+      // the call is cancelled with no answer, and the client retries into a longer queue.
+      const queueLimit = AbortSignal.timeout(timeoutMs);
+      const queued = AbortSignal.any([signal, queueLimit]);
+      const run = concurrencyArg(args) === "exclusive" ? commandScheduler.write(guarded(work), queued) : commandScheduler.read(guarded(work), queued);
+      return run.catch((error: unknown) => {
+        // A command that never got a slot still reports how long it waited.
+        if (!started) timing.queueMs = Math.round(performance.now() - entered);
+        if (!started && queueLimit.aborted && !signal.aborted) throw new Error(`The device is busy: the command waited ${timeoutMs} ms for other commands to finish and did not start. Try again, or use process start for long commands.`);
+        throw error;
+      });
+    };
+    const key = idempotencyKeyArg(args);
+    if (key === undefined || !records) return execute();
+    const cwdArg = textArg(args, "cwd", ".");
+    return runOnce(records, { key, fingerprint: commandFingerprint(["run", command, cwdArg, optionalTextArg(args, "vaultItem") ?? null]), command, cwd: cwdArg }, execute, signal, vault?.secrets);
   }
   if (name === "start_process") {
     const command = textArg(args, "command");
+    const key = idempotencyKeyArg(args);
+    const cwdArg = textArg(args, "cwd", ".");
     return processRead(async () => {
-      const cwdPath = await workspace.processCwd(relativeInput);
-      signal.throwIfAborted();
-      return processes.start(command, cwdPath, { ...safeEnv(), ...vault?.env }, workspace.root, pathGrants, vault?.secrets);
+      const begun = records ? await records.begin({ kind: "start", ...(key === undefined ? {} : { key }), fingerprint: commandFingerprint(["start", command, cwdArg, optionalTextArg(args, "vaultItem") ?? null]), command, cwd: cwdArg }) : undefined;
+      if (begun?.outcome === "conflict") throw new Error(KEY_CONFLICT);
+      if (begun?.outcome === "existing") return replayStart(begun.record, processes);
+      try {
+        const cwdPath = await workspace.processCwd(relativeInput);
+        signal.throwIfAborted();
+        const started = await processes.start(command, cwdPath, { ...safeEnv(), ...vault?.env }, workspace.root, pathGrants, vault?.secrets);
+        if (begun) records!.attachProcess(begun.record.id, started.id);
+        return started;
+      } catch (error) {
+        if (begun) records!.finish(begun.record.id, { state: "aborted", reason: errorText(error, vault?.secrets) });
+        throw error;
+      }
     });
   }
   throw new Error(`Unknown tool: ${name}`);
+}
+
+const KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
+const KEY_CONFLICT = "This idempotencyKey was already used for a different command. Use a new key for a different command.";
+
+function idempotencyKeyArg(args: Record<string, unknown>): string | undefined {
+  const key = optionalTextArg(args, "idempotencyKey");
+  if (key === undefined) return undefined;
+  if (!KEY_PATTERN.test(key)) throw new Error("idempotencyKey must be 1-128 characters of letters, digits and . _ : -");
+  return key;
+}
+
+const errorText = (error: unknown, secrets?: readonly string[]): string => {
+  const text = error instanceof Error ? error.message : "Local tool failed.";
+  return secrets?.length ? hideSecrets(text, secrets) : text;
+};
+
+/** Runs a command once per idempotency key: a repeat gets the stored result, or waits for the run that is still going. */
+async function runOnce(
+  records: CommandRecordStore,
+  claim: { key: string; fingerprint: string; command: string; cwd: string },
+  execute: () => Promise<unknown>,
+  signal: AbortSignal,
+  secrets?: readonly string[],
+): Promise<unknown> {
+  const begun = await records.begin({ kind: "run", ...claim });
+  if (begun.outcome === "conflict") throw new Error(KEY_CONFLICT);
+  if (begun.outcome === "existing") return replayRun(begun.record.state === "running" ? await records.waitFor(begun.record.id, signal) : begun.record);
+  const mask = (text: unknown) => typeof text === "string" ? (secrets?.length ? hideSecrets(text, secrets) : text) : undefined;
+  try {
+    const value = await execute() as { stdout?: unknown; stderr?: unknown };
+    const stdout = mask(value?.stdout);
+    const stderr = mask(value?.stderr);
+    records.finish(begun.record.id, { state: "succeeded", exitCode: 0, ...(stdout === undefined ? {} : { stdout }), ...(stderr === undefined ? {} : { stderr }) });
+    return value;
+  } catch (error) {
+    if (error instanceof CommandFailedError && typeof error.exitCode === "number") {
+      records.finish(begun.record.id, { state: "failed", exitCode: error.exitCode, stdout: mask(error.stdout) ?? "", stderr: mask(error.stderr) ?? "", message: errorText(error, secrets) });
+    } else {
+      records.finish(begun.record.id, { state: "aborted", reason: errorText(error, secrets) });
+    }
+    throw error;
+  }
+}
+
+function replayRun(record: CommandRecord): unknown {
+  if (record.state === "succeeded") return { stdout: record.stdout ?? "", stderr: record.stderr ?? "", idempotentReplay: true, ...(record.truncated ? { outputTruncated: true } : {}) };
+  if (record.state === "failed") throw new Error(`${record.message ?? `MCP command exited with status ${record.exitCode ?? "unknown"}.`}\n(Stored result of the earlier call with this idempotencyKey; the command was not run again.)`);
+  if (record.state === "interrupted") throw new Error("This idempotencyKey belongs to a command that was cut off when the device service stopped, so it is unknown whether it finished. It is not run again on its own: check its effect, then send it with a new key to run it again.");
+  throw new Error(`The earlier call with this idempotencyKey was stopped before it finished (${record.reason ?? "no reason recorded"}). Send it again to run it.`);
+}
+
+function replayStart(record: CommandRecord, processes: ProcessManager): unknown {
+  const live = record.processId ? processes.get(record.processId) : undefined;
+  if (live) return { ...live, recordId: record.id, idempotentReplay: true };
+  return { ...recordSummary(record, processes), idempotentReplay: true };
+}
+
+const tail = (text: string | undefined, chars = 4000) => text === undefined ? undefined : text.length > chars ? text.slice(-chars) : text;
+
+function recordSummary(record: CommandRecord, processes: ProcessManager) {
+  const process = record.processId ? processes.get(record.processId) : undefined;
+  return {
+    id: record.id, kind: record.kind, ...(record.key === undefined ? {} : { key: record.key }), command: record.command, cwd: record.cwd, state: record.state,
+    startedAt: record.startedAt, ...(record.endedAt === undefined ? {} : { endedAt: record.endedAt }), ...(record.exitCode === undefined ? {} : { exitCode: record.exitCode }),
+    ...(record.signal ? { signal: record.signal } : {}), ...(record.processId === undefined ? {} : { processId: record.processId }), ...(record.reason === undefined ? {} : { reason: record.reason }),
+    ...(record.stdout === undefined ? {} : { stdoutTail: tail(record.stdout) }), ...(record.stderr === undefined ? {} : { stderrTail: tail(record.stderr) }),
+    ...(process ? { process } : {}),
+  };
+}
+
+/** process action=status: one record by idempotencyKey or processId, or the recent ones. */
+function recordStatus(records: CommandRecordStore | undefined, processes: ProcessManager, args: Record<string, unknown>): unknown {
+  if (!records) throw new Error("This session keeps no command records.");
+  const key = optionalTextArg(args, "idempotencyKey");
+  const processId = optionalTextArg(args, "processId");
+  if (key === undefined && processId === undefined) return { records: records.list(50).map((record) => recordSummary(record, processes)) };
+  const record = records.find({ ...(key === undefined ? {} : { key }), ...(processId === undefined ? {} : { processId }) });
+  if (!record) throw new Error("No record for that idempotencyKey or processId. Records are kept for 24 hours.");
+  return recordSummary(record, processes);
+}
+
+function exitPatch(exit: ProcessExit) {
+  const stopped = exit.signal !== null;
+  return {
+    state: stopped ? "aborted" as const : exit.exitCode === 0 ? "succeeded" as const : "failed" as const,
+    exitCode: exit.exitCode, signal: exit.signal, stdout: exit.stdout, stderr: exit.stderr,
+    ...(stopped ? { reason: exit.closing ? "The session closed, which stops its processes." : `Stopped by ${exit.signal}.` } : {}),
+  };
 }
 
 /** One workspace per existing `path:` directory the owner approved for this call, with those grants applied so credential folders stay protected. */
