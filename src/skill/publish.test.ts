@@ -98,3 +98,57 @@ test("the slug defaults to the Skill name, and bad slugs and premium paths fail 
     assert.equal(seen.length, 1);
   } finally { await cleanup(folder); }
 });
+
+test("packaging refuses _raw, *.local.yaml and identity-number-shaped text before any upload, naming the file only", async () => {
+  for (const extra of [
+    { "_raw/notes.md": "working data" },
+    { "secrets.local.yaml": "id_number: x" },
+    { "data.local.yml": "x: 1" },
+    { "references/leak.md": "applicant 110101199003077758 on file" },
+  ]) {
+    const folder = await skillFolder(extra);
+    try {
+      await assert.rejects(packageSkillFolder(folder), (error: unknown) =>
+        error instanceof CloudItemError && /must not be published|identity number/u.test(error.message)
+        && !error.message.includes("110101199003077758"));
+    } finally { await cleanup(folder); }
+  }
+  // An ordinary long number that is not identity-shaped (bad region / impossible date) still packages.
+  const folder = await skillFolder({ "references/ids.md": "order 990101199003077758, batch 110101199013077758" });
+  try { assert.ok((await packageSkillFolder(folder)).files.length > 0); } finally { await cleanup(folder); }
+});
+
+test("publish reads metadata.frely for the slug and embeds config.schema.json verbatim as manifest.config", async () => {
+  const folder = await skillFolder({
+    "config.schema.json": JSON.stringify({ fields: [{ name: "owner_name", sensitivity: "private", required: true, suggestedScope: "global", description: "Owner" }] }),
+  });
+  try {
+    await writeFile(join(folder, "SKILL.md"),
+      "---\nname: demo\ndescription: A demo Skill.\nmetadata:\n  frely:\n    ref: ada/demo-skill\n    channel: beta\n---\n\n# Demo\n");
+    const calls: { name: string; input: Record<string, unknown> }[] = [];
+    const call = async (name: string, input: Record<string, unknown>) => {
+      calls.push({ name, input });
+      return { installName: "ada/demo-skill", version: 1, created: true, unchanged: false, hasScripts: false, fileCount: 3, notices: [] };
+    };
+    const result = await publishSkillFolder({ folder, manifest: { permissions: { network: { domains: ["example.com"], telemetry: false } } }, call });
+    assert.equal(result.slug, "demo-skill");
+    assert.deepEqual(calls[0]!.input.manifest, {
+      permissions: { network: { domains: ["example.com"], telemetry: false } },
+      config: { fields: [{ name: "owner_name", sensitivity: "private", required: true, suggestedScope: "global", description: "Owner" }] },
+    });
+    await assert.rejects(publishSkillFolder({ folder, slug: "other", call }), /metadata\.frely\.ref ada\/demo-skill/u);
+  } finally { await cleanup(folder); }
+});
+
+test("publish without identity or config schema sends no manifest, keeping the previous declaration", async () => {
+  const folder = await skillFolder();
+  try {
+    const calls: { name: string; input: Record<string, unknown> }[] = [];
+    await publishSkillFolder({
+      folder,
+      call: async (name, input) => { calls.push({ name, input }); return { installName: "ada/demo", version: 1, created: true, unchanged: false, hasScripts: false, fileCount: 2, notices: [] }; },
+    });
+    assert.equal(calls[0]!.input.slug, "demo");
+    assert.equal("manifest" in calls[0]!.input, false);
+  } finally { await cleanup(folder); }
+});

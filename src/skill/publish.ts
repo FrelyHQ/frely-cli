@@ -3,6 +3,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { CloudItemError, type CloudToolCaller } from "./cloud-item.js";
+import { parseFrelySkillIdentity, type FrelySkillIdentity } from "./frely-identity.js";
 
 /**
  * What an unlisted Skill may be (relay `CLOUD_SKILL_PRIVATE_LIMITS`); checked here so a package fails before it is uploaded. A Skill that is
@@ -18,6 +19,70 @@ export interface PackagedSkill {
   readonly name: string;
   readonly description: string | undefined;
   readonly totalBytes: number;
+  /** The `metadata.frely` identity SKILL.md declares, or null when it declares none. */
+  readonly identity: FrelySkillIdentity | null;
+  /** Parsed `config.schema.json` at the Skill root (the manifest.config source), or undefined when absent. */
+  readonly configSchema: Record<string, unknown> | undefined;
+}
+
+/**
+ * The publish denylist, mirroring the relay gate (`assertCloudSkillPackagePublishable` in friday-relay) so a package
+ * carrying real user configuration fails here, before any request: any file under `_raw/`, any `*.local.yaml` /
+ * `*.local.yml` (the private/secret config layers), and any text file containing an identity-number-shaped string.
+ * The error names the offending path, never the number. `skills-config/` is excluded from the package above instead
+ * of refused, as before; sync-skill-repo's `publish --frely` refuses its presence outright.
+ */
+const IDENTITY_NUMBER = /(?<![0-9A-Za-z])([0-9]{6})((?:19|20)[0-9]{2})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9A-Za-z])/gu;
+const IDENTITY_REGION_PREFIXES = new Set([
+  "11", "12", "13", "14", "15", "21", "22", "23", "31", "32", "33", "34", "35", "36", "37",
+  "41", "42", "43", "44", "45", "46", "50", "51", "52", "53", "54", "61", "62", "63", "64", "65", "71", "81", "82",
+]);
+
+function containsIdentityNumber(text: string): boolean {
+  for (const match of text.matchAll(IDENTITY_NUMBER)) {
+    const [, region, year, month, day] = match;
+    if (!IDENTITY_REGION_PREFIXES.has(region!.slice(0, 2))) continue;
+    const birth = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+    if (birth.getUTCFullYear() !== Number(year) || birth.getUTCMonth() !== Number(month) - 1 || birth.getUTCDate() !== Number(day)) continue;
+    if (birth.getTime() > Date.now()) continue;
+    return true;
+  }
+  return false;
+}
+
+export function assertPackagePublishable(files: readonly { readonly path: string; readonly content: Buffer }[]): void {
+  for (const file of files) {
+    const segments = file.path.toLowerCase().split("/");
+    if (segments.includes("_raw")) {
+      throw new CloudItemError("input_invalid", `The package contains ${file.path}: raw working data (_raw/) must not be published.`);
+    }
+    const name = segments[segments.length - 1]!;
+    if (name.endsWith(".local.yaml") || name.endsWith(".local.yml")) {
+      throw new CloudItemError("input_invalid", `The package contains ${file.path}: local config files (*.local.yaml) hold private data and must not be published.`);
+    }
+  }
+  for (const file of files) {
+    let text: string;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(file.content); } catch { continue; }
+    if (text.includes("\0")) continue;
+    if (containsIdentityNumber(text)) {
+      throw new CloudItemError("input_invalid", `The file ${file.path} contains a string shaped like a Chinese resident identity number; remove personal data from the package before publishing.`);
+    }
+  }
+}
+
+/** `config.schema.json` at the Skill root, embedded verbatim as manifest.config; the relay validates it strictly. */
+function readConfigSchema(files: readonly { readonly path: string; readonly content: Buffer }[]): Record<string, unknown> | undefined {
+  const file = files.find((entry) => entry.path === "config.schema.json");
+  if (file === undefined) return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(file.content.toString("utf8")); } catch {
+    throw new CloudItemError("input_invalid", "config.schema.json is not valid JSON.");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray((parsed as Record<string, unknown>).fields)) {
+    throw new CloudItemError("input_invalid", "config.schema.json must be an object with a 'fields' list (the manifest.config declaration).");
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export interface PublishedItem {
@@ -53,8 +118,10 @@ export async function packageSkillFolder(folder: string): Promise<PackagedSkill>
   const big = files.find((file) => file.content.length > PUBLISH_LIMITS.maxFileBytes);
   if (big !== undefined) throw new CloudItemError("input_invalid", `${big.path} is ${big.content.length} bytes; a file may be at most ${PUBLISH_LIMITS.maxFileBytes}.`);
   if (totalBytes > PUBLISH_LIMITS.maxTotalBytes) throw new CloudItemError("input_invalid", `The Skill is ${totalBytes} bytes in total; the limit is ${PUBLISH_LIMITS.maxTotalBytes}.`);
-  const { name, description } = readFrontmatter(entry.content.toString("utf8"));
-  return { files, name, description, totalBytes };
+  assertPackagePublishable(files);
+  const skillMarkdown = entry.content.toString("utf8");
+  const { name, description } = readFrontmatter(skillMarkdown);
+  return { files, name, description, totalBytes, identity: parseFrelySkillIdentity(skillMarkdown), configSchema: readConfigSchema(files) };
 }
 
 function readFrontmatter(text: string): { name: string; description: string | undefined } {
@@ -104,19 +171,32 @@ function checkPremiumPaths(premium: readonly string[], files: readonly { readonl
   }
 }
 
-/** Publishes a Skill folder as a new version of `slug` (default: the SKILL.md name). The same slug again is a new version. */
-export async function publishSkillFolder(input: { readonly folder: string; readonly slug?: string; readonly premium?: readonly string[]; readonly call: CloudToolCaller }): Promise<PublishedItem & { readonly slug: string }> {
+/**
+ * Publishes a Skill folder as a new version of `slug` (default: the `metadata.frely` ref slug, else the SKILL.md
+ * name; an explicit slug that disagrees with the declared ref is refused). The same slug again is a new version.
+ * The capability manifest sent is `input.manifest` (requires/permissions, from `--manifest`) with `config` taken
+ * verbatim from the Skill root `config.schema.json` when present; with neither, no manifest is sent and the
+ * previous version's declaration is kept by the relay.
+ */
+export async function publishSkillFolder(input: { readonly folder: string; readonly slug?: string; readonly premium?: readonly string[]; readonly manifest?: Record<string, unknown>; readonly call: CloudToolCaller }): Promise<PublishedItem & { readonly slug: string }> {
   const packaged = await packageSkillFolder(input.folder);
-  const slug = input.slug ?? packaged.name;
+  if (packaged.identity !== null && input.slug !== undefined && input.slug !== packaged.identity.slug) {
+    throw new CloudItemError("input_invalid", `SKILL.md declares metadata.frely.ref ${packaged.identity.ref}, so this Skill publishes as slug "${packaged.identity.slug}", not "${input.slug}".`);
+  }
+  const slug = input.slug ?? packaged.identity?.slug ?? packaged.name;
   if (!SLUG.test(slug)) throw new CloudItemError("input_invalid", `The slug "${slug}" must be 1-40 lowercase letters, digits or hyphens; pass --slug <slug>.`);
   const premium = input.premium ?? [];
   checkPremiumPaths(premium, packaged.files);
   const zip = buildZip(packaged.files);
   if (zip.length > PUBLISH_LIMITS.maxZipBytes) throw new CloudItemError("input_invalid", `The package is ${zip.length} bytes zipped; the limit is ${PUBLISH_LIMITS.maxZipBytes}.`);
+  const manifest = packaged.configSchema === undefined && input.manifest === undefined
+    ? undefined
+    : { ...(input.manifest ?? {}), ...(packaged.configSchema === undefined ? {} : { config: packaged.configSchema }) };
   const result = await input.call("skills.publish", {
     kind: "skill", slug, displayName: packaged.name.slice(0, 120),
     ...(packaged.description === undefined ? {} : { description: packaged.description.slice(0, 1000) }),
     packageBase64: zip.toString("base64"), ...(premium.length === 0 ? {} : { premiumPaths: premium }),
+    ...(manifest === undefined ? {} : { manifest }),
   });
   const installName = typeof result.installName === "string" ? result.installName : slug;
   return {
