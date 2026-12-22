@@ -98,6 +98,7 @@ import { checkItemUpdates, updateCloudItem } from "./skill/item-update.js";
 import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js";
 import { parseSkillSubscriptions, subscriptionSyncNotice, syncSkillSubscriptions } from "./skill/subscription-sync.js";
 import { confirmSkillSubscription, readSkillSubscriptions, SUBSCRIPTION_REASONS } from "./skill/subscription-state.js";
+import { readConfigSyncState, setConfigSyncSettings, syncSkillConfigs } from "./skill/config-sync.js";
 import { requiredStatusOf } from "./skill/required-state.js";
 import { publishSkillFolder } from "./skill/publish.js";
 import { linkSyncNotice, syncAgentLinks } from "./skill/link-sync.js";
@@ -616,6 +617,57 @@ async function main(): Promise<void> {
         const state = row.state === null ? "" : ` — ${SUBSCRIPTION_REASONS[row.state]}${row.state === "pending_confirmation" ? ` ${row.pendingNotices.join("; ")}. Confirm with: frely item subscriptions confirm ${row.installName}` : ""}`;
         stdout.write(`${row.installName}  ${row.channel}  v${row.version}${row.available ? "" : "  (unavailable)"}${row.needsPass ? "  (needs a pass)" : ""}${state}\n`);
       }
+      return;
+    }
+    if (args[1] === "config-sync") {
+      const action = args[2] && !args[2].startsWith("-") ? args[2] : "status";
+      const usage = "Usage: frely item config-sync [status|sync|pull|push|recover] [--project <dir>] [--secret on|off] [--attachments <skill> on|off] [--json]";
+      const secret = option(args, "--secret");
+      const attachmentsAt = args.indexOf("--attachments");
+      if (secret !== undefined || attachmentsAt >= 0) {
+        const state = await readConfigSyncState();
+        const patch: { secretSync?: boolean; attachmentSkills?: string[] } = {};
+        if (secret !== undefined) {
+          if (secret !== "on" && secret !== "off") throw new Error(`--secret must be on or off.\n${usage}`);
+          patch.secretSync = secret === "on";
+        }
+        if (attachmentsAt >= 0) {
+          const skill = args[attachmentsAt + 1];
+          const toggle = args[attachmentsAt + 2];
+          if (!skill || (toggle !== "on" && toggle !== "off")) throw new Error(`--attachments needs a Skill and on|off.\n${usage}`);
+          const set = new Set(state.settings.attachmentSkills);
+          if (toggle === "on") set.add(skill); else set.delete(skill);
+          patch.attachmentSkills = [...set];
+        }
+        const settings = await setConfigSyncSettings((await import("node:os")).homedir(), patch);
+        stdout.write(`Skill config sync settings: secret blob ${settings.secretSync ? "syncs (encrypted)" : "stays on this device"}; attachments sync for: ${settings.attachmentSkills.join(", ") || "no Skill (default)"}.\n`);
+        return;
+      }
+      if (action === "status") {
+        const listed = await callCloudTool("skill_configs.list", {});
+        const state = await readConfigSyncState();
+        if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ...listed, settings: state.settings })}\n`); return; }
+        const items = Array.isArray(listed.items) ? listed.items as Array<Record<string, unknown>> : [];
+        stdout.write(`Synced Skill configs: ${items.length} entries, ${String(listed.totalBytes ?? 0)} of ${String(listed.limitBytes ?? 0)} bytes (5 MiB hard cap). Secret blob ${state.settings.secretSync ? "syncs encrypted" : "stays on this device"}; attachments sync for: ${state.settings.attachmentSkills.join(", ") || "no Skill (default)"}.\n`);
+        for (const item of items) {
+          stdout.write(`${String(item.skill)} ${String(item.scope)}${item.project ? `/${String(item.project)}` : ""} ${String(item.kind)} v${String(item.version)} ${String(item.sizeBytes)} bytes${item.conflict ? " (conflict copy kept)" : ""}\n`);
+        }
+        return;
+      }
+      if (!["sync", "pull", "push", "recover"].includes(action)) throw new Error(usage);
+      const projectDir = option(args, "--project");
+      const result = await syncSkillConfigs({
+        call: (name, input) => callCloudToolAwaiting(name, input),
+        ...(projectDir ? { projectDir } : {}),
+        direction: action === "pull" ? "pull" : action === "push" ? "push" : "both",
+        recover: action === "recover",
+      });
+      if (args.includes("--json")) { stdout.write(`${JSON.stringify(result)}\n`); return; }
+      if (!result.synced) { stdout.write("Skill config sync did not run (offline, signed out, or the skill_configs group is not granted to this computer yet).\n"); return; }
+      if (result.waitingForKey) { stdout.write("This device is waiting for an existing device to share the config key; run frely item config-sync sync on a device that already syncs, then again here.\n"); return; }
+      stdout.write(`Skill configs synced: uploaded ${result.uploaded.length}, downloaded ${result.downloaded.length}, enrolled devices ${result.enrolled.length}; ${result.totalBytes} of ${result.limitBytes} bytes used.\n`);
+      for (const key of result.conflicts) stdout.write(`Conflict kept on both sides: ${key}. The local file was not overwritten; edit it to the version you want and sync again.\n`);
+      for (const note of result.refused) stdout.write(`Refused: ${note}\n`);
       return;
     }
     if (args[1] === "tools" || args[1] === "call" || args[1] === "config") {
