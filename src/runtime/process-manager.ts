@@ -23,6 +23,10 @@ interface ManagedProcess {
   exitedAt: string | null;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
+  /** Set once the exit has been reported to the manager's hook. */
+  reported?: boolean;
+  /** Set when stop() or close() ended it: Windows reports no signal for a killed process, so the exit alone cannot tell. */
+  stopRequested?: boolean;
 }
 
 export interface ProcessSnapshot {
@@ -45,10 +49,29 @@ export interface ProcessReadResult extends ProcessSnapshot {
   stderrTruncated: boolean;
 }
 
+/** What a managed process left behind, with the last part of its output (vault values replaced). */
+export interface ProcessExit extends ProcessSnapshot {
+  stdout: string;
+  stderr: string;
+  /** True when the manager was closing: the exit is the session's doing, not the process's own. */
+  closing: boolean;
+  /** True when it was stopped (by stop(), by closing, or by a signal) rather than ending on its own. */
+  stopped: boolean;
+}
+
+export interface ProcessManagerOptions {
+  /** Called once when a process has ended, so its outcome can be recorded before the process table forgets it. */
+  onExit?: (exit: ProcessExit) => void;
+}
+
+const EXIT_TAIL_CHARS = 16 * 1024;
+
 export class ProcessManager {
   private closed = false;
   private readonly processes = new Map<string, ManagedProcess>();
   private readonly operations = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly hooks: ProcessManagerOptions = {}) {}
 
   async start(command: string, cwd: string, env: NodeJS.ProcessEnv, workspaceRoot: string, pathGrants: readonly string[] = [], secrets: readonly string[] = []): Promise<ProcessSnapshot> {
     if (this.closed) throw new Error("MCP process manager is closed.");
@@ -79,11 +102,12 @@ export class ProcessManager {
     };
     child.stdout.on("data", (chunk: string) => this.append(managed, "stdout", chunk));
     child.stderr.on("data", (chunk: string) => this.append(managed, "stderr", chunk));
-    child.once("error", () => { managed.exitedAt = new Date().toISOString(); managed.exitCode = 1; });
+    child.once("error", () => { managed.exitedAt = new Date().toISOString(); managed.exitCode = 1; this.exited(managed); });
     child.once("exit", (code, signal) => {
       managed.exitedAt = new Date().toISOString();
       managed.exitCode = code;
       managed.signal = signal;
+      this.exited(managed);
     });
     this.processes.set(id, managed);
     return snapshot(managed);
@@ -91,6 +115,11 @@ export class ProcessManager {
 
   list(): ProcessSnapshot[] {
     return [...this.processes.values()].map(snapshot);
+  }
+
+  get(id: string): ProcessSnapshot | undefined {
+    const managed = this.processes.get(id);
+    return managed ? snapshot(managed) : undefined;
   }
 
   read(id: string, stdoutCursor = 0, stderrCursor = 0): ProcessReadResult {
@@ -124,6 +153,7 @@ export class ProcessManager {
     return this.serialize(id, async () => {
       const managed = this.require(id);
       if (managed.exitedAt) return snapshot(managed);
+      managed.stopRequested = true;
       await terminateProcessTree(managed.child);
       return snapshot(managed);
     });
@@ -135,9 +165,23 @@ export class ProcessManager {
       [...this.processes.values()]
         .filter((item) => !item.exitedAt)
         .map((item) => this.serialize(item.id, async () => {
-          if (!item.exitedAt) await terminateProcessTree(item.child);
+          if (!item.exitedAt) { item.stopRequested = true; await terminateProcessTree(item.child); }
         })),
     );
+  }
+
+  private exited(managed: ManagedProcess): void {
+    if (managed.reported) return;
+    managed.reported = true;
+    try {
+      this.hooks.onExit?.({
+        ...snapshot(managed),
+        stdout: hideSecrets(managed.stdout, managed.secrets).slice(-EXIT_TAIL_CHARS),
+        stderr: hideSecrets(managed.stderr, managed.secrets).slice(-EXIT_TAIL_CHARS),
+        closing: this.closed,
+        stopped: managed.stopRequested === true || managed.signal !== null,
+      });
+    } catch { /* Recording cannot change what a process did. */ }
   }
 
   private require(id: string): ManagedProcess {

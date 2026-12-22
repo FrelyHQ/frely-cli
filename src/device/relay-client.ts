@@ -33,6 +33,7 @@ import {
 } from "./protocol.js";
 import { diagnostic, mcpDiagnosticContext, type DiagnosticLog } from "../runtime/diagnostics.js";
 import { RelayMcpSession } from "../runtime/relay-mcp.js";
+import { CommandRecordStore, defaultRecordsPath } from "../runtime/command-records.js";
 import type { LocalMcpHub } from "../runtime/local-mcp.js";
 import type { LocalSkillHub } from "../runtime/local-skill.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
@@ -230,6 +231,8 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
   setObserveIdentity({ device: device.deviceId, deviceKey: device.keyThumbprint, relayUrl: device.relayUrl, userId: device.userId });
   const reporter = connectionReporter(device, options.workspace);
   const maintenance = options.managedService ? new MaintenanceGate() : undefined;
+  // Shared by every session of this service, and kept on disk: an idempotency key and a process's outcome outlive one session.
+  const records = new CommandRecordStore(defaultRecordsPath());
   // The socket lets `frely self update` drain the service; Windows has no unix sockets, so there the gate is only used in-process.
   const closeMaintenance = maintenance && process.platform !== "win32" ? await serveMaintenance(maintenance) : undefined;
   void removeLegacyAutoUpdate();
@@ -328,7 +331,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
               lease = new McpLease(authorization.grant.id, Date.parse(authorization.grant.expiresAt!));
               const guard = lease;
               session = await RelayMcpSession.create(options.workspace, {
-                assertAuthorized: () => guard.assert(), signal: guard.controller.signal, log, ...(maintenance ? { maintenance } : {}),
+                assertAuthorized: () => guard.assert(), signal: guard.controller.signal, log, records, ...(maintenance ? { maintenance } : {}),
                 ...(options.localMcp ? { localMcp: options.localMcp } : {}),
                 ...(options.localSkill ? { localSkill: options.localSkill } : {}),
                 ...(options.localModels ? { localModels: options.localModels } : {}),
