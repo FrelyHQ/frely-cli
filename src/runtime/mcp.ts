@@ -661,11 +661,11 @@ function recordStatus(records: CommandRecordStore | undefined, processes: Proces
 }
 
 function exitPatch(exit: ProcessExit) {
-  const stopped = exit.signal !== null;
+  const stopped = exit.stopped;
   return {
     state: stopped ? "aborted" as const : exit.exitCode === 0 ? "succeeded" as const : "failed" as const,
     exitCode: exit.exitCode, signal: exit.signal, stdout: exit.stdout, stderr: exit.stderr,
-    ...(stopped ? { reason: exit.closing ? "The session closed, which stops its processes." : `Stopped by ${exit.signal}.` } : {}),
+    ...(stopped ? { reason: exit.closing ? "The session closed, which stops its processes." : exit.signal ? `Stopped by ${exit.signal}.` : "Stopped." } : {}),
   };
 }
 

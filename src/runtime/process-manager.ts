@@ -25,6 +25,8 @@ interface ManagedProcess {
   signal: NodeJS.Signals | null;
   /** Set once the exit has been reported to the manager's hook. */
   reported?: boolean;
+  /** Set when stop() or close() ended it: Windows reports no signal for a killed process, so the exit alone cannot tell. */
+  stopRequested?: boolean;
 }
 
 export interface ProcessSnapshot {
@@ -53,6 +55,8 @@ export interface ProcessExit extends ProcessSnapshot {
   stderr: string;
   /** True when the manager was closing: the exit is the session's doing, not the process's own. */
   closing: boolean;
+  /** True when it was stopped (by stop(), by closing, or by a signal) rather than ending on its own. */
+  stopped: boolean;
 }
 
 export interface ProcessManagerOptions {
@@ -149,6 +153,7 @@ export class ProcessManager {
     return this.serialize(id, async () => {
       const managed = this.require(id);
       if (managed.exitedAt) return snapshot(managed);
+      managed.stopRequested = true;
       await terminateProcessTree(managed.child);
       return snapshot(managed);
     });
@@ -160,7 +165,7 @@ export class ProcessManager {
       [...this.processes.values()]
         .filter((item) => !item.exitedAt)
         .map((item) => this.serialize(item.id, async () => {
-          if (!item.exitedAt) await terminateProcessTree(item.child);
+          if (!item.exitedAt) { item.stopRequested = true; await terminateProcessTree(item.child); }
         })),
     );
   }
@@ -174,6 +179,7 @@ export class ProcessManager {
         stdout: hideSecrets(managed.stdout, managed.secrets).slice(-EXIT_TAIL_CHARS),
         stderr: hideSecrets(managed.stderr, managed.secrets).slice(-EXIT_TAIL_CHARS),
         closing: this.closed,
+        stopped: managed.stopRequested === true || managed.signal !== null,
       });
     } catch { /* Recording cannot change what a process did. */ }
   }

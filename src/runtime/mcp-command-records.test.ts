@@ -162,3 +162,18 @@ test("status says plainly when it knows nothing about a key", async () => {
     } finally { await session.close(); }
   });
 });
+
+test("a process stopped with process action=stop is recorded as stopped, on every platform", async () => {
+  await withRoot(async (root) => {
+    const records = new CommandRecordStore();
+    const session = await open(root, records);
+    try {
+      const started = await session.call({ action: "start", command: `node -e "setTimeout(() => {}, 30000)"` });
+      assert.equal((await session.call({ action: "stop", processId: started.json.id })).isError, false);
+      for (let tries = 0; records.find({ processId: started.json.id })?.state === "running" && tries < 100; tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+      const status = await session.call({ action: "status", processId: started.json.id });
+      assert.equal(status.json.state, "aborted");
+      assert.match(status.json.reason, /Stopped/u);
+    } finally { await session.close(); }
+  });
+});
