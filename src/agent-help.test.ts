@@ -174,6 +174,7 @@ test("menu rule: a parent lists options, a leaf lists parameters under -h", () =
   assert.match(unknown!.text, /Unknown command: frely device nosuch/u);
   assert.equal(resolveMenu(["link", "computer", "mcp"]), undefined);
   assert.equal(resolveMenu(["item", "run", "script", "-h"]), undefined);
+  assert.equal(resolveMenu(["item", "__worker", "run-id"]), undefined);
   // -h for a subprocess is data, not help.
   assert.equal(resolveMenu(["device", "run", "box", "--", "cmd", "-h"]), undefined);
   assert.equal(resolveMenu(["device", "grep", "box:/tmp", "-h"]), undefined);

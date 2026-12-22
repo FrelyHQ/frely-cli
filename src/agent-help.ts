@@ -496,7 +496,7 @@ const HIDDEN_CHILDREN: Readonly<Record<string, readonly string[]>> = {
   "": ["mcp", "network", "ssh-proxy", "acp-run"],
   self: ["sync-computer-runtime"],
   agent: ["supervise"],
-  item: ["run"],
+  item: ["run", "__worker"],
   "task local": ["__worker", "workshop"],
   "link computer": ["mcp"],
 };
