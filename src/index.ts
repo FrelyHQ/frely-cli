@@ -116,7 +116,7 @@ import { runUninstall } from "./uninstall.js";
 
 
 
-const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--json]";
+const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--manifest <file>] [--json]";
 const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--api-key-stdin] [--json]";
 
 /**
@@ -484,15 +484,23 @@ async function main(): Promise<void> {
       if (!folder || folder.startsWith("-")) throw new Error(ITEM_PUBLISH_USAGE);
       const premium: string[] = [];
       let slug: string | undefined;
+      let manifestFile: string | undefined;
       for (let i = 3; i < args.length; i++) {
         const arg = args[i]!;
         if (arg === "--json") continue;
         const value = args[i + 1];
-        if ((arg !== "--slug" && arg !== "--premium") || value === undefined || value.startsWith("--")) throw new Error(`Unknown or incomplete option ${arg} for frely item publish.\n${ITEM_PUBLISH_USAGE}`);
-        if (arg === "--slug") slug = value; else premium.push(value);
+        if ((arg !== "--slug" && arg !== "--premium" && arg !== "--manifest") || value === undefined || value.startsWith("--")) throw new Error(`Unknown or incomplete option ${arg} for frely item publish.\n${ITEM_PUBLISH_USAGE}`);
+        if (arg === "--slug") slug = value; else if (arg === "--manifest") manifestFile = value; else premium.push(value);
         i++;
       }
-      const value = await publishSkillFolder({ folder, ...(slug === undefined ? {} : { slug }), premium, call: callCloudTool });
+      let manifest: Record<string, unknown> | undefined;
+      if (manifestFile !== undefined) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(await readInputFile(manifestFile)); } catch { throw new Error(`--manifest ${manifestFile} must be a JSON file holding the capability manifest object (requires/permissions).`); }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`--manifest ${manifestFile} must hold a JSON object (the capability manifest: requires/permissions).`);
+        manifest = parsed as Record<string, unknown>;
+      }
+      const value = await publishSkillFolder({ folder, ...(slug === undefined ? {} : { slug }), premium, ...(manifest === undefined ? {} : { manifest }), call: callCloudTool });
       if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ok: true, ...value, install: `frely item install ${value.installName}` })}\n`); return; }
       stdout.write(`${value.unchanged ? `Unchanged: ${value.installName} stays at v${value.version}` : `${value.created ? "Published" : "Published new version of"} ${value.installName} (v${value.version})`}, ${value.fileCount} file${value.fileCount === 1 ? "" : "s"}${value.hasScripts ? ", contains scripts" : ""}.\nInstall: frely item install ${value.installName}\n`);
       for (const notice of value.notices) stdout.write(`${notice}\n`);
