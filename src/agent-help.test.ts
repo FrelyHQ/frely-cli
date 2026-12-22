@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { agentHelp, agentHelpView } from "./agent-help.js";
+import { agentHelp, agentHelpView, resolveMenu } from "./agent-help.js";
 import { VERSION } from "./version.js";
 
 const execute = promisify(execFile);
@@ -28,7 +28,9 @@ test("Agent help runs offline without authentication or credential-store access"
   assert.ok(!help.commands.some(command => ["status"].includes(command.id)));
   const ordinary = await execute(process.execPath, [fileURLToPath(new URL("./index.js", import.meta.url)), "--help"]);
   assert.ok(ordinary.stdout.includes("frely help --agent --json"));
-  assert.ok(ordinary.stdout.includes("frely item status"));
+  // The root is a menu: options with one-line summaries, no parameter syntax.
+  assert.match(ordinary.stdout, /^ {2}item {2,}/mu);
+  assert.ok(!ordinary.stdout.includes("frely item status"));
   for (const removed of ["frely share "]) assert.ok(!ordinary.stdout.includes(removed), removed);
   for (const hidden of ["frely mcp serve", "frely mcp stdio", "frely network", "frely whoami", "frely key"]) assert.ok(!ordinary.stdout.includes(hidden), hidden);
 });
@@ -54,18 +56,21 @@ test("agent help lists the mcp workspace subcommands", () => {
 
 test("command groups without a direct action print their subcommands offline", async () => {
   const cases: Array<[string[], RegExp]> = [
-    [["link"], /frely link on/],
-    [["link", "workspace"], /frely link workspace list/],
-    [["link", "local"], /frely link local list/],
-    [["item"], /frely item call/],
-    [["item"], /frely item status/],
-    [["service"], /frely service share --type http/],
-    [["provider"], /frely provider list/],
-    [["api"], /frely api list/],
-    [["agent"], /frely agent run/],
-    [["task"], /frely task local add/],
-    [["self"], /frely self update/],
-    [["app"], /frely app status/],
+    [["link"], /^ {2}on {2,}/mu],
+    [["link", "workspace"], /^ {2}list {2,}/mu],
+    [["link", "local"], /^ {2}list {2,}/mu],
+    [["item"], /^ {2}call {2,}/mu],
+    [["item"], /^ {2}status {2,}/mu],
+    [["service"], /^ {2}share {2,}/mu],
+    [["provider"], /^ {2}list {2,}/mu],
+    [["api"], /^ {2}list {2,}/mu],
+    [["agent"], /^ {2}run {2,}/mu],
+    [["task"], /^ {2}local {2,}/mu],
+    [["self"], /^ {2}update {2,}/mu],
+    [["app"], /^ {2}status {2,}/mu],
+    [["link", "computer"], /^ {2}locked-use {2,}/mu],
+    [["vault"], /^ {2}login {2,}/mu],
+    [["model"], /^ {2}serve {2,}/mu],
   ];
   for (const [args, expected] of cases) {
     const result = await execute(process.execPath, [entry, ...args], {
@@ -141,4 +146,43 @@ test("the vault help and the site_login tool both say how to save a new login, a
   assert.match(vault!.purpose, /vault_item/);
   assert.match(vault!.purpose, /no CLI command that writes the vault/);
   assert.match(JSON.stringify(SITE_LOGIN), /vault_item/);
+});
+
+test("menu rule: a parent lists options, a leaf lists parameters under -h", () => {
+  const root = resolveMenu([]);
+  assert.equal(root?.exitCode, 0);
+  assert.match(root!.text, /^ {2}device {2,}Control your other Frely devices$/mu);
+  for (const line of root!.text.split("\n")) {
+    if (/^ {2}\S+ {2,}/u.test(line)) assert.doesNotMatch(line, /\[--</u, line);
+  }
+  const device = resolveMenu(["device"]);
+  assert.equal(device?.exitCode, 0);
+  assert.match(device!.text, /^ {2}run {2,}Run a command on a device$/mu);
+  assert.equal(resolveMenu(["device", "-h"])?.text, device!.text);
+  const run = resolveMenu(["device", "run", "-h"]);
+  assert.equal(run?.exitCode, 0);
+  assert.match(run!.text, /Usage: frely device run <device> \[--cwd <dir>\]/u);
+  assert.doesNotMatch(run!.text, /frely device list/u);
+  // Hybrid commands keep their bare default action; -h shows parameters and options.
+  assert.equal(resolveMenu(["doctor"]), undefined);
+  assert.equal(resolveMenu(["result"]), undefined);
+  assert.match(resolveMenu(["doctor", "-h"])!.text, /^ {2}computer {2,}/mu);
+  // Unknown subcommands list the options and fail; hidden commands still run.
+  const unknown = resolveMenu(["device", "nosuch"]);
+  assert.equal(unknown?.exitCode, 2);
+  assert.match(unknown!.text, /Unknown command: frely device nosuch/u);
+  assert.equal(resolveMenu(["link", "computer", "mcp"]), undefined);
+  assert.equal(resolveMenu(["item", "run", "script", "-h"]), undefined);
+  // -h for a subprocess is data, not help.
+  assert.equal(resolveMenu(["device", "run", "box", "--", "cmd", "-h"]), undefined);
+  assert.equal(resolveMenu(["device", "grep", "box:/tmp", "-h"]), undefined);
+});
+
+test("a leaf missing its parameters fails and hints at -h", async () => {
+  await assert.rejects(execute(process.execPath, [entry, "device", "run"]), (error: Error & { stderr: string; code: number }) => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /Usage: frely device run/u);
+    assert.match(error.stderr, /Run 'frely device run -h' for parameters\./u);
+    return true;
+  });
 });

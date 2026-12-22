@@ -100,7 +100,7 @@ test("`frely provider share` is gone: it is an unknown command and help no longe
   const { promisify } = await import("node:util");
   const { fileURLToPath } = await import("node:url");
   const entry = fileURLToPath(new URL("../index.js", import.meta.url));
-  await assert.rejects(promisify(execFile)(process.execPath, [entry, "provider", "share", "ollama"]), (error: Error & { stderr: string }) => /Unknown provider command/.test(error.stderr));
+  await assert.rejects(promisify(execFile)(process.execPath, [entry, "provider", "share", "ollama"]), (error: Error & { stderr: string }) => /Unknown command: frely provider share/.test(error.stderr));
   const help = JSON.parse((await promisify(execFile)(process.execPath, [entry, "help", "--agent", "--json"])).stdout) as { commands: Array<{ id: string }> };
   assert.ok(!help.commands.some((command) => command.id === "provider.share"));
   assert.ok(help.commands.some((command) => command.id === "service.share"));

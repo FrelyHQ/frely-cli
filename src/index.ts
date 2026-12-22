@@ -78,7 +78,7 @@ import { fitLocalSkillCapabilities, LocalSkillHub } from "./runtime/local-skill.
 import { reportedWorkspaceInfo } from "./runtime/workspace-registry.js";
 import { VERSION } from "./version.js";
 import { runVaultCommand } from "./vault/command.js";
-import { agentHelpView, cliUsage, linkUsage, subcommandUsage } from "./agent-help.js";
+import { agentHelpView, cliUsage, helpHint, linkUsage, resolveMenu, subcommandUsage } from "./agent-help.js";
 import { grantInactive, mcpStartLogin, normalizeLinkArgs, startMcp } from "./mcp-command.js";
 import { remoteLocked, remoteState, setLinkOnPending, setRemoteLock } from "./remote-lock.js";
 import { watchLinkClaim } from "./link-claim.js";
@@ -181,7 +181,17 @@ async function autoSyncAgentLinks(args: readonly string[]): Promise<void> {
 const RELAY_SHUTDOWN_LIMIT_MS = 10_000;
 
 async function main(): Promise<void> {
-  const args = normalizeLinkArgs(applyDataDir(process.argv.slice(2)));
+  const rawArgs = applyDataDir(process.argv.slice(2));
+  // Menu/help layer first: listing options or parameters never runs a
+  // command, syncs Skills, or touches credentials. See cli-menu-design.
+  const menuResolution = resolveMenu(rawArgs);
+  if (menuResolution !== undefined) {
+    if (menuResolution.stderr === true) process.stderr.write(menuResolution.text);
+    else stdout.write(menuResolution.text);
+    process.exitCode = menuResolution.exitCode;
+    return;
+  }
+  const args = normalizeLinkArgs(rawArgs);
   const command = args[0];
   await autoSyncAgentLinks(args);
   if (command === "self") {
@@ -239,7 +249,7 @@ async function main(): Promise<void> {
   }
   // Run inside the command sandbox: a loopback port that forwards to host:port through the sandbox proxy, for clients that need a raw TCP connection.
   if (command === "link" && args[1] === "tunnel") {
-    if (args.length < 3 || args[2] === "help" || args[2] === "--help") { stdout.write(`${tunnelUsage()}\n`); return; }
+    if (args.length < 3) throw new Error(tunnelUsage());
     const proxyUrl = process.env.HTTP_PROXY ?? process.env.http_proxy;
     if (!proxyUrl) throw new Error("frely link tunnel must run inside the Frely command sandbox: HTTP_PROXY does not name the sandbox proxy here.");
     const { host, port, localPort } = parseTunnelArguments(args.slice(2));
@@ -549,7 +559,7 @@ async function main(): Promise<void> {
         throw error;
       }
     }
-    if (args[1] !== "install" || args.includes("--help") || args.includes("-h")) { stdout.write(subcommandUsage("item")); return; }
+    if (args.includes("--help") || args.includes("-h")) { stdout.write(resolveMenu(["item", "install", "-h"])!.text); return; }
     const itemRef = args[2];
     if (!itemRef || itemRef.startsWith("-")) throw new Error(ITEM_INSTALL_USAGE);
     // An option this command does not know is an error, not a silent no-op (a host that adds --wait would otherwise think it waited).
@@ -695,7 +705,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "login") {
-    if (args.includes("--help") || args.includes("-h")) return usage();
+    if (args.includes("--help") || args.includes("-h")) { stdout.write(resolveMenu(["login", "-h"])!.text); return; }
     if (!args.includes("--json") && !args.includes("--quiet") && !args.includes("-q")) for (const note of otherInstallNotes(await otherInstalls().catch(() => []))) process.stderr.write(`${note}\n`);
     let relay = option(args, "--relay");
     const openBrowser = args.includes("--browser") && !args.includes("--no-browser") && process.env.FRELY_NO_BROWSER !== "1";
@@ -1369,7 +1379,10 @@ main().catch((error) => {
   if (jsonMode && command === "network") process.stdout.write(`${JSON.stringify(publicNetworkError(error))}\n`);
   else if (jsonMode && command === "item" && (["status", "remove"].includes(process.argv[3] ?? "") || (process.argv[3] === "call" && !(process.argv[5] ?? "-").match(/^[^-]/u)))) process.stdout.write(`${JSON.stringify(error instanceof KeyBudgetError ? publicKeyBudgetError(error) : publicSkillAccessError(error))}\n`);
   // A managed service writes to a shared log, so startup failures there carry a time.
-  else process.stderr.write(`${process.argv.includes("--service-config-home") ? `${new Date().toISOString()} ` : ""}${message}\n`);
+  else {
+    const hint = helpHint(process.argv.slice(2), message);
+    process.stderr.write(`${process.argv.includes("--service-config-home") ? `${new Date().toISOString()} ` : ""}${message}\n${hint === undefined ? "" : `${hint}\n`}`);
+  }
   process.exitCode = process.platform === "linux" && command === "mcp" && process.argv[3] === "serve" && process.argv.includes("--service-config-home") && isDefinitiveAuthorizationFailure(error)
     ? SERVICE_AUTH_REQUIRED : error instanceof ControllerError ? error.exitCode : 1;
   // The device relay service must really exit so its supervisor can act on the code; leftover timers would keep it alive.

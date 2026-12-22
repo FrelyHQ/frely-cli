@@ -1,0 +1,310 @@
+{
+  "hybrids": {
+    "doctor": [
+      "computer",
+      "agent"
+    ],
+    "doctor computer": [
+      "locked-use"
+    ],
+    "result": [
+      "list",
+      "cancel"
+    ]
+  },
+  "leaves": {
+    "agent run": [
+      "--cwd",
+      "--model"
+    ],
+    "agent setup": [
+      "--gateway",
+      "--scope"
+    ],
+    "api call": [
+      "--json",
+      "--wait"
+    ],
+    "app install": [
+      "--force"
+    ],
+    "device list": [
+      "--json"
+    ],
+    "device permission request": [
+      "--resource",
+      "--reason"
+    ],
+    "device run": [
+      "--cwd",
+      "--background"
+    ],
+    "doctor agent": [
+      "--json"
+    ],
+    "file put": [
+      "--json"
+    ],
+    "file share": [
+      "--scope"
+    ],
+    "item call": [
+      "--input"
+    ],
+    "item install": [
+      "--host",
+      "--scope"
+    ],
+    "link off": [
+      "frely link off"
+    ],
+    "link on": [
+      "--workspace",
+      "--days"
+    ],
+    "link proxy": [
+      "--clear"
+    ],
+    "link tunnel": [
+      "--local-port"
+    ],
+    "link workspace add": [
+      "--primary"
+    ],
+    "login": [
+      "--browser",
+      "--email"
+    ],
+    "logout": [
+      "frely logout"
+    ],
+    "model serve": [
+      "--name",
+      "--hours"
+    ],
+    "provider add": [
+      "--url"
+    ],
+    "provider key": [
+      "--key-stdin",
+      "--clear"
+    ],
+    "result list": [
+      "--json"
+    ],
+    "self uninstall": [
+      "--yes"
+    ],
+    "self update": [
+      "frely self update"
+    ],
+    "service share": [
+      "--type"
+    ],
+    "task list": [
+      "--status",
+      "--json"
+    ],
+    "task local add": [
+      "--cron",
+      "--cwd"
+    ],
+    "vault login": [
+      "--server"
+    ]
+  },
+  "missing": {
+    "device ps": "-h",
+    "device run": "-h",
+    "file get": "-h",
+    "item publish": "-h",
+    "link tunnel": "-h",
+    "provider remove": "-h",
+    "task show": "-h"
+  },
+  "parents": {
+    "": [
+      "login",
+      "logout",
+      "doctor",
+      "self",
+      "agent",
+      "task",
+      "result",
+      "item",
+      "device",
+      "file",
+      "link",
+      "service",
+      "model",
+      "provider",
+      "app",
+      "vault",
+      "api",
+      "help"
+    ],
+    "agent": [
+      "list",
+      "status",
+      "run",
+      "setup",
+      "start",
+      "stop",
+      "logs",
+      "remove",
+      "key"
+    ],
+    "api": [
+      "list",
+      "describe",
+      "call"
+    ],
+    "app": [
+      "install",
+      "open",
+      "status",
+      "update",
+      "uninstall"
+    ],
+    "device": [
+      "list",
+      "add",
+      "run",
+      "ps",
+      "logs",
+      "kill",
+      "read",
+      "ls",
+      "grep",
+      "edit",
+      "permission"
+    ],
+    "device permission": [
+      "request",
+      "confirm",
+      "wait"
+    ],
+    "file": [
+      "put",
+      "drop",
+      "get",
+      "list",
+      "rm",
+      "share"
+    ],
+    "item": [
+      "install",
+      "update",
+      "publish",
+      "trust",
+      "tools",
+      "call",
+      "status",
+      "remove",
+      "config"
+    ],
+    "link": [
+      "on",
+      "off",
+      "status",
+      "workspace",
+      "local",
+      "computer",
+      "desktop",
+      "proxy",
+      "tunnel"
+    ],
+    "link computer": [
+      "on",
+      "off",
+      "status",
+      "runtime",
+      "locked-use"
+    ],
+    "link desktop": [
+      "on",
+      "off",
+      "status"
+    ],
+    "link local": [
+      "list",
+      "add",
+      "remove"
+    ],
+    "link workspace": [
+      "list",
+      "add",
+      "remove"
+    ],
+    "model": [
+      "serve",
+      "status",
+      "stop"
+    ],
+    "provider": [
+      "add",
+      "list",
+      "remove",
+      "key"
+    ],
+    "self": [
+      "update",
+      "uninstall"
+    ],
+    "service": [
+      "share",
+      "list",
+      "stop",
+      "remove"
+    ],
+    "task": [
+      "list",
+      "show",
+      "add",
+      "update",
+      "archive",
+      "plan",
+      "step",
+      "condition",
+      "schedule",
+      "local",
+      "reminders"
+    ],
+    "task condition": [
+      "add"
+    ],
+    "task local": [
+      "add",
+      "start",
+      "schedule",
+      "list",
+      "show",
+      "approve",
+      "remove",
+      "handled",
+      "stop"
+    ],
+    "task reminders": [
+      "setup",
+      "status",
+      "sync",
+      "off"
+    ],
+    "task step": [
+      "add",
+      "update"
+    ],
+    "vault": [
+      "login",
+      "status",
+      "lock"
+    ]
+  },
+  "unknown": {
+    "": "nosuchcmd",
+    "device": "nosuch",
+    "link": "nosuch",
+    "model": "nosuch",
+    "vault": "nosuch"
+  }
+}

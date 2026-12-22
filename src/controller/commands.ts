@@ -5,6 +5,7 @@ import { intOption, parseArgs, parseTarget, requireRemote, type ParsedArgs } fro
 import { downloadToLocalFile, prepareLocalUpload, type LocalUpload } from "../local-transfer.js";
 import { waitForApproval, type ApprovalRef, type ApprovalWaitOptions } from "./approval-wait.js";
 import { openController, outcomeOf, resultData, resultText, ControllerError, EXIT, type Controller, type Outcome, type ToolResult } from "./client.js";
+import { helpHint } from "../agent-help.js";
 
 export const CONTROLLER_COMMANDS: ReadonlySet<string> = new Set(["devices", "run", "ps", "logs", "kill", "read", "ls", "grep", "edit", "put", "drop", "get", "files", "tools", "call", "permission"]);
 
@@ -125,7 +126,7 @@ async function readLocal(path: string, what: string): Promise<Buffer> {
 export async function runControllerCommand(args: readonly string[], io: Output): Promise<number> {
   const [command, ...rest] = args;
   try {
-    if (command === undefined || rest.includes("--help") || rest.includes("-h")) { io.out(CONTROLLER_USAGE); return EXIT.ok; }
+    if (command === undefined || rest[0] === "--help" || rest[0] === "-h" || rest[0] === "help") { io.out(CONTROLLER_USAGE); return EXIT.ok; }
     switch (command) {
       case "permission": return await permissionCommand(rest, io);
       case "devices": return await devices(rest, io);
@@ -146,7 +147,18 @@ export async function runControllerCommand(args: readonly string[], io: Output):
       default: throw new ControllerError(`Unknown command ${command}.\n${CONTROLLER_USAGE}`, EXIT.cli);
     }
   } catch (error) {
-    if (error instanceof ControllerError) { io.err(error.message + "\n"); return error.exitCode; }
+    if (error instanceof ControllerError) {
+      // Usage errors point at the leaf's parameters (`frely device run -h`).
+      const menuPath = command === "devices" ? ["device", rest.includes("--add") ? "add" : "list"]
+        : command === "files" ? ["file", rest[0] === "rm" || rest[0] === "share" ? rest[0] : "list"]
+        : command === "permission" ? ["device", "permission", ...(rest[0] === undefined ? [] : [rest[0]])]
+        : DEVICE_VERBS.has(command ?? "") ? ["device", command!]
+        : FILE_VERBS.has(command ?? "") ? ["file", command!]
+        : command === "call" ? ["api", "call"] : command === "tools" ? ["api", "list"] : [];
+      const hint = helpHint(menuPath, error.message);
+      io.err(error.message + "\n" + (hint === undefined ? "" : hint + "\n"));
+      return error.exitCode;
+    }
     throw error;
   }
 }
