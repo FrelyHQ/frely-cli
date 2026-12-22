@@ -34,7 +34,8 @@ try {
   const diagnostic = JSON.parse((await run(process.execPath, [entry, "doctor", "--json"], { env, timeout: 20000 })).stdout);
   assert.equal(diagnostic.update.installation.method, "npm");
   assert.equal(await realpath(diagnostic.update.installation.prefix), await realpath(prefix));
-  assert.ok(help.stdout.includes("frely self update"));
+  assert.match(help.stdout, /^ {2}self {2,}/mu); // the root menu lists options; parameters live under -h
+  assert.match((await run(process.execPath, [entry, "self"], { env, timeout: 10_000 })).stdout, /^ {2}update {2,}/mu);
   console.log(`Packed install passed (${process.platform}): global wrapper, --ignore-scripts, --version, --help, no credential backend.`);
 } finally {
   await rm(directory, { recursive: true, force: true });
