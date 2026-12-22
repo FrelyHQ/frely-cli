@@ -1,7 +1,5 @@
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { VERSION } from "../version.js";
+import { FastMcpSession, McpRequestError } from "./fast-session.js";
 import { frelyMcpUrl, openVerificationUrl, readConfig, refreshLoginCredential, requireLogin } from "../auth.js";
 
 export type ToolResult = { isError?: boolean; content?: unknown; structuredContent?: unknown; [key: string]: unknown };
@@ -125,7 +123,8 @@ export function mcpFetch(initial: LoginMcpSession, options: { refresh?: (session
 
 export interface Controller {
   /** The server's own instructions (how to use the tools), printed first by `frely api list`. */
-  instructions(): string | undefined;
+  /** The server's instructions; asking for them is the only thing that sends `initialize`. */
+  instructions(): string | undefined | Promise<string | undefined>;
   tools(): Promise<Array<{ name: string; description?: string | undefined; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean | undefined } | undefined }>>;
   call(name: string, args: Record<string, unknown>): Promise<ToolResult>;
   close(): Promise<void>;
@@ -150,30 +149,30 @@ export async function openFreshController(): Promise<Controller> {
 
 async function connectController(session: LoginMcpSession): Promise<Controller> {
   const signed = mcpFetch(session);
-  const transport = new StreamableHTTPClientTransport(new URL(session.mcpUrl), {
-    fetch: signed.fetch, reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
-  });
-  const client = new Client({ name: "frely-cli", version: VERSION });
-  try { await client.connect(transport as unknown as Transport); }
-  catch (error) {
-    await client.close().catch(() => undefined);
-    if (error instanceof ControllerError) throw error;
-    throw new ControllerError(`Could not reach FrelyMCP: ${error instanceof Error ? error.message : String(error)}`, EXIT.offline);
-  }
+  // No handshake: the relay needs no `initialize` before a call, so the first command is its own first request and every later one reuses the
+  // connection. A server that cannot be reached shows at the first request, with the same message and exit code the handshake used to give.
+  const mcp = new FastMcpSession({ url: session.mcpUrl, fetch: signed.fetch, clientName: "frely-cli", clientVersion: VERSION });
+  const guard = async <T>(work: () => Promise<T>): Promise<T> => {
+    try { return await work(); }
+    catch (error) {
+      if (error instanceof ControllerError || error instanceof McpRequestError) throw error;
+      throw new ControllerError(`Could not reach FrelyMCP: ${error instanceof Error ? error.message : String(error)}`, EXIT.offline);
+    }
+  };
   return {
-    instructions: () => client.getInstructions(),
+    instructions: () => guard(() => mcp.instructions()),
     async tools() {
       const all: Awaited<ReturnType<Controller["tools"]>> = [];
       let cursor: string | undefined;
       do {
-        const page = await client.listTools(cursor === undefined ? {} : { cursor });
-        all.push(...page.tools);
+        const page = await guard(() => mcp.request("tools/list", cursor === undefined ? {} : { cursor })) as { tools?: typeof all; nextCursor?: string };
+        all.push(...(page.tools ?? []));
         cursor = page.nextCursor;
       } while (cursor && all.length < 1000);
       return all;
     },
-    call: (name, args) => client.callTool({ name, arguments: args }, undefined, { timeout: 180_000 }) as Promise<ToolResult>,
-    close: () => client.close(),
+    call: (name, args) => guard(() => mcp.request("tools/call", { name, arguments: args })) as Promise<ToolResult>,
+    close: async () => undefined,
   };
 }
 

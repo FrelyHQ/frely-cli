@@ -1,7 +1,5 @@
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { VERSION } from "../version.js";
+import { FastMcpSession, McpRequestError } from "../controller/fast-session.js";
 import { hostname } from "node:os";
 import { requireLogin, normalizeRelayUrl, readConfig } from "../auth.js";
 
@@ -36,35 +34,34 @@ export async function openCloudReader(): Promise<CloudReader> {
   const machineId = (await readConfig().catch(() => null))?.deviceId;
   const machine = typeof machineId === "string" && /^frd_local_[0-9a-f]{32}$/u.test(machineId) ? machineId : null;
   const host = hostname().replace(/[^A-Za-z0-9._ -]/gu, "").trim().slice(0, 40);
-  const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
-    fetch: (input, init) => {
-      const headers = new Headers(init?.headers);
-      headers.set("authorization", `Bearer ${bearer}`);
-      if (machine) { headers.set("x-frely-machine-id", machine); if (host) headers.set("x-frely-machine-name", host); }
-      return fetch(input, { ...init, headers, redirect: "error" });
-    },
-    reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
-  });
-  const client = new Client({ name: "frely-cli", version: VERSION });
-  try {
-    await client.connect(transport as unknown as Transport);
-  } catch (error) {
-    await client.close().catch(() => undefined);
-    if (error instanceof Error && error.message === "No Frely login is stored. Run `frely login`.") throw error;
-    throw new Error(`Could not reach Frely Cloud: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  const url = `${origin}/mcp`;
+  const signed: typeof fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("authorization", `Bearer ${bearer}`);
+    if (machine) { headers.set("x-frely-machine-id", machine); if (host) headers.set("x-frely-machine-name", host); }
+    return fetch(input, { ...init, headers, redirect: "error" });
+  };
+  // No handshake: the relay needs no `initialize` before a call, so the first call is its own first request and later ones reuse the connection.
+  const mcp = new FastMcpSession({ url, fetch: signed, clientName: "frely-cli", clientVersion: VERSION });
+  const guard = async <T>(work: () => Promise<T>): Promise<T> => {
+    try { return await work(); }
+    catch (error) {
+      if (error instanceof McpRequestError) throw error;
+      throw new Error(`Could not reach Frely Cloud: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   return {
     async tools() {
       const all: DirectTool[] = [];
       let cursor: string | undefined;
       do {
-        const page = await client.listTools(cursor === undefined ? {} : { cursor });
-        all.push(...(page.tools as DirectTool[]));
+        const page = await guard(() => mcp.request("tools/list", cursor === undefined ? {} : { cursor })) as { tools?: DirectTool[]; nextCursor?: string };
+        all.push(...(page.tools ?? []));
         cursor = page.nextCursor;
       } while (cursor && all.length < 1000);
       return all;
     },
-    call: (name, args) => client.callTool({ name, arguments: args }, undefined, { timeout: 180_000 }) as Promise<DirectResult>,
-    close: () => client.close(),
+    call: (name, args) => guard(() => mcp.request("tools/call", { name, arguments: args })) as Promise<DirectResult>,
+    close: async () => undefined,
   };
 }
