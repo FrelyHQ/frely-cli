@@ -536,7 +536,7 @@ async function toolsCommand(args: string[], io: Output): Promise<number> {
   const parsed = parseArgs(args, { flags: COMMON_FLAGS, values: COMMON_VALUES });
   return withController(io, async (controller) => {
     const tools = await controller.tools();
-    const instructions = controller.instructions() ?? "";
+    const instructions = (await controller.instructions()) ?? "";
     const result: ToolResult = { content: [], structuredContent: { instructions, tools } };
     const text = [instructions, ...tools.map((tool) => `${tool.name}${tool.annotations?.readOnlyHint ? " [read]" : ""}  ${(tool.description ?? "").replace(/\s+/gu, " ").slice(0, 160)}`)].filter(Boolean).join("\n\n");
     return emit({ text, result: { ...result } }, { exitCode: EXIT.ok }, parsed, io);
