@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { crc32, deflateRawSync } from "node:zlib";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -10,6 +11,22 @@ import { parseFrelySkillIdentity, type FrelySkillIdentity } from "./frely-identi
  * opened to the profile, a Team or everyone must fit 64 files, 64 KiB per file, 128 KiB in total and 256 KiB zipped: the server decides, and its message is shown as it is.
  */
 export const PUBLISH_LIMITS = Object.freeze({ maxFiles: 256, maxFileBytes: 256 * 1024, maxTotalBytes: 1024 * 1024, maxZipBytes: 1024 * 1024 });
+
+export interface PublishLimits {
+  readonly maxFiles: number;
+  readonly maxFileBytes: number;
+  readonly maxTotalBytes: number;
+  readonly maxZipBytes: number;
+}
+
+/** Deterministic content hash of a package: sha256 over each sorted path and its bytes. Sync echo suppression and the relay's contentHash share it. */
+export function contentHashOfFiles(files: readonly { readonly path: string; readonly content: Buffer }[]): string {
+  const hash = createHash("sha256");
+  for (const file of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
+    hash.update(file.path); hash.update("\0"); hash.update(file.content); hash.update("\0");
+  }
+  return hash.digest("hex");
+}
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/u;
 /** Never part of a published Skill: project configuration, caches and dependency trees stay on the author's computer. */
 const EXCLUDED_NAMES = new Set(["skills-config", "node_modules", "__MACOSX"]);
@@ -93,10 +110,20 @@ export interface PublishedItem {
   readonly hasScripts: boolean;
   readonly fileCount: number;
   readonly notices: readonly string[];
+  /** Sync publish only: the base was stale, so the relay kept the overwritten version for rollback. */
+  readonly conflict: { readonly preservedVersion?: number; readonly baseVersion?: number; readonly sourceDevice?: string } | null;
+}
+
+/** Sync metadata a device auto-publish carries, so the relay orders by its version sequence and can mark conflicts. */
+export interface PublishSyncMetadata {
+  readonly baseVersion: number | null;
+  readonly sourceDevice: { readonly id: string | null; readonly name: string };
+  readonly contentHash: string;
+  readonly channel: "stable" | "beta";
 }
 
 /** Reads a Skill folder into the files that get published: dotfiles, `skills-config`, `node_modules` and symlinks are never included. */
-export async function packageSkillFolder(folder: string): Promise<PackagedSkill> {
+export async function packageSkillFolder(folder: string, limits: PublishLimits = PUBLISH_LIMITS): Promise<PackagedSkill> {
   const root = resolve(folder);
   const info = await lstat(root).catch(() => null);
   if (info === null || !info.isDirectory()) throw new CloudItemError("input_invalid", `${folder} is not a folder.`);
@@ -114,10 +141,10 @@ export async function packageSkillFolder(folder: string): Promise<PackagedSkill>
   const entry = files.find((file) => file.path === "SKILL.md");
   if (entry === undefined) throw new CloudItemError("input_invalid", "The folder has no SKILL.md at its top level.");
   const totalBytes = files.reduce((sum, file) => sum + file.content.length, 0);
-  if (files.length > PUBLISH_LIMITS.maxFiles) throw new CloudItemError("input_invalid", `The Skill has ${files.length} files; the limit is ${PUBLISH_LIMITS.maxFiles}.`);
-  const big = files.find((file) => file.content.length > PUBLISH_LIMITS.maxFileBytes);
-  if (big !== undefined) throw new CloudItemError("input_invalid", `${big.path} is ${big.content.length} bytes; a file may be at most ${PUBLISH_LIMITS.maxFileBytes}.`);
-  if (totalBytes > PUBLISH_LIMITS.maxTotalBytes) throw new CloudItemError("input_invalid", `The Skill is ${totalBytes} bytes in total; the limit is ${PUBLISH_LIMITS.maxTotalBytes}.`);
+  if (files.length > limits.maxFiles) throw new CloudItemError("input_invalid", `The Skill has ${files.length} files; the limit is ${limits.maxFiles}.`);
+  const big = files.find((file) => file.content.length > limits.maxFileBytes);
+  if (big !== undefined) throw new CloudItemError("input_invalid", `${big.path} is ${big.content.length} bytes; a file may be at most ${limits.maxFileBytes}.`);
+  if (totalBytes > limits.maxTotalBytes) throw new CloudItemError("input_invalid", `The Skill is ${totalBytes} bytes in total; the limit is ${limits.maxTotalBytes}.`);
   assertPackagePublishable(files);
   const skillMarkdown = entry.content.toString("utf8");
   const { name, description } = readFrontmatter(skillMarkdown);
@@ -178,8 +205,9 @@ function checkPremiumPaths(premium: readonly string[], files: readonly { readonl
  * verbatim from the Skill root `config.schema.json` when present; with neither, no manifest is sent and the
  * previous version's declaration is kept by the relay.
  */
-export async function publishSkillFolder(input: { readonly folder: string; readonly slug?: string; readonly premium?: readonly string[]; readonly manifest?: Record<string, unknown>; readonly call: CloudToolCaller }): Promise<PublishedItem & { readonly slug: string }> {
-  const packaged = await packageSkillFolder(input.folder);
+export async function publishSkillFolder(input: { readonly folder: string; readonly slug?: string; readonly premium?: readonly string[]; readonly manifest?: Record<string, unknown>; readonly packaged?: PackagedSkill; readonly limits?: PublishLimits; readonly sync?: PublishSyncMetadata; readonly call: CloudToolCaller }): Promise<PublishedItem & { readonly slug: string }> {
+  const limits = input.limits ?? PUBLISH_LIMITS;
+  const packaged = input.packaged ?? await packageSkillFolder(input.folder, limits);
   if (packaged.identity !== null && input.slug !== undefined && input.slug !== packaged.identity.slug) {
     throw new CloudItemError("input_invalid", `SKILL.md declares metadata.frely.ref ${packaged.identity.ref}, so this Skill publishes as slug "${packaged.identity.slug}", not "${input.slug}".`);
   }
@@ -188,7 +216,7 @@ export async function publishSkillFolder(input: { readonly folder: string; reado
   const premium = input.premium ?? [];
   checkPremiumPaths(premium, packaged.files);
   const zip = buildZip(packaged.files);
-  if (zip.length > PUBLISH_LIMITS.maxZipBytes) throw new CloudItemError("input_invalid", `The package is ${zip.length} bytes zipped; the limit is ${PUBLISH_LIMITS.maxZipBytes}.`);
+  if (zip.length > limits.maxZipBytes) throw new CloudItemError("input_invalid", `The package is ${zip.length} bytes zipped; the limit is ${limits.maxZipBytes}.`);
   const manifest = packaged.configSchema === undefined && input.manifest === undefined
     ? undefined
     : { ...(input.manifest ?? {}), ...(packaged.configSchema === undefined ? {} : { config: packaged.configSchema }) };
@@ -197,12 +225,29 @@ export async function publishSkillFolder(input: { readonly folder: string; reado
     ...(packaged.description === undefined ? {} : { description: packaged.description.slice(0, 1000) }),
     packageBase64: zip.toString("base64"), ...(premium.length === 0 ? {} : { premiumPaths: premium }),
     ...(manifest === undefined ? {} : { manifest }),
+    ...(input.sync === undefined ? {} : {
+      baseVersion: input.sync.baseVersion,
+      sourceDevice: input.sync.sourceDevice,
+      contentHash: input.sync.contentHash,
+      channel: input.sync.channel,
+    }),
   });
   const installName = typeof result.installName === "string" ? result.installName : slug;
+  const rawConflict = result.conflict !== null && typeof result.conflict === "object" && !Array.isArray(result.conflict)
+    ? result.conflict as Record<string, unknown> : null;
+  const conflict = rawConflict !== null || result.conflicted === true
+    ? {
+        ...(typeof rawConflict?.preservedVersion === "number" ? { preservedVersion: rawConflict.preservedVersion } : {}),
+        ...(typeof rawConflict?.baseVersion === "number" ? { baseVersion: rawConflict.baseVersion }
+          : input.sync?.baseVersion != null ? { baseVersion: input.sync.baseVersion } : {}),
+        ...(typeof rawConflict?.sourceDevice === "string" ? { sourceDevice: rawConflict.sourceDevice } : {}),
+      }
+    : null;
   return {
     slug, installName, version: Number(result.version), created: result.created === true, unchanged: result.unchanged === true,
     hasScripts: result.hasScripts === true, fileCount: Number(result.fileCount ?? packaged.files.length),
     notices: Array.isArray(result.notices) ? result.notices.filter((value): value is string => typeof value === "string") : [],
+    conflict,
   };
 }
 

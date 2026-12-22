@@ -99,6 +99,12 @@ import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js
 import { parseSkillSubscriptions, subscriptionSyncNotice, syncSkillSubscriptions } from "./skill/subscription-sync.js";
 import { confirmSkillSubscription, readSkillSubscriptions, SUBSCRIPTION_REASONS } from "./skill/subscription-state.js";
 import { readConfigSyncState, setConfigSyncSettings, syncSkillConfigs } from "./skill/config-sync.js";
+import {
+  disableSkillSync, enableSkillSync, installAllSkillSync, pushSkillSync, readSkillSyncGlobal,
+  readSkillSyncStates, setSkillSyncPaused, skillSyncNotice, skillSyncStatusLines,
+} from "./skill/skill-sync.js";
+import { storedDevice } from "./device/control.js";
+import { hostname } from "node:os";
 import { requiredStatusOf } from "./skill/required-state.js";
 import { publishSkillFolder } from "./skill/publish.js";
 import { linkSyncNotice, syncAgentLinks } from "./skill/link-sync.js";
@@ -669,6 +675,82 @@ async function main(): Promise<void> {
       for (const key of result.conflicts) stdout.write(`Conflict kept on both sides: ${key}. The local file was not overwritten; edit it to the version you want and sync again.\n`);
       for (const note of result.refused) stdout.write(`Refused: ${note}\n`);
       return;
+    }
+    if (args[1] === "sync") {
+      const action = args[2] && !args[2].startsWith("-") ? args[2] : "status";
+      const usage = "Usage: frely item sync [status|enable <name|username/name> [--push] [--pull|--no-pull]|disable <name> [--push|--pull]|pause|resume|push [name]|install-all] [--json]";
+      const json = args.includes("--json");
+      if (action === "status") {
+        const states = await readSkillSyncStates();
+        const global = await readSkillSyncGlobal();
+        if (json) { stdout.write(`${JSON.stringify({ paused: global.paused, skills: states })}\n`); return; }
+        stdout.write(`${skillSyncStatusLines(states, global).join("\n")}\n`);
+        return;
+      }
+      if (action === "pause" || action === "resume") {
+        const global = await setSkillSyncPaused(action === "pause");
+        if (json) { stdout.write(`${JSON.stringify({ ok: true, paused: global.paused })}\n`); return; }
+        stdout.write(global.paused
+          ? "Skill sync paused on this device: nothing auto-publishes and synced Skills stop following here until frely item sync resume.\n"
+          : "Skill sync resumed on this device.\n");
+        return;
+      }
+      if (action === "enable") {
+        const target = args[3];
+        if (!target || target.startsWith("-")) throw new Error(usage);
+        const device = await storedDevice().catch(() => null);
+        const result = await enableSkillSync({
+          target,
+          push: args.includes("--push"),
+          pull: !args.includes("--no-pull"),
+          call: (name, input) => callCloudToolAwaiting(name, input),
+          device: { id: device?.deviceId ?? null, name: hostname() },
+        });
+        // Bring this device to the channel version right away when pull is on.
+        const synced = result.state.pull ? await syncSkillSubscriptions({ call: callCloudTool }).catch(() => null) : null;
+        if (json) { stdout.write(`${JSON.stringify({ ok: true, state: result.state, notices: result.notices, ...(synced ? { sync: synced } : {}) })}\n`); return; }
+        stdout.write(`Skill sync for ${result.state.ref} on this device: push ${result.state.push ? "on" : "off"}, pull ${result.state.pull ? "on" : "off"}.\n`);
+        for (const notice of result.notices) stdout.write(`${notice}\n`);
+        if (synced !== null) process.stderr.write(subscriptionSyncNotice(synced));
+        return;
+      }
+      if (action === "disable") {
+        const target = args[3];
+        if (!target || target.startsWith("-")) throw new Error(usage);
+        const onlyPush = args.includes("--push"), onlyPull = args.includes("--pull");
+        const state = await disableSkillSync({
+          target,
+          ...(onlyPush ? { push: false } : {}), ...(onlyPull ? { pull: false } : {}),
+        });
+        if (json) { stdout.write(`${JSON.stringify({ ok: true, state })}\n`); return; }
+        stdout.write(`Skill sync for ${state.ref} on this device: push ${state.push ? "on" : "off"}, pull ${state.pull ? "on" : "off"}. The Frely version and other devices are unaffected.\n`);
+        return;
+      }
+      if (action === "push") {
+        const only = args[3] && !args[3].startsWith("-") ? args[3] : undefined;
+        const device = await storedDevice().catch(() => null);
+        const result = await pushSkillSync({
+          call: (name, input) => callCloudToolAwaiting(name, input),
+          device: { id: device?.deviceId ?? null, name: hostname() },
+          ...(only ? { only } : {}),
+        });
+        if (json) { stdout.write(`${JSON.stringify(result)}\n`); return; }
+        stdout.write(skillSyncNotice(result) || "Synced Skills are up to date; nothing to publish.\n");
+        return;
+      }
+      if (action === "install-all") {
+        const result = await installAllSkillSync({ call: (name, input) => callCloudToolAwaiting(name, input) });
+        const synced = await syncSkillSubscriptions({ call: callCloudTool }).catch(() => null);
+        const configs = await syncSkillConfigs({ call: (name, input) => callCloudToolAwaiting(name, input), direction: "pull" }).catch(() => null);
+        if (json) { stdout.write(`${JSON.stringify({ ok: true, ...result, ...(synced ? { sync: synced } : {}), ...(configs ? { configs } : {}) })}\n`); return; }
+        stdout.write(result.skills.length === 0
+          ? "No synced Skills on this account yet. On the device that has them: frely item sync enable <name> --push --pull\n"
+          : `Installing ${result.skills.length} synced Skill${result.skills.length === 1 ? "" : "s"} on this device (pull on, push off): ${result.skills.map((skill) => skill.ref).join(", ")}.\n`);
+        if (synced !== null) process.stderr.write(subscriptionSyncNotice(synced));
+        if (configs?.waitingForKey) stdout.write("Skill configs are waiting for an existing device to share the config key; run frely item config-sync sync there, then frely item config-sync pull here.\n");
+        return;
+      }
+      throw new Error(usage);
     }
     if (args[1] === "tools" || args[1] === "call" || args[1] === "config") {
       const action = args[1] as "tools" | "call" | "config";

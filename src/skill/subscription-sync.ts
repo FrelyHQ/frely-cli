@@ -9,6 +9,10 @@ import {
   readSkillSubscriptions, writeSkillSubscriptions, SUBSCRIPTION_REASONS,
   type SkillSubscriptionOutcome, type SkillSubscriptionRecord, type SkillSubscriptionState,
 } from "./subscription-state.js";
+import {
+  noteSkillSyncPulled, readSkillSyncGlobal, readSkillSyncStates, skillFolderHash, skillFolderPath,
+  skillSyncStateFor, type SkillSyncState,
+} from "./skill-sync.js";
 
 /**
  * Skills this account subscribed its own devices to (`skills.subscriptions.list`), the personal counterpart of the
@@ -82,13 +86,16 @@ export async function syncSkillSubscriptions(input: {
     const items = parseSkillSubscriptions(await input.call("skills.subscriptions.list", {}).catch(() => null));
     if (items === null) return NOT_SYNCED;
     const previous = await readSkillSubscriptions(home);
+    const syncStates = await readSkillSyncStates(home).catch(() => [] as SkillSyncState[]);
+    const syncGlobal = await readSkillSyncGlobal(home).catch(() => ({ version: 1 as const, paused: false, updatedAt: "" }));
     const install: SubscriptionInstaller = input.install ?? ((args) => installCloudItem(args));
     const outcomes: Record<string, SkillSubscriptionOutcome> = {};
     const installed: string[] = [], updated: string[] = [];
     const skipped: Array<{ name: string; reason: SkillSubscriptionState }> = [];
     const pendingConfirmation: Array<{ name: string; version: number; notices: readonly string[] }> = [];
     for (const item of items) {
-      const outcome = await syncOne(item, previous.outcomes[item.skillId], input.call, home, input.env, install);
+      const outcome = await syncOne(item, previous.outcomes[item.skillId], input.call, home, input.env, install,
+        skillSyncStateFor(syncStates, item.installName), syncGlobal.paused);
       outcomes[item.skillId] = outcome;
       if (outcome.state === "installed") installed.push(item.installName);
       else if (outcome.state === "updated") updated.push(item.installName);
@@ -108,12 +115,15 @@ export async function syncSkillSubscriptions(input: {
 async function syncOne(
   item: SkillSubscriptionRecord, previous: SkillSubscriptionOutcome | undefined,
   call: CloudToolCaller, home: string, env: NodeJS.ProcessEnv | undefined, install: SubscriptionInstaller,
+  syncState: SkillSyncState | null = null, syncPaused = false,
 ): Promise<SkillSubscriptionOutcome> {
   const at = new Date().toISOString();
   const keep = (state: SkillSubscriptionState, extra: Partial<SkillSubscriptionOutcome> = {}): SkillSubscriptionOutcome => ({
     ...(previous?.acceptedVersion === undefined ? {} : { acceptedVersion: previous.acceptedVersion, acceptedManifest: previous.acceptedManifest ?? null }),
     state, updatedAt: at, ...extra,
   });
+  // Per-device pull switch / global pause (skill-sync.ts): this device does not follow, others still do.
+  if (syncState !== null && (syncPaused || !syncState.pull)) return keep("paused");
   if (!item.available) return keep("unavailable");
   if (item.needsPass) return keep("needs_pass");
   const folders = (await installsOfItem(item.skillId, home)).filter(record => record.kind === "skill");
@@ -121,11 +131,20 @@ async function syncOne(
     if (folders.length === 0) {
       // Subscribing is the consent for the first install; later widenings still wait for confirmation below.
       await install({ name: item.installName, version: item.version, call, home, ...(env ? { env } : {}) });
+      if (syncState !== null) await noteSkillSyncPulled({ installName: item.installName, version: item.version, home });
       return { state: "installed", acceptedVersion: item.version, acceptedManifest: item.capabilityManifest, updatedAt: at };
     }
     const behind = folders.filter(record => record.itemVersion !== item.version);
     if (behind.length === 0) {
       return { state: "current", acceptedVersion: item.version, acceptedManifest: item.capabilityManifest, updatedAt: at };
+    }
+    // Echo: this device published exactly this version from exactly this folder content (skill sync
+    // push), so the install record lagging behind is not a local edit and needs no reinstall.
+    if (syncState !== null && syncState.syncedVersion === item.version && syncState.syncedHash !== null) {
+      const hash = await skillFolderHash(skillFolderPath(syncState.folder, home));
+      if (hash === syncState.syncedHash) {
+        return { state: "current", acceptedVersion: item.version, acceptedManifest: item.capabilityManifest, updatedAt: at };
+      }
     }
     // What the installed version declared, when this device recorded accepting it. Unknown (installed by hand
     // before subscribing) counts as accepting nothing, so any declaration waits for one confirmation.
@@ -133,8 +152,12 @@ async function syncOne(
       && folders.some(record => record.itemVersion === previous.acceptedVersion)
       ? previous.acceptedManifest ?? null : null;
     const notices = skillManifestExpansion(acceptedManifest, item.capabilityManifest);
-    const confirmed = previous?.confirmedVersion === item.version
-      && JSON.stringify(previous.confirmedManifest ?? null) === JSON.stringify(item.capabilityManifest);
+    // A version one of the owner's own devices pushed (skill sync on this device, pull on) is
+    // pre-authorized here: it installs without a confirmation round-trip. A widened capability
+    // manifest still waits for the user, exactly as for any other subscription.
+    const ownSyncPreauthorized = syncState !== null && syncState.pull && notices.length === 0;
+    const confirmed = ownSyncPreauthorized || (previous?.confirmedVersion === item.version
+      && JSON.stringify(previous.confirmedManifest ?? null) === JSON.stringify(item.capabilityManifest));
     if (notices.length > 0 && !confirmed) {
       return keep("pending_confirmation", { pendingVersion: item.version, pendingNotices: notices });
     }
@@ -147,6 +170,9 @@ async function syncOne(
       changed = true;
     }
     if (!changed && modified) return keep("modified");
+    if (syncState !== null && changed) {
+      await noteSkillSyncPulled({ installName: item.installName, version: item.version, home });
+    }
     return { state: "updated", acceptedVersion: item.version, acceptedManifest: item.capabilityManifest, updatedAt: at };
   } catch (error) {
     if (error instanceof PreflightNotReadyError) return keep("preflight_not_ready", { lastError: error.message });
