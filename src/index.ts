@@ -69,7 +69,7 @@ import { superviseTaskShares, unshareTask } from "./task/share.js";
 import { runOutcome, startRun, workerMain } from "./agent/run.js";
 import { isRunId } from "./agent/run-store.js";
 import { DEFAULT_READ_LIMITS, defaultReadRoot } from "./agent/workspace-read.js";
-import { PiNodeSupervisor } from "./agent/pi-node-supervisor.js";
+import { PiNodeSupervisor, piNodeEnabled } from "./agent/pi-node-supervisor.js";
 import { readAppInstall } from "./agent/app-install.js";
 import { appInstallStatus, installApp, openApp, uninstallApp, updateApp } from "./app-manager.js";
 import { detectSandboxBackend } from "./runtime/sandbox.js";
@@ -1104,7 +1104,7 @@ async function main(): Promise<void> {
     const status = await appInstallStatus({ log: () => {} });
     const value = { installed: status.installed, ...(status.path ? { path: status.path } : {}), ...(status.version ? { version: status.version } : {}), running: status.running, managedBy: status.managedBy };
     if (args.includes("--json")) stdout.write(`${JSON.stringify(value)}\n`);
-    else if (!status.installed) stdout.write("Frely App is not installed. Run `frely app install`.\n");
+    else if (!status.installed) stdout.write("Frely App is not installed. The App project is paused; the CLI does not install or launch it.\n");
     else stdout.write(`Frely App ${status.version ? `v${status.version} ` : ""}at ${status.path}\nState: ${status.running ? "running" : "not running"} (managed by ${status.managedBy})\n`);
     return;
   }
@@ -1147,9 +1147,12 @@ async function main(): Promise<void> {
     // Covers managed services updated by an older CLI and the Windows pending-swap path.
     if (serviceConfigHome) void upgradeManagedOcu({ oncePerCli: VERSION, signal: controller.signal }).catch(() => undefined);
     // Device-local MCP servers are only served with device MCP, never for a provider-only relay.
-    // The App's headless Pi Node is supervised here; its thread tools are served as the local MCP "frely-app".
+    // The Frely App is paused: its headless Pi Node is NOT launched by default
+    // (install/`link on` must not install or start the App). Opt in explicitly
+    // with FRELY_APP_PI_NODE=1; then its thread tools are the local MCP "frely-app".
     let localMcp: LocalMcpHub | undefined;
-    const piNode = providerOnly ? undefined : new PiNodeSupervisor({ log: nodeLog, onChange: () => { void localMcp?.refresh().catch(() => undefined); } });
+    const piNode = providerOnly || !piNodeEnabled() ? undefined : new PiNodeSupervisor({ log: nodeLog, onChange: () => { void localMcp?.refresh().catch(() => undefined); } });
+    if (!providerOnly && !piNode) nodeLog("Frely App Pi Node: off (App paused; the CLI does not install or launch it). Set FRELY_APP_PI_NODE=1 to opt in.");
     if (!providerOnly) {
       localMcp = new LocalMcpHub({
         log: nodeLog,
@@ -1283,6 +1286,7 @@ async function main(): Promise<void> {
     days = login.days ?? days;
     const authorization = await startMcp({ ...(workspace ? { workspace } : {}), ...(days ? { days } : {}), ...(login.preset ? { preset: login.preset } : {}), notify });
     if (login.preset) process.stderr.write("This computer now appears in your FrelyMCP device list (list_devices).\n");
+    process.stderr.write("Note: Frely App is paused; link on does not install or launch it (its Pi Node stays off unless FRELY_APP_PI_NODE=1).\n");
     if (activeDataDir()) process.stderr.write(`No background service with --data-dir. Keep the device online with: frely --data-dir ${activeDataDir()} mcp serve\n`);
     const value = { deviceId: authorization.grant.deviceId, mcpUrl: authorization.mcpUrl, transport: "http", authentication: "oauth", workspace: authorization.grant.workspace, expiresAt: authorization.grant.expiresAt };
     if (args.includes("--json")) stdout.write(`${JSON.stringify(value)}\n`);

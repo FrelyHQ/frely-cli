@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PiNodeSupervisor, type PiNodeEndpoint, type PiNodeSupervisorDeps } from "./pi-node-supervisor.js";
+import { PiNodeSupervisor, piNodeEnabled, type PiNodeEndpoint, type PiNodeSupervisorDeps } from "./pi-node-supervisor.js";
 import type { AppInstall, CapsuleFacts } from "./app-install.js";
 
 const install: AppInstall = { schemaVersion: 2, appVersion: "1.0.0", capsulePath: "/app/PiNode", protocolVersion: 0, agentDir: "/agent", projectsFile: "/agent/frely/mcp-projects.json" };
@@ -134,4 +134,11 @@ test("a node that never publishes its endpoint is stopped and retried later", as
   assert.deepEqual(state.terminated, [100]);
   await supervisor.tick(); // still inside the backoff
   assert.deepEqual(state.launched, [100]);
+});
+
+test("piNodeEnabled: App paused, Pi Node supervision is opt-in only", () => {
+  assert.equal(piNodeEnabled({}), false);
+  assert.equal(piNodeEnabled({ FRELY_APP_PI_NODE: "0" }), false);
+  assert.equal(piNodeEnabled({ FRELY_APP_PI_NODE: "true" }), false);
+  assert.equal(piNodeEnabled({ FRELY_APP_PI_NODE: "1" }), true);
 });
