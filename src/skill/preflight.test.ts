@@ -148,13 +148,13 @@ test("install proceeds when ready, records the accepted manifest, and a reinstal
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
-test("one Skill sync over the 5 MB hard cap is refused before anything is written", async () => {
+test("one Skill sync over the unpacked bound is refused before anything is written", async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "frely-preflight-")));
   try {
     const calls: string[] = [];
     await assert.rejects(
       installCloudItem({ name: "ada/copyright", call: caller(null, calls, { big: true }), home, preflightDeps: readyDeps }),
-      (error: unknown) => error instanceof CloudItemError && error.code === "item_invalid" && /5 MB/u.test(error.message),
+      (error: unknown) => error instanceof CloudItemError && error.code === "item_invalid" && /unpacked bound/u.test(error.message),
     );
     assert.equal(await stat(join(home, ".agents", "skills", "ada-copyright")).catch(() => null), null);
   } finally { await rm(home, { recursive: true, force: true }); }

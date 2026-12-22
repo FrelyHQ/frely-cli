@@ -7,10 +7,15 @@ import { CloudItemError, type CloudToolCaller } from "./cloud-item.js";
 import { parseFrelySkillIdentity, type FrelySkillIdentity } from "./frely-identity.js";
 
 /**
- * What an unlisted Skill may be (relay `CLOUD_SKILL_PRIVATE_LIMITS`); checked here so a package fails before it is uploaded. A Skill that is
- * opened to the profile, a Team or everyone must fit 64 files, 64 KiB per file, 128 KiB in total and 256 KiB zipped: the server decides, and its message is shown as it is.
+ * Engineering bounds for one package upload (relay `CLOUD_SKILL_PRIVATE_LIMITS`); checked here so a package fails before it is uploaded.
+ * There is no per-Skill size limit: the stored bytes count into the account's unified storage pool (storage.bytes:
+ * Free 10 MiB, Pro 200 MiB, Team 4000 MiB) and the server refuses a version that would grow the pool past its limit.
+ * A Skill that is opened to the profile, a Team or everyone must fit 64 files, 64 KiB per file, 128 KiB in total and
+ * 256 KiB zipped: the server decides, and its message is shown as it is.
  */
-export const PUBLISH_LIMITS = Object.freeze({ maxFiles: 256, maxFileBytes: 256 * 1024, maxTotalBytes: 1024 * 1024, maxZipBytes: 1024 * 1024 });
+export const PUBLISH_LIMITS = Object.freeze({
+  maxFiles: 2048, maxFileBytes: 64 * 1024 * 1024, maxTotalBytes: 256 * 1024 * 1024, maxZipBytes: 64 * 1024 * 1024,
+});
 
 export interface PublishLimits {
   readonly maxFiles: number;

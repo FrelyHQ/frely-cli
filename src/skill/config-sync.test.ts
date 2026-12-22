@@ -114,10 +114,10 @@ describe("skill config sync", () => {
     const before = await stat(path);
     const result = await syncSkillConfigs({ call: server.call, home: a.home, env: a.env });
     assert.deepEqual(result.uploaded, []);
-    assert.ok(result.refused.join(" ").includes("hard cap"));
+    assert.ok(result.refused.join(" ").includes("engineering bound"));
     assert.deepEqual([...server.rows.keys()].filter(k => k.startsWith("demo|")), []);
     assert.equal((await stat(path)).mtimeMs, before.mtimeMs);
-    assert.throws(() => assertBlobWithinCap("x".repeat(SKILL_CONFIG_LIMIT_BYTES + 1), "demo"), /over the 5 MiB/);
+    assert.throws(() => assertBlobWithinCap("x".repeat(SKILL_CONFIG_LIMIT_BYTES + 1), "demo"), /over the 67108864-byte/);
   });
 
   it("secret sync can be switched off; attachments only with explicit opt-in", async () => {

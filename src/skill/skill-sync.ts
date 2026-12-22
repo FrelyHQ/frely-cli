@@ -16,7 +16,7 @@ import { buildZip, contentHashOfFiles, packageSkillFolder, publishSkillFolder, t
  *    plus a per-device global pause. The conversion device turns both on; another device defaults to
  *    pull only, so an old copy there cannot overwrite a newer version just by starting up;
  *  - the daemon watches push-enabled folders, debounces 45 s of quiet, prechecks locally (denylist,
- *    the 5 MiB hard cap on the zipped package, frontmatter / quick-validate), and only then publishes
+ *    the engineering bound on the zipped package, frontmatter / quick-validate), and only then publishes
  *    with `baseVersion` / `sourceDevice` / `contentHash` so the relay can order versions by its own
  *    sequence (never a device clock) and mark a conflict when the base is stale;
  *  - a precheck failure is `blocked`: no request is sent and the local folder is untouched. A publish
@@ -26,17 +26,18 @@ import { buildZip, contentHashOfFiles, packageSkillFolder, publishSkillFolder, t
  *    (`~/.agents/skill-sync/<name>.json`), so our own publish or a pulled install whose hash matches
  *    never triggers another publish; installs also get a short quiet window;
  *  - the first push enable on a device is the one approval (scope: this Skill + this device +
- *    auto-publish under the gate and the 5 MiB cap, recorded locally and asked of the relay as a
+ *    auto-publish under the gate and the account storage pool, recorded locally and asked of the relay as a
  *    device authorization); later publishes are silent until the capability manifest widens, which
  *    pauses auto-publish until the user re-approves with `frely item sync enable <name> --push`;
  *  - deleting the local folder only stops sync on this device; unpublishing stays an explicit action.
  */
-export const SKILL_SYNC_LIMIT_BYTES = 5 * 1024 * 1024;
+/** Engineering bound for one sync package zip; the account storage pool (storage.bytes) governs on the server. */
+export const SKILL_SYNC_LIMIT_BYTES = 64 * 1024 * 1024;
 export const SKILL_SYNC_DEBOUNCE_MS = 45_000;
 const QUIET_MS = 15_000;
 /** Packaging bounds for a sync publish; the hard cap itself is the zipped size, checked in the precheck. */
 const SYNC_PACKAGE_LIMITS = Object.freeze({
-  maxFiles: 2048, maxFileBytes: 16 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024, maxZipBytes: SKILL_SYNC_LIMIT_BYTES,
+  maxFiles: 2048, maxFileBytes: 64 * 1024 * 1024, maxTotalBytes: 256 * 1024 * 1024, maxZipBytes: SKILL_SYNC_LIMIT_BYTES,
 });
 
 export interface SkillSyncDevice {
@@ -269,7 +270,7 @@ export interface SkillSyncPrecheck {
 
 /**
  * Everything that must hold before an auto-publish request exists: the denylist, valid frontmatter
- * with a description (quick-validate), a declared `metadata.frely` identity, and the 5 MiB hard cap
+ * with a description (quick-validate), a declared `metadata.frely` identity, and the engineering bound
  * on the zipped package. Throws `CloudItemError` naming the cause; the caller marks the Skill blocked.
  */
 export async function precheckSkillSyncFolder(folder: string): Promise<SkillSyncPrecheck> {
@@ -283,7 +284,7 @@ export async function precheckSkillSyncFolder(folder: string): Promise<SkillSync
   }
   const zipBytes = buildZip(packaged.files).length;
   if (zipBytes > SKILL_SYNC_LIMIT_BYTES) {
-    throw new CloudItemError("input_invalid", `The Skill package is ${zipBytes} bytes zipped, over the 5 MiB (${SKILL_SYNC_LIMIT_BYTES} bytes) sync hard cap by ${zipBytes - SKILL_SYNC_LIMIT_BYTES}. Sync is refused and the local Skill keeps working; shrink it to sync.`);
+    throw new CloudItemError("input_invalid", `The Skill package is ${zipBytes} bytes zipped, over the ${SKILL_SYNC_LIMIT_BYTES}-byte engineering bound for one upload by ${zipBytes - SKILL_SYNC_LIMIT_BYTES}. Sync is refused and the local Skill keeps working; shrink it to sync.`);
   }
   return {
     packaged,
@@ -375,14 +376,14 @@ export async function enableSkillSync(input: {
       const message = error instanceof Error ? error.message : String(error);
       // An approval the owner still has to give is not a missing tool: surface it, enable nothing.
       if (/permission_required|confirmation_required|approval/iu.test(message)) throw error;
-      notices.push("The relay does not offer a device authorization for skill sync yet, so the push approval is recorded on this device only; auto-publish still goes through the publish gate and the 5 MiB cap.");
+      notices.push("The relay does not offer a device authorization for skill sync yet, so the push approval is recorded on this device only; auto-publish still goes through the publish gate and the account storage pool.");
     }
     const first = state.authorized === null;
     state.authorized = { at: new Date().toISOString(), manifest: precheck.manifest, server };
     state.push = true;
     if (state.blocked && /manifest|asks for more/iu.test(state.blocked.reason)) state.blocked = null;
     notices.push(first
-      ? `Push approved once for ${identity.ref} on this device: local edits auto-publish after ${SKILL_SYNC_DEBOUNCE_MS / 1000}s of quiet, under the publish gate and the 5 MiB hard cap. A wider capability manifest pauses auto-publish for a new approval.`
+      ? `Push approved once for ${identity.ref} on this device: local edits auto-publish after ${SKILL_SYNC_DEBOUNCE_MS / 1000}s of quiet, under the publish gate and the engineering bound. A wider capability manifest pauses auto-publish for a new approval.`
       : `Push re-approved for ${identity.ref} on this device with the current capability manifest.`);
   }
   await writeSkillSyncState(state, home);
