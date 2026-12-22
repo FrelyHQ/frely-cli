@@ -1,12 +1,12 @@
 import { installDirName, managedSkillRoot, type SkillHost, type SkillScope } from "./managed.js";
 import type { LinkOutcome } from "./agent-links.js";
-import { CloudItemError, safeRelativePath, writeItemFolder, type ItemFile } from "./cloud-item.js";
+import { CloudItemError, safeRelativePath, SKILL_SYNC_MAX_BYTES, writeItemFolder, type ItemFile } from "./cloud-item.js";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-/** Same limits as every other item. */
+/** Same limits as every other item: the 5 MB hard cap on one Skill download, checked before anything is fetched or written. */
 const MAX_FILES = 512;
-const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES = SKILL_SYNC_MAX_BYTES;
 const FETCH_TIMEOUT_MS = 20_000;
 const SHA = /^[0-9a-f]{40}$/u;
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u;
@@ -49,7 +49,7 @@ export async function installGithubItem(input: {
   const entries = tree.tree.filter((entry) => entry.type === "blob" && entry.mode !== "120000" && typeof entry.path === "string"
     && !(entry.path as string).split("/").some((part) => part === ".git" || part === ".github")) as Array<{ path: string; size?: number }>;
   const total = entries.reduce((sum, entry) => sum + (typeof entry.size === "number" ? entry.size : 0), 0);
-  if (entries.length > MAX_FILES || total > MAX_TOTAL_BYTES) throw new CloudItemError("item_invalid", `This repository is too large to install (limit ${MAX_FILES} files, 8 MB). Clone it yourself.`);
+  if (entries.length > MAX_FILES || total > MAX_TOTAL_BYTES) throw new CloudItemError("item_invalid", `This repository is too large to install (limit ${MAX_FILES} files, 5 MB). Nothing was downloaded or written. Clone it yourself.`);
   if (!entries.some((entry) => entry.path === "SKILL.md")) throw new CloudItemError("item_invalid", "This repository has no SKILL.md at its root.");
 
   const paths = entries.map((entry) => safeRelativePath(entry.path));
@@ -61,7 +61,7 @@ export async function installGithubItem(input: {
     if (!response.ok) throw new CloudItemError("item_invalid", `GitHub did not return ${path} (status ${response.status}).`);
     const content = Buffer.from(await response.arrayBuffer());
     downloaded += content.length;
-    if (downloaded > MAX_TOTAL_BYTES) throw new CloudItemError("item_invalid", "This repository is too large to install. Clone it yourself.");
+    if (downloaded > MAX_TOTAL_BYTES) throw new CloudItemError("item_invalid", "This repository is over the 5 MB cap for one Skill download. Nothing was written. Clone it yourself.");
     files.push({ path, contentBase64: content.toString("base64"), isScript: false });
   }
 

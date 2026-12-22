@@ -29,9 +29,9 @@ export async function checkItemUpdates(input: { readonly call: CloudToolCaller; 
 }
 
 /** Installs the current version into the folder Frely wrote earlier. A folder edited since install is refused, like a reinstall. */
-export async function updateCloudItem(input: { readonly folder: string; readonly call: CloudToolCaller; readonly home?: string; readonly env?: NodeJS.ProcessEnv }): Promise<CloudItemInstallResult> {
+export async function updateCloudItem(input: { readonly folder: string; readonly call: CloudToolCaller; readonly home?: string; readonly env?: NodeJS.ProcessEnv; readonly confirmRequirements?: boolean }): Promise<CloudItemInstallResult> {
   const home = input.home ?? homedir();
   const record = await readInstall(resolve(input.folder), home);
   if (!record || record.kind === "entry" || !CLOUD_SKILL_ID.test(record.itemId)) throw new CloudItemError("item_invalid", "This folder was not installed by frely item install.");
-  return installCloudItem({ skillId: record.itemId, call: input.call, target: record.path, home, ...(input.env ? { env: input.env } : {}) });
+  return installCloudItem({ skillId: record.itemId, call: input.call, target: record.path, home, ...(input.env ? { env: input.env } : {}), ...(input.confirmRequirements ? { confirmRequirements: true } : {}) });
 }

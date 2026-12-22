@@ -8,6 +8,8 @@ import { assertManagedSkillPath, installDirName, managedSkillRoot, type SkillHos
 import { loadOrCreateDeviceSealKey, parseLease, stubFor, type SealedLease } from "./sealed.js";
 import { filesDigest, deleteInstall, readInstall, untouched, writeInstall, type InstallRecord } from "./registry.js";
 import { canonicalFolder, copyIntoCopies, linkSkill, type LinkOutcome } from "./agent-links.js";
+import type { SkillCapabilityManifest } from "./manifest-expansion.js";
+import { formatPreflight, preflightAllowsInstall, runSkillPreflight, type PreflightDeps, type PreflightResult } from "./preflight.js";
 
 /** New ids are `skill_<24 hex>`; `cloud_skill_…` ids from before the prefix was shortened still work. */
 export const CLOUD_SKILL_ID = /^(?:cloud_)?skill_[0-9a-f]{24}$/u;
@@ -33,7 +35,12 @@ function parseVersion(text: string): number {
   return Number(text);
 }
 const MAX_FILES = 512;
-const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+/**
+ * Hard cap on one Skill sync/download (free + paid parts together), checked on this computer before anything is
+ * written: an over-limit item is refused and the local copy, if any, is left exactly as it was. The server enforces
+ * its own (smaller) publish limits; this cap also bounds what a compromised or buggy server can push to a device.
+ */
+export const SKILL_SYNC_MAX_BYTES = 5 * 1024 * 1024;
 
 /** Calls one Frely Cloud tool and returns its JSON result; a tool failure throws CloudToolError. */
 export type CloudToolCaller = (name: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -65,14 +72,22 @@ export class ApprovalRequiredError extends CloudToolError {
 }
 
 export class CloudItemError extends Error {
-  constructor(readonly code: "input_invalid" | "item_invalid" | "unmanaged_item_exists" | "managed_item_modified" | "remote_mcp_owner_changed", message: string) {
+  constructor(readonly code: "input_invalid" | "item_invalid" | "unmanaged_item_exists" | "managed_item_modified" | "remote_mcp_owner_changed" | "preflight_not_ready", message: string) {
     super(message);
     this.name = "CloudItemError";
   }
 }
 
+/** The install preflight did not pass (missing or blocked requirements); nothing was installed. */
+export class PreflightNotReadyError extends CloudItemError {
+  constructor(readonly preflight: PreflightResult, installRef?: string) {
+    super("preflight_not_ready", formatPreflight(preflight, { installing: true, ...(installRef ? { installRef } : {}) }));
+    this.name = "PreflightNotReadyError";
+  }
+}
+
 export interface ItemFile { readonly path: string; readonly contentBase64: string; readonly isScript: boolean; readonly sealed?: true }
-interface ItemManifest { readonly id: string; readonly kind: "prompt" | "skill"; readonly slug: string; readonly displayName: string; readonly version: number; readonly hasScripts: boolean; readonly premiumFileCount: number; readonly scanned: boolean }
+interface ItemManifest { readonly id: string; readonly kind: "prompt" | "skill"; readonly slug: string; readonly displayName: string; readonly version: number; readonly hasScripts: boolean; readonly premiumFileCount: number; readonly scanned: boolean; readonly capabilityManifest: SkillCapabilityManifest }
 
 export interface CloudItemInstallResult {
   readonly id: string;
@@ -91,6 +106,8 @@ export interface CloudItemInstallResult {
   readonly scanned: boolean;
   /** Where the Skill was also linked (or copied) for other agents, and what was skipped. */
   readonly links: readonly LinkOutcome[];
+  /** The install preflight for this version's declared requirements, as it ran on this computer. */
+  readonly preflight: PreflightResult;
 }
 
 /**
@@ -99,6 +116,11 @@ export interface CloudItemInstallResult {
  * folder; a Prompt into `dir` (default: the current directory). Files are
  * written without execute permission, and a folder this command did not
  * create, or one edited since install, is never overwritten.
+ *
+ * Before the paid part is fetched or anything is written, the version's capability manifest is preflighted on this
+ * computer (preflight.ts): a blocked or missing requirement refuses the install, so no pass is spent and the local
+ * copy is untouched. Requirements only the user can confirm (an account, an unprobed id) need
+ * `confirmRequirements`, unless this folder already accepted exactly this manifest.
  */
 export async function installCloudItem(input: {
   /** An item id (older scripts) or, instead, `name` as `username/skill-name`; `version` pins an earlier version. */
@@ -114,6 +136,9 @@ export async function installCloudItem(input: {
   readonly cwd?: string;
   readonly home?: string;
   readonly env?: NodeJS.ProcessEnv;
+  /** The user confirmed the requirements Frely cannot check automatically (accounts, unprobed ids). */
+  readonly confirmRequirements?: boolean;
+  readonly preflightDeps?: PreflightDeps;
 }): Promise<CloudItemInstallResult> {
   if ((input.skillId === undefined) === (input.name === undefined)) throw new CloudItemError("input_invalid", "Give the item as username/skill-name.");
   if (input.skillId !== undefined && !CLOUD_SKILL_ID.test(input.skillId)) throw new CloudItemError("input_invalid", "Use the name shown in the marketplace, for example username/skill-name.");
@@ -121,6 +146,23 @@ export async function installCloudItem(input: {
   const free = parseContent(await input.call("skills.install", { ...(input.skillId !== undefined ? { skillId: input.skillId } : { name: input.name }), ...pin, part: "free" }), input.skillId ?? null);
   // Everything after the first call names the item by the id Frely resolved, so a rename cannot make the parts disagree.
   const skillId = free.manifest.id;
+  const { manifest } = free;
+  const cwd = input.cwd ?? process.cwd();
+  const home = input.home ?? homedir();
+  // An item keeps the name its creator gave it, exactly like a Skill copied there by hand.
+  // The folder carries the owner too (`username-name`), so two items with the same name from different owners can both be installed. An id-only install has no owner to name.
+  const folder = input.name !== undefined ? installDirName(input.name) : manifest.slug;
+  // A Skill installed straight into an agent's folder by an older version is updated in `.agents/skills`; the old folder becomes a link.
+  const target = input.target !== undefined ? (manifest.kind === "skill" ? canonicalFolder(input.target, home) : resolve(input.target)) : manifest.kind === "skill"
+    ? join(managedSkillRoot(input.host ?? "generic", input.scope ?? "global", resolve(cwd, input.scope === "project" ? input.dir ?? "." : "."), home), folder)
+    : join(resolve(cwd, input.dir ?? "."), folder);
+  const preflight = await runSkillPreflight(manifest.capabilityManifest, { home, ...(input.env ? { env: input.env } : {}), ...input.preflightDeps });
+  const alreadyAccepted = await readInstall(target, home).catch(() => null)
+    .then((record) => record !== null && record.itemId === skillId
+      && JSON.stringify(record.capabilityManifest ?? null) === JSON.stringify(manifest.capabilityManifest));
+  if (!preflightAllowsInstall(preflight, input.confirmRequirements === true || alreadyAccepted)) {
+    throw new PreflightNotReadyError(preflight, input.name);
+  }
   let files = free.files;
   let lease: SealedLease | null = null;
   let premium: CloudItemInstallResult["premium"] = "none";
@@ -136,18 +178,13 @@ export async function installCloudItem(input: {
       premium = "pass_required";
     }
   }
-  const { manifest } = free;
-  const cwd = input.cwd ?? process.cwd();
-  const home = input.home ?? homedir();
-  // An item keeps the name its creator gave it, exactly like a Skill copied there by hand.
-  // The folder carries the owner too (`username-name`), so two items with the same name from different owners can both be installed. An id-only install has no owner to name.
-  const folder = input.name !== undefined ? installDirName(input.name) : manifest.slug;
-  // A Skill installed straight into an agent's folder by an older version is updated in `.agents/skills`; the old folder becomes a link.
-  const target = input.target !== undefined ? (manifest.kind === "skill" ? canonicalFolder(input.target, home) : resolve(input.target)) : manifest.kind === "skill"
-    ? join(managedSkillRoot(input.host ?? "generic", input.scope ?? "global", resolve(cwd, input.scope === "project" ? input.dir ?? "." : "."), home), folder)
-    : join(resolve(cwd, input.dir ?? "."), folder);
+  const totalBytes = files.reduce((sum, file) => sum + Math.floor(file.contentBase64.length * 3 / 4), 0);
+  if (totalBytes > SKILL_SYNC_MAX_BYTES) {
+    throw new CloudItemError("item_invalid", `The item is ${totalBytes} bytes; one Skill sync is capped at ${SKILL_SYNC_MAX_BYTES} bytes (5 MB). Nothing was written; the local copy is unchanged.`);
+  }
   const placed = placeSealedScripts(files);
-  const { linkOutcomes, ...written } = await writeItemFolder(target, manifest.id, manifest.kind, placed.files, home, manifest.version, input.host ? { host: input.host } : {});
+  const { linkOutcomes, ...written } = await writeItemFolder(target, manifest.id, manifest.kind, placed.files, home, manifest.version,
+    { ...(input.host ? { host: input.host } : {}), capabilityManifest: manifest.capabilityManifest });
   if (lease !== null && placed.sealed > 0) {
     await writeLease(target, { skillId: manifest.id, version: manifest.version, lease });
     await copyIntoCopies(written.links ?? [], target, SEALED_LEASE_FILE);
@@ -159,7 +196,7 @@ export async function installCloudItem(input: {
   await undismissRequiredItem(manifest.id, home).catch(() => undefined);
   return Object.freeze({
     id: manifest.id, kind: manifest.kind, name: manifest.displayName, version: manifest.version,
-    path: target, files: files.length, premium, hasScripts: manifest.hasScripts, sealedScripts: placed.sealed, needsReview: manifest.kind === "skill" && !scanned, scanned, links: linkOutcomes,
+    path: target, files: files.length, premium, hasScripts: manifest.hasScripts, sealedScripts: placed.sealed, needsReview: manifest.kind === "skill" && !scanned, scanned, links: linkOutcomes, preflight,
   });
 }
 
@@ -220,11 +257,12 @@ function parseContent(value: Record<string, unknown>, skillId: string | null): {
     if (path === SEALED_DIR || path.startsWith(`${SEALED_DIR}/`)) throw new CloudItemError("item_invalid", "Frely returned an unsafe file path.");
     return { path, contentBase64: content, isScript: file.isScript === true, ...(sealed ? { sealed: true as const } : {}) };
   });
-  if (total > MAX_TOTAL_BYTES) throw new CloudItemError("item_invalid", "The item is too large.");
+  if (total > SKILL_SYNC_MAX_BYTES) throw new CloudItemError("item_invalid", `The item is over the ${SKILL_SYNC_MAX_BYTES}-byte (5 MB) cap for one Skill sync. Nothing was written; the local copy is unchanged.`);
   return {
     manifest: {
       id: manifest.id, kind: manifest.kind, slug: manifest.slug, displayName: manifest.displayName, version: manifest.version as number,
       hasScripts: manifest.hasScripts === true, premiumFileCount: typeof premium?.fileCount === "number" ? premium.fileCount : 0, scanned,
+      capabilityManifest: record(manifest.capabilityManifest),
     },
     files,
     lease: parseLease(manifest.lease),
@@ -245,7 +283,7 @@ export function safeRelativePath(path: string): string {
  * exists is replaced only when Frely wrote it for this same item and nothing in
  * it was edited since.
  */
-export async function writeItemFolder(target: string, itemId: string, kind: InstallRecord["kind"], files: readonly ItemFile[], home: string, itemVersion?: number, options: { readonly host?: SkillHost } = {}): Promise<InstallRecord & { readonly linkOutcomes: readonly LinkOutcome[] }> {
+export async function writeItemFolder(target: string, itemId: string, kind: InstallRecord["kind"], files: readonly ItemFile[], home: string, itemVersion?: number, options: { readonly host?: SkillHost; readonly capabilityManifest?: SkillCapabilityManifest } = {}): Promise<InstallRecord & { readonly linkOutcomes: readonly LinkOutcome[] }> {
   await assertManagedSkillPath(join(target, "SKILL.md"));
   const exists = await lstat(target).then(() => true, (error: unknown) => { if (isAbsent(error)) return false; throw error; });
   const previous = exists ? await readInstall(target, home) : null;
@@ -277,7 +315,7 @@ export async function writeItemFolder(target: string, itemId: string, kind: Inst
       return true;
     },
   });
-  const record: InstallRecord = { version: 1, kind, itemId, ...(itemVersion === undefined ? {} : { itemVersion }), path: resolve(target), files: written, ...(linked.links.length > 0 ? { links: linked.links } : {}) };
+  const record: InstallRecord = { version: 1, kind, itemId, ...(itemVersion === undefined ? {} : { itemVersion }), path: resolve(target), files: written, ...(linked.links.length > 0 ? { links: linked.links } : {}), ...(options.capabilityManifest === undefined ? {} : { capabilityManifest: options.capabilityManifest }) };
   await writeInstall(record, home);
   return Object.freeze({ ...record, linkOutcomes: linked.outcomes });
 }

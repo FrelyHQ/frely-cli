@@ -12,7 +12,7 @@ export interface RequiredSkillRecord {
   readonly teams: readonly string[];
   readonly needsPass: boolean;
 }
-export type RequiredSkillState = "installed" | "updated" | "current" | "needs_pass" | "dismissed" | "modified" | "failed";
+export type RequiredSkillState = "installed" | "updated" | "current" | "needs_pass" | "dismissed" | "modified" | "failed" | "preflight_not_ready";
 export interface RequiredSkillsFile {
   readonly version: 1;
   /** What the Teams required at the last successful sync, by item id. */
@@ -78,6 +78,7 @@ export const REASONS: Readonly<Record<RequiredSkillState, string>> = Object.free
   dismissed: "required by your Team, but you removed it; run frely item install to bring it back.",
   modified: "required by your Team, but the folder was edited, so it was left as it is.",
   failed: "required by your Team, but it could not be installed this time; it will be tried again.",
+  preflight_not_ready: "required by your Team, but this computer is missing something the Skill declares it needs (or cannot run it), so it was not installed. See what is missing with frely item recheck <username/name>, fix it, then install by hand once.",
 });
 
 /** What `frely item status` adds for an item the Teams require, or null. `target` is the name the person typed, or an item id of an installed folder. */
@@ -85,6 +86,6 @@ export async function requiredStatusOf(target: string, itemIds: readonly string[
   const file = await readRequiredSkills(home);
   const found = Object.values(file.required).find((item) => itemIds.includes(item.skillId) || item.installName.toLowerCase() === target.toLowerCase());
   if (found === undefined) return null;
-  const state = file.state[found.skillId] ?? "current";
+  const state = REASONS[file.state[found.skillId] as RequiredSkillState] === undefined ? "current" : file.state[found.skillId]!;
   return { teams: found.teams, version: found.version, pinned: found.pinned, state, reason: REASONS[state] };
 }
