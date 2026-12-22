@@ -83,7 +83,7 @@ describe("skill config sync", () => {
     assert.deepEqual([...pulled.downloaded].sort(), ["demo|global||private", "demo|global||secret"]);
     const restored = join(b.home, ".agents", "skills-config", "demo", "data.local.yaml");
     assert.equal(await readFile(restored, "utf8"), "name: Fake Person\n");
-    assert.equal((await stat(restored)).mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal((await stat(restored)).mode & 0o777, 0o600); // Windows has no POSIX mode bits
     assert.ok((await readFile(join(b.home, ".agents", "skills-config", "demo", "secrets.local.yaml"), "utf8")).includes("FAKE-0000"));
   });
 
