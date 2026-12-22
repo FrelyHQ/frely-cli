@@ -16,12 +16,13 @@ import { loadOrCreateDeviceSealKey, type DeviceSealKey } from "./sealed.js";
  *    the key to it on its next pass. There is no passkey-PRF wrapping yet (the relay has no PRF support), so
  *    enrollment needs one existing device to run a pass once; losing every device key is recovered from any
  *    device's local files with `frely item config-sync recover`, which rotates the key and re-uploads;
- *  - hard cap 5 MiB per blob, per Skill and per user, counted on the stored ciphertext: checked here before any
+ *  - no per-blob cap: blobs count into the account storage pool at stored ciphertext size; an engineering bound is checked here before any
  *    upload (an over-cap config is refused locally, files untouched) and again on the server;
  *  - a write carries the version it was based on; a conflict keeps both copies on the server and the local file
  *    is never overwritten by a pull that would lose a local change — the user resolves it by editing and syncing.
  */
-export const SKILL_CONFIG_LIMIT_BYTES = 5 * 1024 * 1024;
+/** Engineering bound for one config blob upload; the account storage pool governs on the server. */
+export const SKILL_CONFIG_LIMIT_BYTES = 64 * 1024 * 1024;
 export const CONFIG_KEY_SKILL = "__config_key__";
 const FILES = { private: "data.local.yaml", secret: "secrets.local.yaml" } as const;
 export type ConfigKind = keyof typeof FILES;
@@ -171,11 +172,11 @@ export function decryptConfigBlob(configKey: Buffer, aad: string, blob: string):
   return Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()]);
 }
 
-/** Client-side 5 MiB precheck on the exact stored blob, before anything is sent. Throws with the layer named. */
+/** Client-side engineering-bound precheck on the exact stored blob, before anything is sent. */
 export function assertBlobWithinCap(blob: string, label: string): void {
   const size = Buffer.byteLength(blob, "utf8");
   if (size > SKILL_CONFIG_LIMIT_BYTES) {
-    throw new Error(`${label} would sync as ${size} bytes, over the 5 MiB (${SKILL_CONFIG_LIMIT_BYTES} bytes) hard cap by ${size - SKILL_CONFIG_LIMIT_BYTES}. Nothing was uploaded and the local file is untouched; shrink it or turn its sync off.`);
+    throw new Error(`${label} would sync as ${size} bytes, over the ${SKILL_CONFIG_LIMIT_BYTES}-byte engineering bound for one config blob by ${size - SKILL_CONFIG_LIMIT_BYTES}. Nothing was uploaded and the local file is untouched; shrink it or turn its sync off.`);
   }
 }
 

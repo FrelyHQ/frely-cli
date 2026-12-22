@@ -117,14 +117,14 @@ describe("skill sync push", () => {
     assert.equal(state?.queue, null);
   });
 
-  it("blocks a package over the 5 MiB hard cap before any request", async () => {
+  it("blocks a package over the 67108864-byte hard cap before any request", async () => {
     const relay = fakeRelay();
     const a = await deviceWithSkill();
     await enableSkillSync({ target: "demo", push: true, call: relay.call, home: a.home });
     await writeFile(join(a.folder, "blob.bin"), randomBytes(SKILL_SYNC_LIMIT_BYTES + 1024));
     const result = await pushSkillSync({ call: relay.call, home: a.home });
     assert.equal(result.published.length, 0);
-    assert.match(result.blocked[0]!.reason, /5 MiB/u);
+    assert.match(result.blocked[0]!.reason, /67108864/u);
     assert.equal(relay.published.length, 0);
   });
 

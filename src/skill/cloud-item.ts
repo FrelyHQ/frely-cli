@@ -40,7 +40,8 @@ const MAX_FILES = 512;
  * written: an over-limit item is refused and the local copy, if any, is left exactly as it was. The server enforces
  * its own (smaller) publish limits; this cap also bounds what a compromised or buggy server can push to a device.
  */
-export const SKILL_SYNC_MAX_BYTES = 5 * 1024 * 1024;
+/** Engineering bound for one Skill package's unpacked bytes; storage is governed by the account pool. */
+export const SKILL_SYNC_MAX_BYTES = 256 * 1024 * 1024;
 
 /** Calls one Frely Cloud tool and returns its JSON result; a tool failure throws CloudToolError. */
 export type CloudToolCaller = (name: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -184,7 +185,7 @@ export async function installCloudItem(input: {
   }
   const totalBytes = files.reduce((sum, file) => sum + Math.floor(file.contentBase64.length * 3 / 4), 0);
   if (totalBytes > SKILL_SYNC_MAX_BYTES) {
-    throw new CloudItemError("item_invalid", `The item is ${totalBytes} bytes; one Skill sync is capped at ${SKILL_SYNC_MAX_BYTES} bytes (5 MB). Nothing was written; the local copy is unchanged.`);
+    throw new CloudItemError("item_invalid", `The item is ${totalBytes} bytes; one Skill package is bounded at ${SKILL_SYNC_MAX_BYTES} bytes unpacked. Nothing was written; the local copy is unchanged.`);
   }
   const placed = placeSealedScripts(files);
   const { linkOutcomes, ...written } = await writeItemFolder(target, manifest.id, manifest.kind, placed.files, home, manifest.version,
@@ -262,7 +263,7 @@ function parseContent(value: Record<string, unknown>, skillId: string | null): {
     if (path === SEALED_DIR || path.startsWith(`${SEALED_DIR}/`)) throw new CloudItemError("item_invalid", "Frely returned an unsafe file path.");
     return { path, contentBase64: content, isScript: file.isScript === true, ...(sealed ? { sealed: true as const } : {}) };
   });
-  if (total > SKILL_SYNC_MAX_BYTES) throw new CloudItemError("item_invalid", `The item is over the ${SKILL_SYNC_MAX_BYTES}-byte (5 MB) cap for one Skill sync. Nothing was written; the local copy is unchanged.`);
+  if (total > SKILL_SYNC_MAX_BYTES) throw new CloudItemError("item_invalid", `The item is over the ${SKILL_SYNC_MAX_BYTES}-byte unpacked bound for one Skill package. Nothing was written; the local copy is unchanged.`);
   return {
     manifest: {
       id: manifest.id, kind: manifest.kind, slug: manifest.slug, displayName: manifest.displayName, version: manifest.version as number,

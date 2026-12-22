@@ -41,7 +41,7 @@ test("refuses a repository without SKILL.md, a truncated or oversized listing, a
   const cases: Array<ReturnType<typeof fake>> = [
     fake({ "readme.md": "x" }),
     fake({ "SKILL.md": "x" }, { truncated: true }),
-    fake({ "SKILL.md": "x", "big.bin": "x" }, { sizes: { "big.bin": 9 * 1024 * 1024 } }),
+    fake({ "SKILL.md": "x", "big.bin": "x" }, { sizes: { "big.bin": 300 * 1024 * 1024 } }),
     fake({ "SKILL.md": "x", "../escape": "x" }),
   ];
   for (const { fetcher, calls } of cases) {
