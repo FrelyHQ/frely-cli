@@ -6,7 +6,7 @@ description: >-
 
 # Frely CLI Skill
 
-Use the installed `frely` CLI. Do not rely on remembered syntax: run `frely help --agent --json --summary` for the grouped command index, then `frely help --agent --json <command id or group>` (for example `item` or `item.call`) for full usage, examples and confirmation notes, and run `frely self update` if a command is missing.
+Use the installed `frely` CLI. Do not rely on remembered syntax: run `frely help --agent --json --summary` for the grouped command index, then `frely help --agent --json <command id or group>` (for example `item` or `item.call`) for full usage, examples and confirmation notes, and run `frely self update` if a command is missing. For a human at a terminal: a command with subcommands lists its options when run bare (`frely device`), and a leaf command lists its parameters under `-h` (`frely device run -h`).
 
 ## Command Routing
 

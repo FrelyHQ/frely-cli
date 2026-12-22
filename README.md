@@ -105,7 +105,7 @@ an independently installed runtime, or change desktop access or OS permissions.
 If the pinned runtime cannot be downloaded or verified, the previous verified
 runtime stays available. An unchanged pin does not trigger a runtime download.
 
-All commands and options: [command reference](https://cli.frely.cloud/docs/help/commands/). `frely help --agent --json` prints the full machine-readable contract.
+All commands and options: [command reference](https://cli.frely.cloud/docs/help/commands/). In the terminal, a command with subcommands lists its options when run bare (`frely device`), and a leaf command lists its parameters under `-h` (`frely device run -h`). `frely help --agent --json` prints the full machine-readable contract.
 
 Upload several files with `frely file put image-a.png image-b.png notes.txt`. One file keeps its individual link; 2–20 files give you one private gallery link.
 

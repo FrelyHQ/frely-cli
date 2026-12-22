@@ -99,7 +99,7 @@ frely agent setup
 | `frely link tunnel <host>:<port>` | 在沙箱命令内使用：监听 `127.0.0.1`，把 TCP 连接经沙箱转发到 `host:port`，供数据库、redis 客户端使用。`--local-port N` 指定本地端口。 |
 | `frely self uninstall` | 从这台电脑移除 Frely（先列出全部内容）。 |
 
-全部命令和参数见[命令参考](https://cli.frely.cloud/docs/help/commands/)。`frely help --agent --json` 输出完整的机器可读契约。
+全部命令和参数见[命令参考](https://cli.frely.cloud/docs/help/commands/)。终端里，有子命令的命令无参运行会列出选项（如 `frely device`），叶子命令用 `-h` 列出参数（如 `frely device run -h`）。`frely help --agent --json` 输出完整的机器可读契约。
 
 
 用 `frely file put 图片一.png 图片二.png 说明.txt` 一次分享多个文件。一个文件仍返回单文件链接；2–20 个文件返回一个仅本人可见的合集链接。

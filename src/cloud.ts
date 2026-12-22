@@ -192,7 +192,7 @@ export function formatApiList(tools: readonly ListedTool[]): string {
 
 export async function runApi(args: readonly string[]): Promise<{ value?: unknown; text?: string; failed?: boolean }> {
   const action = args[1] ?? "list";
-  if (action === "help" || args.includes("--help") || args.includes("-h")) return { text: API_USAGE };
+  if (action === "help" || args[2] === "--help" || args[2] === "-h") return { text: API_USAGE };
   if (!["list", "describe", "call"].includes(action)) throw new Error(API_USAGE);
   const named = action === "describe" || action === "call";
   const name = named ? args[2] : undefined;

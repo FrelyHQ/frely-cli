@@ -44,16 +44,29 @@ test("the old frely mcp commands are gone except the internal serve/stdio and se
 });
 
 test("MCP help works offline for the entry and subcommands", async () => {
-  for (const args of [["link", "--help"], ["link", "off", "--help"], ["link", "help"]]) {
+  for (const args of [["link", "--help"], ["link", "help"], ["link"]]) {
     const result = await execute(process.execPath, [entry, ...args], {
       env: { ...process.env, FRELY_CREDENTIAL_STORE: "intentionally-invalid", FRELY_RELAY_URL: "not-a-url" },
     });
     assert.equal(result.stderr, "");
-    assert.match(result.stdout, /frely link on \[--workspace <path>\]/);
+    // A menu: options only, no parameter syntax on the option lines.
+    assert.match(result.stdout, /^ {2}on {2,}/mu);
+    assert.match(result.stdout, /^ {2}computer {2,}/mu);
     assert.match(result.stdout, /frely doctor/);
     assert.match(result.stdout, /Claude Code/);
     assert.doesNotMatch(result.stdout, /frely provider share/);
   }
+  // A leaf's -h lists only that leaf's parameters.
+  const off = await execute(process.execPath, [entry, "link", "off", "--help"], {
+    env: { ...process.env, FRELY_CREDENTIAL_STORE: "intentionally-invalid", FRELY_RELAY_URL: "not-a-url" },
+  });
+  assert.equal(off.stderr, "");
+  assert.match(off.stdout, /Usage: frely link off\n/u);
+  assert.doesNotMatch(off.stdout, /--workspace/u);
+  const on = await execute(process.execPath, [entry, "link", "on", "-h"], {
+    env: { ...process.env, FRELY_CREDENTIAL_STORE: "intentionally-invalid", FRELY_RELAY_URL: "not-a-url" },
+  });
+  assert.match(on.stdout, /frely link on \[--workspace <path>\]/u);
 });
 
 test("a bare workspace add means the current directory", () => {
@@ -84,7 +97,7 @@ test("invalid MCP arguments fail before login, authorization, service installati
       env: { ...process.env, FRELY_CREDENTIAL_STORE: "intentionally-invalid", FRELY_RELAY_URL: "not-a-url" },
     }), (error: unknown) => {
       const result = error as Error & { code: number; stdout: string; stderr: string };
-      assert.equal(result.code, 1);
+      assert.ok(result.code === 1 || result.code === 2, `exit ${result.code}`); // unknown subcommands exit 2 with the menu
       assert.equal(result.stdout, "");
       assert.match(result.stderr, /frely link|option|command/i);
       assert.doesNotMatch(result.stderr, /synthetic-secret|not-a-url|intentionally-invalid/);

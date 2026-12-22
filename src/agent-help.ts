@@ -277,118 +277,364 @@ export function agentHelpView(view: AgentHelpView = {}): { readonly ok: boolean;
   return { ok: true, value: agentHelp() };
 }
 
-const GROUPS: readonly { title: string; ids: readonly string[] }[] = [
-  { title: "Account and CLI", ids: ["login", "logout", "doctor", "self.update", "self.uninstall"] },
-  { title: "Agents on this computer", ids: ["agent.list", "agent.run", "agent.setup", "agent.local"] },
-  { title: "Tasks", ids: ["task.cloud", "task.reminders", "task.local.add", "task.local.start", "task.local.schedule", "task.local.manage"] },
-  { title: "Runs", ids: ["result", "result.list", "result.cancel"] },
-  { title: "Marketplace items", ids: ["item.install", "item.update", "item.publish", "item.trust", "item.tools", "item.call", "item.status", "item.remove", "item.config"] },
-  { title: "Control your devices", ids: ["device.list", "device.run", "device.ps", "device.logs", "device.kill", "device.read", "device.ls", "device.grep", "device.edit", "device.permission", "file.put", "file.drop", "file.get", "file.list"] },
-  { title: "Let others control this computer", ids: ["link.on", "link.workspace", "link.local", "link.lifecycle", "link.computer", "link.desktop", "link.proxy", "link.tunnel"] },
-  { title: "Services this computer shares", ids: ["service.share", "service.share.http", "service.share.folder", "service.share.task", "service.manage"] },
-  { title: "Model endpoint without a key", ids: ["model.serve", "model.status", "model.stop"] },
-  { title: "Providers", ids: ["provider.add", "provider.list", "provider.remove", "provider.key"] },
-  { title: "Frely App", ids: ["app"] },
-  { title: "Bitwarden site login", ids: ["vault"] },
-  { title: "API", ids: ["api"] },
-];
-
-// Short, flag-light forms for the human `--help` overview. The full usage
-// strings (with every flag) live on COMMANDS and stay in `frely help --agent
-// --json`, which this overview points to for the complete contract. Commands
-// meant for services and Agents (network) appear only there.
-const SHORT_USAGE: Readonly<Record<string, string>> = {
-  "device.list": "frely device list [--json] | add",
-  "device.run": "frely device run <device> [--cwd <dir>] [--background] [--vault-item <note>] -- <command>",
-  "device.ps": "frely device ps <device>",
-  "device.logs": "frely device logs <device> <id> [--follow]",
-  "device.kill": "frely device kill <device> <id>",
-  "device.read": "frely device read <device>:<path> [--lines a:b]",
-  "device.ls": "frely device ls [<device>[:<path>]]",
-  "device.grep": "frely device grep <device>:<path> <text>",
-  "device.edit": "frely device edit <device>:<path> --from <file>",
-  "device.permission": "frely device permission request|confirm|wait",
-  "file.put": "frely file put <local file | device:path>...",
-  "file.drop": "frely file drop [<file>]",
-  "file.get": "frely file get <id> [<path>]",
-  "file.list": "frely file list | rm <id> | share <id> --scope self|team|link",
-  login: "frely login [--browser]",
-  logout: "frely logout",
-  doctor: "frely doctor [-v] [--json] | computer | agent [<id>]",
-  "self.update": "frely self update",
-  "self.uninstall": "frely self uninstall [--yes]",
-  "link.on": "frely link on [--workspace <path>] [--days 1..365] [--no-browser] [--json]",
-  "link.workspace": "frely link workspace list|add <path> [--primary]|remove <path>",
-  "link.local": "frely link local list|add <name> (--url <address>|-- <command>)|remove <name>",
-  "link.lifecycle": "frely link status|off",
-  "link.computer": "frely link computer on|off|status|runtime|locked-use",
-  "link.proxy": "frely link proxy [<url> [--no-proxy <list>] | --clear]",
-  "link.tunnel": "frely link tunnel <host>:<port> [--local-port N]",
-  "agent.list": "frely agent list | status <id>",
-  "agent.run": "frely agent run <id> \"<task>\" [--cwd <dir>] [--model <name>] [--wait]",
-  "agent.setup": "frely agent setup [<id>] [--gateway [<url>]] [--scope global|project]",
-  "agent.local": "frely agent start|stop|logs|remove|key (local Agents: <name> | username/name | github-url)",
-  "item.install": "frely item install <username/name[@version]> [--host <host>] [--api-key-stdin]",
-  "item.update": "frely item update [<folder>]",
-  "item.publish": "frely item publish <folder> [--slug <s>]",
-  "item.trust": "frely item trust <folder> [--check]",
-  "item.call": "frely item call <username/name> (--input <text>|--input-stdin) [--read [<dir>]] | <tool> [--json '<object>']",
-  "item.status": "frely item status <username/name>|<folder>",
-  "item.remove": "frely item remove <username/name>|<folder>",
-  result: "frely result [<runId>|--last] [--wait] [--resume] [--log]",
-  "result.list": "frely result list [<task name>]",
-  "result.cancel": "frely result cancel [<runId>|--last]",
-  "task.cloud": "frely task list|show|add|update|archive|plan|step (your cloud tasks)",
-  "task.reminders": "Link cloud tasks to Apple Reminders (macOS)",
-  "task.local.add": "frely task local add <name> [--cwd <dir>] [--net <site>] [--cron \"<expr>\"] [--agent <id>] -- <command or prompt...>",
-  "task.local.start": "frely task local start <name> [--wait]",
-  "task.local.schedule": "frely task local schedule <name> --cron \"<expr>\" [--catch-up once|skip] | --pause | --resume | --clear",
-  "task.local.manage": "frely task local list|show|approve|remove|handled (runs: frely result)",
-  "model.serve": "frely model serve [--name <name>] [--hours <n>] [--limit <USD>] [--period <USD>/<window>] [--local-token]",
-  "model.status": "frely model status",
-  "model.stop": "frely model stop [--name <name> | --all]",
-  "provider.add": "frely provider add [openai-compatible] --url <http://host:port/v1> [--key-stdin]",
-  "provider.list": "frely provider list",
-  "provider.remove": "frely provider remove <id>",
-  "provider.key": "frely provider key <id> --key-stdin | --clear",
-  "service.share.http": "frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--label <text>] [--background]",
-  "service.share.folder": "frely service share --type folder <path> [--ttl 8h|24h|2d..30d] [--visibility self|team|link] [--label <text>] [--background]",
-  "service.share.task": "frely service share --type task <name> [--workspace none|read|worktree]",
-  "service.share": "frely service share --type mcp|a2a --port <n>|--url <url> | model [ollama|openai-compatible]",
-  "service.manage": "frely service list|stop|remove (shared services and shared tasks)",
-  vault: "frely vault login [--server <url>] | status",
-  app: "frely app install|open|status|update|uninstall",
-  api: "frely api list|describe|call (account operations and FrelyMCP tools)",
-  "item.tools": "frely item tools <username/name> [--json]",
-  "item.config": "frely item config <username/name> [--write <file>]",
+// Human menu help, following the cli-menu-design rule: a command with
+// subcommands lists its options (name + one-line summary, no parameter
+// syntax); a leaf command lists its parameters only under `-h`/`--help`.
+// The full machine-readable contract stays in `frely help --agent --json`.
+type MenuNode = {
+  readonly name: string;
+  readonly summary: string;
+  readonly children?: readonly MenuNode[];
+  /** Has a default action when run bare, plus subcommands (`doctor`, `result`). Bare runs the default; `-h` lists parameters and options. */
+  readonly hybrid?: boolean;
+  /** Usage line(s) when COMMANDS has no entry with this path as its id. */
+  readonly usage?: string;
+  readonly note?: string;
 };
 
-export function cliUsage(): string {
-  const lines = ["Usage: frely <command>\n"];
-  for (const group of GROUPS) {
-    lines.push(`\n${group.title}:\n`);
-    for (const id of group.ids) lines.push(`  ${SHORT_USAGE[id] ?? id}\n`);
+const leaf = (name: string, summary: string, usage?: string, note?: string): MenuNode =>
+  ({ name, summary, ...(usage === undefined ? {} : { usage }), ...(note === undefined ? {} : { note }) });
+const menu = (name: string, summary: string, children: readonly MenuNode[], extra?: Partial<MenuNode>): MenuNode =>
+  ({ name, summary, children, ...extra });
+
+const LOCKED_USE_CHILDREN: readonly MenuNode[] = [
+  leaf("enable", "Enable Locked Use (needs an administrator approval)", "frely {parent} enable [--json]"),
+  leaf("disable", "Disable Locked Use", "frely {parent} disable [--json]"),
+  leaf("status", "Show Locked Use state", "frely {parent} status [--json]"),
+];
+
+const MENU: readonly MenuNode[] = [
+  leaf("login", "Sign in to your Frely account"),
+  leaf("logout", "Remove login and stop the MCP background service"),
+  menu("doctor", "Check sign-in, installation and connection (read-only)", [
+    menu("computer", "Check computer-use permissions", [
+      menu("locked-use", "Locked Use: computer use while the screen is locked", LOCKED_USE_CHILDREN, { hybrid: true, usage: "frely {path} enable|disable|status [--json]" }),
+    ], { hybrid: true, usage: "frely doctor computer [--json | --guide | --open-settings [accessibility|screen-recording|all]]" }),
+    leaf("agent", "Check which agents are installed on this computer"),
+  ], { hybrid: true }),
+  menu("self", "Update or remove the frely program itself", [
+    leaf("update", "Update to the latest stable release"),
+    leaf("uninstall", "Remove Frely from this computer"),
+  ]),
+  menu("agent", "Agents on this computer", [
+    leaf("list", "List agents on this computer and local Agents"),
+    leaf("status", "Is an agent installed, which version, what it can do"),
+    leaf("run", "Run one task in an agent, inside the Frely sandbox"),
+    leaf("setup", "Give an agent the Frely Skill, optionally a Frely key"),
+    leaf("start", "Run a local Agent (downloads it first when needed)"),
+    leaf("stop", "Stop a local Agent"),
+    leaf("logs", "Show a local Agent's logs"),
+    leaf("remove", "Remove a local Agent"),
+    leaf("key", "Save or clear the key local Agents use"),
+  ]),
+  menu("task", "Your cloud tasks, and tasks run on this computer", [
+    leaf("list", "List your cloud tasks"),
+    leaf("show", "Show a cloud task and its plan"),
+    leaf("add", "Create a cloud task with an optional plan"),
+    leaf("update", "Change a cloud task", "frely task update <taskId> [--title <text>] [--description <text>] [--status open|in_progress|done|cancelled|archived] [--tag <tag>]... [--json]"),
+    leaf("archive", "Archive a cloud task", "frely task archive <taskId>"),
+    leaf("plan", "Replace the steps not yet started"),
+    menu("step", "Add or edit one step of a cloud task", [
+      leaf("add", "Add a step", "frely task step add <taskId> <instruction> [--device <id>] [--executor pi|codex|claude-code] [--json]"),
+      leaf("update", "Edit a step", "frely task step update <taskId> <stepId> [--instruction <text>] [--device <id>] [--executor pi|codex|claude-code] [--status pending|succeeded|failed|skipped|cancelled] [--result <text>] [--json]"),
+    ]),
+    menu("condition", "Run a cloud task when a script condition is met", [
+      leaf("add", "Add a condition check", "frely task condition add <taskId> --script <file> --device <id> --every <minutes> [--json]"),
+    ]),
+    leaf("schedule", "Schedule a cloud task on a cron expression"),
+    menu("local", "Tasks defined and run on this computer", [
+      leaf("add", "Define a local task"),
+      leaf("start", "Run a local task now"),
+      leaf("stop", "Stop a running local task", "frely task local stop <name>"),
+      leaf("schedule", "Schedule, pause or clear a local task's cron"),
+      leaf("list", "List local tasks"),
+      leaf("show", "Show a local task"),
+      leaf("approve", "Approve what a local task may use"),
+      leaf("remove", "Remove a local task"),
+      leaf("handled", "Mark a run as handled"),
+    ]),
+    menu("reminders", "Link cloud tasks to Apple Reminders (macOS)", [
+      leaf("setup", "Set up the Reminders link", "frely task reminders setup [--json]"),
+      leaf("status", "Show the Reminders link state", "frely task reminders status [--json]"),
+      leaf("sync", "Sync cloud tasks to Reminders now", "frely task reminders sync [--json]"),
+      leaf("off", "Turn the Reminders link off", "frely task reminders off [--json]"),
+    ]),
+  ]),
+  menu("result", "Read the latest run (bare), or list and cancel runs", [
+    leaf("list", "List runs"),
+    leaf("cancel", "Cancel a run"),
+  ], { hybrid: true }),
+  menu("item", "Marketplace items: Skills, Prompts and Agents", [
+    leaf("install", "Install a Prompt or Skill from the marketplace"),
+    leaf("update", "List items with newer versions, or update one"),
+    leaf("publish", "Publish a Skill folder as a new version"),
+    leaf("trust", "Mark an installed item as reviewed, or check it"),
+    leaf("tools", "List a marketplace MCP's tools and schemas"),
+    leaf("call", "Send a request to an installed Agent, or call a remote MCP tool"),
+    leaf("status", "Show where an installed item is, and an Agent's Key budget"),
+    leaf("remove", "Remove an installed item or Agent"),
+    leaf("config", "Show or write an installed MCP's client config"),
+  ]),
+  menu("device", "Control your other Frely devices", [
+    leaf("list", "List devices, online state, and their workspaces"),
+    leaf("add", "Print setup for a new device", "frely device add [--prefill]"),
+    leaf("run", "Run a command on a device"),
+    leaf("ps", "Background commands on a device"),
+    leaf("logs", "Output of a background command"),
+    leaf("kill", "Stop a background command"),
+    leaf("read", "Print a device file"),
+    leaf("ls", "List a device folder (bare: the workspace roots)"),
+    leaf("grep", "Search device files for text"),
+    leaf("edit", "Write a device file from a local file or a JSON patch"),
+    menu("permission", "Ask a device owner for a permission, or confirm one", [
+      leaf("request", "Request a permission on a device",
+        "frely device permission request <device> --resource <name> --reason <text> [--command <text>] [--cwd <dir>] [--mode once|lease|window|week|authorization|permanent]",
+        "Durations (default is the narrowest): once = this command only; lease = 15 minutes; window = 12 hours; week = 7 days; long-term = authorization or permanent (owner's choice, strong factor). High-risk resources are capped at 12 hours by the server."),
+      leaf("confirm", "Finish an approval by authenticator or emailed code",
+        "frely device permission confirm <code> [A|B|C|D|E|F]",
+        "Confirm choices: A once, E lease (15 minutes), B window (12 hours), F week (7 days), C authorization (long-term), D permanent (long-term, narrow folder only)."),
+      leaf("wait", "Wait for an approval, then optionally run a command",
+        "frely device permission wait <short code> [--then '<command>'] [--timeout <s>]"),
+    ]),
+  ]),
+  menu("file", "Share and receive files as links", [
+    leaf("put", "Share a file or image as a link to send"),
+    leaf("drop", "Receive a file from a machine without Frely"),
+    leaf("get", "Fetch a shared file"),
+    leaf("list", "List your shared files"),
+    leaf("rm", "Delete a shared file", "frely file rm <id>"),
+    leaf("share", "Change who can open a shared file's link", "frely file share <id> --scope self|team|link [--json]"),
+  ]),
+  menu("link", "Let others control this computer", [
+    leaf("on", "Enable, renew or start remote control; prints the MCP URL"),
+    leaf("off", "Turn remote control off and lock it on this computer"),
+    leaf("status", "Show remote-control status"),
+    menu("workspace", "Workspace folders remote clients may use", [
+      leaf("list", "List workspace folders"),
+      leaf("add", "Add a workspace folder (bare: current directory)"),
+      leaf("remove", "Remove a workspace folder"),
+    ]),
+    menu("local", "Local MCP servers shared with remote clients", [
+      leaf("list", "List local MCP servers"),
+      leaf("add", "Add a local MCP server"),
+      leaf("remove", "Remove a local MCP server"),
+    ]),
+    menu("computer", "Computer use on this computer", [
+      leaf("on", "Lift the local computer-use block and pre-install its runtime"),
+      leaf("off", "Block computer use on this computer"),
+      leaf("status", "Computer-use block and runtime state"),
+      menu("runtime", "Show or switch the computer-use runtime", [
+        menu("use", "Switch runtime", [
+          leaf("managed", "Use the Frely-managed runtime", "frely link computer runtime use managed"),
+          leaf("external", "Use an externally installed runtime", "frely link computer runtime use external [--path <binary>]"),
+        ]),
+      ], { hybrid: true }),
+      menu("locked-use", "Locked Use: computer use while the screen is locked", LOCKED_USE_CHILDREN, { hybrid: true, usage: "frely {path} enable|disable|status [--json]" }),
+    ]),
+    menu("desktop", "Desktop takeover of this computer", [
+      leaf("on", "Allow desktop takeover", "frely link desktop on [--json]"),
+      leaf("off", "Block desktop takeover", "frely link desktop off [--json]"),
+      leaf("status", "Show desktop takeover state", "frely link desktop status [--json]"),
+    ]),
+    leaf("proxy", "Show, save or remove the sandbox proxy (bare: show)"),
+    leaf("tunnel", "Forward a loopback port inside the command sandbox"),
+  ]),
+  menu("service", "Services this computer shares", [
+    leaf("share", "Share a service, web page, folder, task or model",
+      "frely service share --type mcp|a2a (--port <n> | --url <http(s)://host:port>) [--label <text>] [--background] [--json]\n"
+      + "frely service share model [ollama|openai-compatible] [--url <http://host:port/v1>] [--models <a,b>] [--name <text>] [--json]\n"
+      + "frely service share --type http --port <n> [--ttl <hours>|<days>d] [--visibility self|team|link] [--label <text>] [--rewrite-host] [--background] [--json]\n"
+      + "frely service share --type folder <path> [--ttl 8h|24h|2d..30d] [--visibility self|team|link] [--label <text>] [--background] [--json]\n"
+      + "frely service share --type task <name> [--workspace none|read|worktree] [--description <text>] [--charge-my-credit]"),
+    leaf("list", "List every share on this computer"),
+    leaf("stop", "Stop a share"),
+    leaf("remove", "Remove a share"),
+  ]),
+  menu("model", "Model endpoint without a key", [
+    leaf("serve", "Serve a keyless model endpoint on 127.0.0.1"),
+    leaf("status", "List model endpoints"),
+    leaf("stop", "Stop a model endpoint and revoke its key"),
+  ]),
+  menu("provider", "Model providers for this computer's tasks", [
+    leaf("add", "Register a model provider"),
+    leaf("list", "List providers"),
+    leaf("remove", "Remove a provider"),
+    leaf("key", "Save or clear a provider's key"),
+  ]),
+  menu("app", "The Frely App", [
+    leaf("install", "Install the Frely App"),
+    leaf("open", "Open the Frely App"),
+    leaf("status", "Show whether the Frely App is installed and running"),
+    leaf("update", "Update the Frely App"),
+    leaf("uninstall", "Uninstall the Frely App"),
+  ]),
+  menu("vault", "Bitwarden vault: site logins and secure notes", [
+    leaf("login", "Log in to Bitwarden", "frely vault login [--server <url>]"),
+    leaf("status", "Show vault login state", "frely vault status"),
+    leaf("lock", "Lock the vault", "frely vault lock"),
+  ]),
+  menu("api", "Account operations and FrelyMCP tools", [
+    leaf("list", "List the operations and tools on offer", "frely api list [--group <group>] [--json]"),
+    leaf("describe", "Describe one operation or tool", "frely api describe <name>"),
+    leaf("call", "Call an operation or tool by name", "frely api call <name> [--json '<object>' | --input <file>] [--out <file>] [--wait]"),
+  ]),
+  leaf("help", "Show this menu, a command's parameters, or the Agent contract",
+    "frely help [<command> ...] | frely help --agent --json [--summary | <command or group>]"),
+];
+
+/** Commands that exist but are not menu options (service entries, hidden verbs). They keep working; they are not listed. */
+const HIDDEN_CHILDREN: Readonly<Record<string, readonly string[]>> = {
+  "": ["mcp", "network", "ssh-proxy", "acp-run"],
+  self: ["sync-computer-runtime"],
+  agent: ["supervise"],
+  item: ["run"],
+  "task local": ["__worker", "workshop"],
+  "link computer": ["mcp"],
+};
+
+function findNode(path: readonly string[]): MenuNode | undefined {
+  let nodes: readonly MenuNode[] = MENU;
+  let node: MenuNode | undefined;
+  for (const name of path) {
+    node = nodes.find((candidate) => candidate.name === name);
+    if (node === undefined) return undefined;
+    nodes = node.children ?? [];
   }
-  lines.push("\nFull flags and the machine-readable contract: frely help --agent --json [--summary | <command or group>]\n");
-  return lines.join("");
+  return node;
 }
 
-/**
- * A command group without a direct action (`frely link workspace`, `frely service`,
- * ...) prints the subcommands under it instead of running one.
- */
+function commandEntry(path: readonly string[]) {
+  return COMMANDS.find((command) => command.id === path.join("."));
+}
+
+function optionsList(children: readonly MenuNode[]): string {
+  const width = Math.max(...children.map((child) => child.name.length));
+  return children.map((child) => `  ${child.name.padEnd(width)}  ${child.summary}\n`).join("");
+}
+
+function menuText(path: readonly string[], node: MenuNode | undefined): string {
+  const children = node?.children ?? MENU;
+  const prefix = path.length === 0 ? "frely" : `frely ${path.join(" ")}`;
+  let text = `Usage: ${prefix} <command>\n\nCommands:\n${optionsList(children)}`;
+  text += `\nRun '${prefix} <command> -h' for a command's parameters.\n`;
+  if (path.length === 0) text += "Machine-readable contract for Agents: frely help --agent --json [--summary | <command or group>]\n";
+  if (path.join(" ") === "link") {
+    text += "\nRemote control lets other clients (HTTP MCP clients with OAuth, frely device run from another computer, hosted Agents) use this computer. "
+      + "Run frely link on on the computer to control; it asks for browser approval the first time, then prints the MCP URL to add to ChatGPT, Claude Code on another computer, or another HTTP MCP client. "
+      + "Status: frely link status; diagnostics: frely doctor. frely link off turns remote control off and locks it on this computer; only frely link on here turns it on again.\n";
+  }
+  return text;
+}
+
+function leafText(path: readonly string[], node: MenuNode): string {
+  const entry = commandEntry(path);
+  const usage = (node.usage ?? entry?.usage ?? `frely ${path.join(" ")}`)
+    .replaceAll("{parent}", path.slice(0, -1).join(" ")).replaceAll("{path}", path.join(" "));
+  let text = `Usage: ${usage.split("\n").join("\n       ")}\n\n${node.summary}.\n`;
+  const examples = DETAILS[path.join(".")]?.examples;
+  if (examples !== undefined && examples.length > 0) text += `\nExamples:\n${examples.map((example) => `  ${example}\n`).join("")}`;
+  if (node.note !== undefined) text += `\n${node.note}\n`;
+  return text;
+}
+
+function helpText(path: readonly string[], node: MenuNode | undefined): string {
+  if (node === undefined) return menuText(path, undefined);
+  if (node.children === undefined) return leafText(path, node);
+  if (node.hybrid !== true) return menuText(path, node);
+  // Hybrid: its own parameters first, then the options under it.
+  return `${leafText(path, node)}\nCommands:\n${optionsList(node.children)}\nRun 'frely ${path.join(" ")} <command> -h' for a command's parameters.\n`;
+}
+
+export function cliUsage(): string {
+  return menuText([], undefined);
+}
+
+/** Menu for a group named by dotted id (`task.local`); unknown groups keep the old usage listing. */
 export function subcommandUsage(group: string): string {
+  const path = group === "computer" ? ["link", "computer"] : group.split(".");
+  const node = findNode(path);
+  if (node?.children !== undefined) return menuText(path, node);
   const prefix = `${group}.`;
-  const lines = COMMANDS.filter((command) => command.id.startsWith(prefix))
-    .map((command) => `  ${SHORT_USAGE[command.id] ?? command.usage}\n`);
+  const lines = COMMANDS.filter((command) => command.id.startsWith(prefix)).map((command) => `  ${command.usage}\n`);
   return `Usage:\n${lines.join("")}`;
 }
 
 export function linkUsage(): string {
-  return "Remote control — let others control this computer (MCP clients, frely device run from another computer, hosted Agents).\n\nUsage:\n"
-    + ["link.on", "link.workspace", "link.local", "link.lifecycle"].map((id) => "  " + SHORT_USAGE[id] + "\n").join("")
-    + "\nStatus: frely link status [--json]; diagnostics: frely doctor [-v] [--json]\n\n"
-    + "Run frely link on on the computer to control. It asks for browser approval the first time (the home directory, or --workspace) and when authorization has expired, installs and starts the background service, and prints the MCP URL. Add that URL to ChatGPT, Claude Code on another computer, or another HTTP MCP client, then authorize with OAuth.\n"
-    + "Prompts go to stderr; stdout contains only the URL or JSON. --days 1..365 renews now; the URL stays the same.\n"
-    + "frely link off turns remote control off and locks it on this computer: it revokes access for every client, and only frely link on here turns it on again. Clients share the device workspace and managed processes. Shell runs under the device OS account.\n";
+  return menuText(["link"], findNode(["link"]));
+}
+
+export type MenuResolution = { readonly text: string; readonly exitCode: number; readonly stderr?: boolean };
+
+/**
+ * Resolve the menu/help layer before command dispatch. Returns undefined when
+ * the arguments are a real command invocation to run as before.
+ * - Bare menu command, or `-h`/`--help`/`help` right after a command path:
+ *   list options (menu) or parameters (leaf), exit 0.
+ * - Unknown subcommand under a menu: name it, list the options, exit 2.
+ * `-h` after `--`, or after a positional argument, belongs to the command
+ * or its subprocess and is never intercepted.
+ */
+export function resolveMenu(args: readonly string[]): MenuResolution | undefined {
+  if (args.length === 0) return { text: cliUsage(), exitCode: 0 };
+  if (args[0] === "-h" || args[0] === "--help") return { text: cliUsage(), exitCode: 0 };
+  if (args[0] === "help") {
+    if (args.includes("--agent")) return undefined; // the machine-readable contract keeps its own flow
+    const path = args.slice(1).filter((arg) => arg !== "-h" && arg !== "--help");
+    if (path.length === 0) return { text: cliUsage(), exitCode: 0 };
+    const node = findNode(path);
+    if (node === undefined) return { text: `Unknown command: frely ${path.join(" ")}\n\n${cliUsage()}`, exitCode: 2, stderr: true };
+    return { text: helpText(path, node), exitCode: 0 };
+  }
+  // Longest prefix that matches menu options.
+  const path: string[] = [];
+  let nodes: readonly MenuNode[] = MENU;
+  let node: MenuNode | undefined;
+  for (const arg of args) {
+    const next = nodes.find((candidate) => candidate.name === arg);
+    if (next === undefined) break;
+    path.push(arg);
+    node = next;
+    nodes = next.children ?? [];
+  }
+  const rest = args.slice(path.length);
+  if (rest.length === 0) {
+    // Bare menu lists its options; a bare leaf or hybrid runs (or reports
+    // its missing parameters) exactly as before.
+    if (node === undefined || (node.children !== undefined && node.hybrid !== true)) {
+      return { text: menuText(path, node), exitCode: 0 };
+    }
+    return undefined;
+  }
+  const first = rest[0]!;
+  if (first === "-h" || first === "--help" || first === "help") {
+    return { text: helpText(path, node), exitCode: 0 };
+  }
+  // Flags before `-h` still mean help (`frely login --browser -h`); a
+  // positional before it means the `-h` is data for the command.
+  const dashDash = rest.indexOf("--");
+  const helpAt = rest.findIndex((arg) => arg === "-h" || arg === "--help");
+  if (helpAt > 0 && (dashDash === -1 || helpAt < dashDash) && rest.slice(0, helpAt).every((arg) => arg.startsWith("-"))) {
+    return { text: helpText(path, node), exitCode: 0 };
+  }
+  if (!first.startsWith("-") && (node === undefined || (node.children !== undefined && node.hybrid !== true))) {
+    if ((HIDDEN_CHILDREN[path.join(" ")] ?? []).includes(first)) return undefined;
+    const prefix = path.length === 0 ? "frely" : `frely ${path.join(" ")}`;
+    return { text: `Unknown command: ${prefix} ${first}\n\n${menuText(path, node)}`, exitCode: 2, stderr: true };
+  }
+  return undefined;
+}
+
+/** `Run 'frely <path> -h' ...` hint for a usage error from the matched leaf, when it is not already there. */
+export function helpHint(args: readonly string[], message: string): string | undefined {
+  if (!/(^|\n)Usage: frely /u.test(message) || message.includes(" -h'")) return undefined;
+  const path: string[] = [];
+  let nodes: readonly MenuNode[] = MENU;
+  for (const arg of args) {
+    const next = nodes.find((candidate) => candidate.name === arg);
+    if (next === undefined) break;
+    path.push(arg);
+    nodes = next.children ?? [];
+  }
+  if (path.length === 0) return undefined;
+  return `Run 'frely ${path.join(" ")} -h' for parameters.`;
 }
