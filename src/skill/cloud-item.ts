@@ -108,6 +108,10 @@ export interface CloudItemInstallResult {
   readonly links: readonly LinkOutcome[];
   /** The install preflight for this version's declared requirements, as it ran on this computer. */
   readonly preflight: PreflightResult;
+  /** The item's slug: its folder name under skills-config, where the config wizard reads and writes. */
+  readonly slug: string;
+  /** The capability manifest this version declares, including its saved-data (config) fields. */
+  readonly capabilityManifest: SkillCapabilityManifest;
 }
 
 /**
@@ -197,6 +201,7 @@ export async function installCloudItem(input: {
   return Object.freeze({
     id: manifest.id, kind: manifest.kind, name: manifest.displayName, version: manifest.version,
     path: target, files: files.length, premium, hasScripts: manifest.hasScripts, sealedScripts: placed.sealed, needsReview: manifest.kind === "skill" && !scanned, scanned, links: linkOutcomes, preflight,
+    slug: manifest.slug, capabilityManifest: manifest.capabilityManifest,
   });
 }
 

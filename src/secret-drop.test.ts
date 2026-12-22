@@ -218,6 +218,10 @@ test("a field list is checked against the decrypted values and rendered as env, 
   assert.deepEqual(JSON.parse(renderSecretFields(json, Buffer.from(JSON.stringify({ USER: "a", PORT: "" }))).toString()), { USER: "a", PORT: "" });
   const raw = parseSecretDropTarget({ ...base, fields: [fields[0]] });
   assert.equal(renderSecretFields(raw, Buffer.from("tok")).toString(), "tok");
+  const yaml = parseSecretDropTarget({ ...base, path: "/Users/wyatt/.agents/skills-config/demo/secrets.local.yaml", fields: [{ name: "id_number", label: "ID number", type: "password", required: true }], format: "yaml" });
+  assert.equal(yaml.format, "yaml");
+  assert.equal(renderSecretFields(yaml, Buffer.from(JSON.stringify({ id_number: "fake-123" }))).toString(), 'id_number: "fake-123"\n');
+  assert.throws(() => parseSecretDropTarget({ ...base, kind: "ssh_file", host: "h", fields, format: "yaml" }), /yaml/u);
   const plain = Buffer.from("legacy");
   assert.equal(renderSecretFields(parseSecretDropTarget(base), plain), plain);
   for (const bad of [{ USER: "" }, { USER: "a", PORT: "x" }, { USER: "a", PORT: "123456" }, { USER: "a\nB=1" }, { USER: "a", OTHER: "1" }, { USER: 1 }]) {
