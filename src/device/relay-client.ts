@@ -2,6 +2,8 @@ import { watchAgentLinks } from "../skill/link-sync.js";
 import { syncRequiredSkills } from "../skill/required-sync.js";
 import { syncSkillSubscriptions } from "../skill/subscription-sync.js";
 import { syncSkillConfigs, watchSkillConfigs } from "../skill/config-sync.js";
+import { pushSkillSync, watchSkillSync } from "../skill/skill-sync.js";
+import { hostname } from "node:os";
 import { callCloudRead } from "../cloud.js";
 import { remoteLocked } from "../remote-lock.js";
 import { watchServiceInstallation } from "../update/service-refresh.js";
@@ -277,6 +279,10 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
       if (configs && (configs.uploaded.length + configs.downloaded.length + configs.conflicts.length + configs.refused.length + configs.enrolled.length > 0)) {
         log(`skill_configs.synced uploaded=${configs.uploaded.length} downloaded=${configs.downloaded.length} conflicts=${configs.conflicts.length} refused=${configs.refused.length} enrolled=${configs.enrolled.length}`);
       }
+      const pushed = await pushSkillSync({ call: callCloudRead, device: { id: device.deviceId, name: hostname() } }).catch(() => null);
+      if (pushed && (pushed.published.length + pushed.blocked.length + pushed.queued.length > 0)) {
+        log(`skill_sync.pass published=${pushed.published.length} blocked=${pushed.blocked.length} queued=${pushed.queued.length}`);
+      }
       const subscribed = await syncSkillSubscriptions({ call: callCloudRead });
       if (subscribed.installed.length + subscribed.updated.length + subscribed.pendingConfirmation.length > 0) {
         log(`skill_subscriptions.synced installed=${subscribed.installed.length} updated=${subscribed.updated.length} pending_confirmation=${subscribed.pendingConfirmation.length}`);
@@ -285,6 +291,13 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
   }) : () => {};
   // Skill config files sync encrypted when they change (debounced), and on the periodic pass above.
   const closeConfigSync = options.managedService ? watchSkillConfigs({ call: callCloudRead, log }) : () => {};
+  // Push-enabled Skills auto-publish local edits after 45 s of quiet (skill/skill-sync.ts); the
+  // periodic pass above also flushes the offline queue. Unattended publish rides the device
+  // authorization the user granted at `frely item sync enable --push`; without it the relay refuses
+  // and the Skill is marked blocked, never silently published.
+  const closeSkillSync = options.managedService
+    ? watchSkillSync({ call: callCloudRead, device: { id: device.deviceId, name: hostname() }, log })
+    : () => {};
   let delayMs = 1000;
   let connectedAt: number | undefined;
   let restartSince: number | undefined;
@@ -483,7 +496,7 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
     }
     reporter.report({ type: "stopped" });
     await reporter.flush();
-  } finally { watchdog?.stop(); await releaseHeld("stopped"); closeLinkSync(); closeConfigSync(); (await closeRefresh)(); await closeMaintenance?.(); }
+  } finally { watchdog?.stop(); await releaseHeld("stopped"); closeLinkSync(); closeConfigSync(); closeSkillSync(); (await closeRefresh)(); await closeMaintenance?.(); }
 }
 
 /** Closing the previous session must never keep the device offline: after the limit the loop reconnects anyway. */

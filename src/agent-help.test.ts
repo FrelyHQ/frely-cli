@@ -87,9 +87,10 @@ test("agent help summary is a short grouped index without internal commands", as
   });
   const full = (await run()).stdout;
   const summary = (await run("--summary")).stdout;
-  // Raised from 9600 when the model endpoint group (frely model serve|status|stop) was added, and from 10000
-  // when personal Skill subscriptions (frely item subscribe|unsubscribe|subscriptions) were added.
-  assert.ok(summary.length < 10_400, `summary is ${summary.length} chars`);
+  // Raised from 9600 when the model endpoint group (frely model serve|status|stop) was added, from 10000
+  // when personal Skill subscriptions (frely item subscribe|unsubscribe|subscriptions) were added, and
+  // from 10400 when skill sync (frely item sync) was added.
+  assert.ok(summary.length < 10_600, `summary is ${summary.length} chars`);
   assert.ok(summary.length < full.length / 2);
   const index = JSON.parse(summary) as { view: string; instructions: string[]; groups: { key: string; commands: string[] }[] };
   assert.equal(index.view, "summary");
