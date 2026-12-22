@@ -1,5 +1,6 @@
 import { watchAgentLinks } from "../skill/link-sync.js";
 import { syncRequiredSkills } from "../skill/required-sync.js";
+import { syncSkillSubscriptions } from "../skill/subscription-sync.js";
 import { callCloudRead } from "../cloud.js";
 import { remoteLocked } from "../remote-lock.js";
 import { watchServiceInstallation } from "../update/service-refresh.js";
@@ -264,12 +265,17 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
       .catch((error) => { diagnostic(log, "relay.upgrade_watch_unavailable", {}, error); return () => {}; })
     : Promise.resolve(() => {});
   // Agents installed after a Skill get its link without another frely command (see skill/link-sync.ts).
-  // The same loop keeps the Skills the account's Teams require installed (skill/required-sync.ts); a failed call is silent.
+  // The same loop keeps the Skills the account's Teams require installed (skill/required-sync.ts) and the Skills
+  // the user subscribed their own devices to at their channel version (skill/subscription-sync.ts); a failed call is silent.
   const closeLinkSync = options.managedService ? watchAgentLinks({
     log,
     then: async () => {
       const result = await syncRequiredSkills({ call: callCloudRead });
       if (result.installed.length + result.updated.length > 0) log(`required_skills.synced installed=${result.installed.length} updated=${result.updated.length}`);
+      const subscribed = await syncSkillSubscriptions({ call: callCloudRead });
+      if (subscribed.installed.length + subscribed.updated.length + subscribed.pendingConfirmation.length > 0) {
+        log(`skill_subscriptions.synced installed=${subscribed.installed.length} updated=${subscribed.updated.length} pending_confirmation=${subscribed.pendingConfirmation.length}`);
+      }
     },
   }) : () => {};
   let delayMs = 1000;

@@ -94,6 +94,8 @@ import { CloudItemError, CloudToolError, installCloudItem, parseItemRef, trustCl
 import { installGithubItem } from "./skill/github-item.js";
 import { checkItemUpdates, updateCloudItem } from "./skill/item-update.js";
 import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js";
+import { parseSkillSubscriptions, subscriptionSyncNotice, syncSkillSubscriptions } from "./skill/subscription-sync.js";
+import { confirmSkillSubscription, readSkillSubscriptions, SUBSCRIPTION_REASONS } from "./skill/subscription-state.js";
 import { requiredStatusOf } from "./skill/required-state.js";
 import { publishSkillFolder } from "./skill/publish.js";
 import { linkSyncNotice, syncAgentLinks } from "./skill/link-sync.js";
@@ -502,6 +504,8 @@ async function main(): Promise<void> {
         // Skills a Team requires are installed and brought to the version it wants here too (the background service does it every 10 minutes); other items are only listed.
         const required = await syncRequiredSkills({ call: callCloudTool }).catch(() => null);
         if (required !== null) process.stderr.write(requiredSyncNotice(required));
+        const subscribed = await syncSkillSubscriptions({ call: callCloudTool }).catch(() => null);
+        if (subscribed !== null) process.stderr.write(subscriptionSyncNotice(subscribed));
         const statuses = await checkItemUpdates({ call: callCloudTool });
         if (args.includes("--json")) { stdout.write(`${JSON.stringify(statuses)}\n`); return; }
         if (statuses.length === 0) { stdout.write("No marketplace items installed.\n"); return; }
@@ -518,6 +522,58 @@ async function main(): Promise<void> {
       if (value.premium === "pass_required") stdout.write("Paid part: not updated. Your access has ended, or this version is newer than your buy-out. Subscribe or buy again, then run this command again.\n");
       if (value.needsReview) stdout.write(`Frely has not scanned this version. Read every file in it, including scripts, before you use it. If it is safe, run: frely item trust ${value.path}\n`);
       if (value.kind === "skill") stdout.write("Restart or reload the agent session so it rescans Skills.\n");
+      return;
+    }
+    if (args[1] === "subscribe" || args[1] === "unsubscribe") {
+      const ref = args[2];
+      const usage = `Usage: frely item ${args[1]} <username/name>${args[1] === "subscribe" ? " [--channel stable|beta]" : ""} [--json]`;
+      if (!ref || ref.startsWith("-")) throw new Error(usage);
+      const channel = option(args, "--channel") ?? "stable";
+      if (args[1] === "subscribe" && channel !== "stable" && channel !== "beta") throw new Error(`--channel must be stable or beta.\n${usage}`);
+      const value = args[1] === "subscribe"
+        ? await callCloudTool("skills.subscriptions.set", { skill: ref, channel })
+        : await callCloudTool("skills.subscriptions.remove", { skill: ref });
+      // Install or bring to the channel version right away; the background service keeps it there afterwards.
+      const synced = args[1] === "subscribe" ? await syncSkillSubscriptions({ call: callCloudTool }).catch(() => null) : null;
+      if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ok: true, ...value, ...(synced ? { sync: synced } : {}) })}\n`); return; }
+      if (args[1] === "unsubscribe") stdout.write(`Unsubscribed ${ref}. What is installed stays installed; it just stops following the channel.\n`);
+      else stdout.write(`Subscribed ${String(value.installName ?? ref)} (${channel}, v${String(value.version ?? "?")}). This computer keeps it updated; a version that asks for more than the installed one waits for your confirmation.\n`);
+      if (synced !== null) process.stderr.write(subscriptionSyncNotice(synced));
+      return;
+    }
+    if (args[1] === "subscriptions") {
+      const action = args[2] && !args[2].startsWith("-") ? args[2] : "list";
+      if (action === "sync") {
+        const synced = await syncSkillSubscriptions({ call: callCloudTool });
+        if (args.includes("--json")) { stdout.write(`${JSON.stringify(synced)}\n`); return; }
+        stdout.write(subscriptionSyncNotice(synced) || "Subscribed Skills are up to date.\n");
+        return;
+      }
+      const items = parseSkillSubscriptions(await callCloudTool("skills.subscriptions.list", {})) ?? [];
+      if (action === "confirm") {
+        const ref = args[3];
+        if (!ref || ref.startsWith("-")) throw new Error("Usage: frely item subscriptions confirm <username/name> [--json]");
+        const item = items.find((entry) => entry.installName.toLowerCase() === ref.toLowerCase());
+        if (item === undefined) throw new Error(`${ref} is not subscribed. Run frely item subscriptions to see the list.`);
+        await confirmSkillSubscription(item);
+        const synced = await syncSkillSubscriptions({ call: callCloudTool }).catch(() => null);
+        if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ok: true, confirmed: item.installName, version: item.version, ...(synced ? { sync: synced } : {}) })}\n`); return; }
+        stdout.write(`Confirmed ${item.installName} v${item.version}.\n`);
+        if (synced !== null) process.stderr.write(subscriptionSyncNotice(synced));
+        return;
+      }
+      if (action !== "list") throw new Error("Usage: frely item subscriptions [list|sync|confirm <username/name>] [--json]");
+      const local = await readSkillSubscriptions();
+      const rows = items.map((item) => {
+        const outcome = local.outcomes[item.skillId];
+        return { ...item, state: outcome?.state ?? null, pendingVersion: outcome?.pendingVersion ?? null, pendingNotices: outcome?.pendingNotices ?? [] };
+      });
+      if (args.includes("--json")) { stdout.write(`${JSON.stringify({ items: rows })}\n`); return; }
+      if (rows.length === 0) { stdout.write("No Skill subscriptions. Subscribe with: frely item subscribe <username/name> [--channel stable|beta]\n"); return; }
+      for (const row of rows) {
+        const state = row.state === null ? "" : ` — ${SUBSCRIPTION_REASONS[row.state]}${row.state === "pending_confirmation" ? ` ${row.pendingNotices.join("; ")}. Confirm with: frely item subscriptions confirm ${row.installName}` : ""}`;
+        stdout.write(`${row.installName}  ${row.channel}  v${row.version}${row.available ? "" : "  (unavailable)"}${row.needsPass ? "  (needs a pass)" : ""}${state}\n`);
+      }
       return;
     }
     if (args[1] === "tools" || args[1] === "call" || args[1] === "config") {
