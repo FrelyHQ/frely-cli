@@ -20,7 +20,7 @@ export interface SkillSubscriptionRecord {
 }
 
 export type SkillSubscriptionState =
-  | "installed" | "updated" | "current" | "needs_pass" | "unavailable" | "modified" | "failed" | "pending_confirmation";
+  | "installed" | "updated" | "current" | "needs_pass" | "unavailable" | "modified" | "failed" | "pending_confirmation" | "preflight_not_ready";
 
 /** What this device last did (or is waiting on) for one subscription. */
 export interface SkillSubscriptionOutcome {
@@ -101,4 +101,5 @@ export const SUBSCRIPTION_REASONS: Readonly<Record<SkillSubscriptionState, strin
   modified: "subscribed, but the folder was edited, so it was left as it is.",
   failed: "subscribed, but the update failed and the previous version was kept; it will be tried again.",
   pending_confirmation: "subscribed, but the new version asks for more than the installed one, so it waits for your confirmation.",
+  preflight_not_ready: "subscribed, but this computer is missing something the Skill declares it needs (or cannot run it), so it was not installed. See what is missing with frely item recheck <username/name>, fix it, then install by hand once.",
 });

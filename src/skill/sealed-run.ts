@@ -3,7 +3,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { sandboxCommand } from "../runtime/sandbox.js";
-import { CloudItemError, CloudToolError, SEALED_DIR, SEALED_LEASE_FILE, sealedFilePath, writeLease, type CloudToolCaller, type SealedLeaseRecord } from "./cloud-item.js";
+import { CloudItemError, CloudToolError, PreflightNotReadyError, SEALED_DIR, SEALED_LEASE_FILE, sealedFilePath, writeLease, type CloudToolCaller, type SealedLeaseRecord } from "./cloud-item.js";
+import { preflightAllowsInstall, runSkillPreflight, type PreflightDeps } from "./preflight.js";
 import { readInstall, type InstallRecord } from "./registry.js";
 import { interpreterFor, loadOrCreateDeviceSealKey, openSealedFile, parseLease, unwrapLease, type DeviceSealKey } from "./sealed.js";
 
@@ -23,6 +24,7 @@ export interface RunSealedScriptInput {
   readonly now?: () => Date;
   /** Wraps the command for the Frely command sandbox; defaults to the same sandbox `run_command` uses. */
   readonly sandbox?: (command: string, workspaceRoot: string) => Promise<string>;
+  readonly preflightDeps?: PreflightDeps;
 }
 
 const quote = (value: string): string => /^[\w./:@%+=,-]+$/u.test(value) ? value : `'${value.replace(/'/gu, `'\\''`)}'`;
@@ -37,6 +39,13 @@ export async function runSealedScript(input: RunSealedScriptInput): Promise<numb
   const cwd = input.cwd ?? process.cwd();
   const now = input.now ?? (() => new Date());
   const { root, relativePath, marker } = await locateItem(resolve(cwd, input.target), input.home ?? homedir());
+  // Light runtime recheck: the requirements accepted at install are probed again before the script runs, so a
+  // dependency that went away since (ego-browser uninstalled, python removed) fails with fix-it guidance, not a
+  // stack trace from inside the Skill. Items only the user can confirm were confirmed at install and pass here.
+  if (marker.capabilityManifest !== undefined && marker.capabilityManifest !== null) {
+    const preflight = await runSkillPreflight(marker.capabilityManifest, { home: input.home ?? homedir(), ...(input.env ? { env: input.env } : {}), ...input.preflightDeps });
+    if (!preflightAllowsInstall(preflight, true)) throw new PreflightNotReadyError(preflight);
+  }
   const interpreter = interpreterFor(relativePath);
   if (!interpreter) throw new CloudItemError("input_invalid", `Frely cannot run ${relativePath}: its script type has no known interpreter.`);
   const sealedPaths = Object.keys(marker.files).filter((path) => path.startsWith(`${SEALED_DIR}/files/`) && path.endsWith(".sealed"));
@@ -85,7 +94,7 @@ async function put(workDir: string, path: string, content: Buffer): Promise<void
   await writeFile(target, content, { mode: 0o600 });
 }
 
-type Marker = Pick<InstallRecord, "itemId" | "files" | "itemVersion">;
+type Marker = Pick<InstallRecord, "itemId" | "files" | "itemVersion" | "capabilityManifest">;
 
 /** The item folder a script belongs to: the nearest parent that has an install record. */
 async function locateItem(target: string, home: string): Promise<{ root: string; relativePath: string; marker: Marker }> {

@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { LinkRecord } from "./agent-links.js";
 import { parseDismissed, parseLinks } from "./managed.js";
+import type { SkillCapabilityManifest } from "./manifest-expansion.js";
 
 /**
  * What Frely knows about a Skill or Prompt folder it wrote. It lives under the
@@ -26,6 +27,8 @@ export interface InstallRecord {
   readonly links?: readonly LinkRecord[];
   /** Link paths the person deleted; automatic link sync does not put them back (an install, update or `frely agent setup <id>` does). */
   readonly dismissedLinks?: readonly string[];
+  /** The capability manifest of the installed version, as accepted at install; `frely item recheck` and `frely item run` preflight against it. Absent for folders installed before manifests were recorded. */
+  readonly capabilityManifest?: SkillCapabilityManifest;
 }
 
 export function installsDir(home = homedir()): string { return join(home, ".config", "frely", "installs"); }
@@ -85,5 +88,5 @@ function parse(text: string, expectedPath: string | null): InstallRecord | null 
   if (!item || !files || item.version !== 1 || !["skill", "prompt", "entry", "mcp"].includes(String(item.kind)) || typeof item.itemId !== "string" || typeof item.path !== "string") return null;
   if (expectedPath !== null && item.path !== expectedPath) return null;
   if (!Object.values(files).every((entry) => typeof entry === "string")) return null;
-  return Object.freeze({ version: 1, kind: item.kind as InstallRecord["kind"], itemId: item.itemId, path: item.path, files: files as Record<string, string>, ...(Number.isSafeInteger(item.itemVersion) ? { itemVersion: item.itemVersion as number } : {}), ...(typeof item.trustedDigest === "string" ? { trustedDigest: item.trustedDigest } : {}), ...(parseLinks(item.links).length > 0 ? { links: parseLinks(item.links) } : {}), ...(parseDismissed(item.dismissedLinks).length > 0 ? { dismissedLinks: parseDismissed(item.dismissedLinks) } : {}) });
+  return Object.freeze({ version: 1, kind: item.kind as InstallRecord["kind"], itemId: item.itemId, path: item.path, files: files as Record<string, string>, ...(Number.isSafeInteger(item.itemVersion) ? { itemVersion: item.itemVersion as number } : {}), ...(typeof item.trustedDigest === "string" ? { trustedDigest: item.trustedDigest } : {}), ...(parseLinks(item.links).length > 0 ? { links: parseLinks(item.links) } : {}), ...(parseDismissed(item.dismissedLinks).length > 0 ? { dismissedLinks: parseDismissed(item.dismissedLinks) } : {}), ...(item.capabilityManifest === null || (typeof item.capabilityManifest === "object" && !Array.isArray(item.capabilityManifest)) ? { capabilityManifest: item.capabilityManifest as SkillCapabilityManifest } : {}) });
 }

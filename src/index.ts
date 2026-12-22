@@ -90,7 +90,9 @@ import { runLockedUseCommand } from "./computer/locked-use.js";
 import { runComputerMcpServer } from "./computer/server.js";
 import { agentManifestUrl, installSkillAdapter, publicSkillAccessError, removeSkillAdapter, resolveAgentTarget, SkillAccessError, skillAdapterStatus } from "./skill/access.js";
 import { SKILL_HOSTS, type SkillHost, type SkillScope } from "./skill/managed.js";
-import { CloudItemError, CloudToolError, installCloudItem, parseItemRef, trustCloudItem } from "./skill/cloud-item.js";
+import { CloudItemError, CloudToolError, installCloudItem, parseItemRef, PreflightNotReadyError, trustCloudItem } from "./skill/cloud-item.js";
+import { formatPreflight, preflightAllowsInstall, runSkillPreflight } from "./skill/preflight.js";
+import type { SkillCapabilityManifest } from "./skill/manifest-expansion.js";
 import { installGithubItem } from "./skill/github-item.js";
 import { checkItemUpdates, updateCloudItem } from "./skill/item-update.js";
 import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js";
@@ -117,7 +119,7 @@ import { runUninstall } from "./uninstall.js";
 
 
 const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--manifest <file>] [--json]";
-const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--api-key-stdin] [--json]";
+const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--api-key-stdin] [--json]";
 
 /**
  * Where to ask for the current entry Skill text. A relay that cannot be read from the local config, or a configured address that is not
@@ -421,10 +423,12 @@ async function main(): Promise<void> {
       const folders = await installedFoldersOf(target);
       if (folders !== null) {
         const required = await requiredStatusOf(target, folders.map((record) => record.itemId));
-        const value = { kind: "item", installed: folders.length > 0, folders: folders.map((record) => ({ path: record.path, kind: record.kind, version: record.itemVersion ?? null })), ...(required ? { requiredBy: required } : {}) };
+        const preflights = await Promise.all(folders.map(async (record) => record.capabilityManifest === undefined ? null : runSkillPreflight(record.capabilityManifest)));
+        const value = { kind: "item", installed: folders.length > 0, folders: folders.map((record, index) => ({ path: record.path, kind: record.kind, version: record.itemVersion ?? null, ...(preflights[index] ? { preflight: preflights[index] } : {}) })), ...(required ? { requiredBy: required } : {}) };
         const requiredLine = required ? `Required by team ${required.teams.join(", ")} (v${required.version}${required.pinned ? ", locked" : ""}). ${required.reason}\n` : "";
+        const preflightLines = preflights.flatMap((preflight) => preflight && preflight.state !== "ready" ? [`${formatPreflight(preflight)}\n`] : []).join("");
         if (json) stdout.write(`${JSON.stringify(value)}\n`);
-        else stdout.write((folders.length === 0 ? "Not installed.\n" : folders.map((record) => `${record.kind}  v${record.itemVersion ?? "?"}  ${record.path}\n`).join("")) + requiredLine);
+        else stdout.write((folders.length === 0 ? "Not installed.\n" : folders.map((record) => `${record.kind}  v${record.itemVersion ?? "?"}  ${record.path}\n`).join("")) + requiredLine + preflightLines);
         return;
       }
       const distributionId = await resolveAgentTarget(target, normalizeRelayUrl((await inspectAuth().catch(() => null))?.relayUrl));
@@ -437,6 +441,35 @@ async function main(): Promise<void> {
       if (json) stdout.write(`${JSON.stringify(value)}\n`);
       else if (!status.installed) stdout.write("Agent is not installed.\n");
       else stdout.write(`Agent: ${status.name}\nState: ${status.state}\nAuth: ${status.authMode}\nSkill: ${status.skillPath}\n${budget ? `Budget: ${JSON.stringify(budget, null, 2)}\n` : ""}`);
+      return;
+    }
+    if (action === "recheck") {
+      const json = args.includes("--json");
+      const target = args[2];
+      if (!target || target.startsWith("-")) throw new Error("Usage: frely item recheck <username/name|folder> [--confirm-requirements] [--json]");
+      // A folder rechecks against the manifest accepted at install (offline); a name asks the account what the
+      // current version declares, so it also works before installing.
+      const atFolder = await installAt(target);
+      let manifest: SkillCapabilityManifest | undefined;
+      let installRef: string | undefined;
+      if (atFolder) manifest = atFolder.capabilityManifest;
+      else {
+        const found = await resolveItem(target, callCloudTool);
+        if (found === null || found.kind !== "skill") throw new Error(`${target} is not a Skill with declared requirements to recheck.`);
+        manifest = (found.manifest ?? null) as SkillCapabilityManifest;
+        installRef = target;
+      }
+      if (manifest === undefined) {
+        const value = { ok: true, state: "unknown", detail: "No capability manifest was recorded for this folder (installed by an older CLI, or the version declares none). Update or reinstall it to record one." };
+        stdout.write(json ? `${JSON.stringify(value)}\n` : `${value.detail}\n`);
+        return;
+      }
+      const preflight = await runSkillPreflight(manifest);
+      const confirmed = args.includes("--confirm-requirements");
+      const ready = preflightAllowsInstall(preflight, confirmed);
+      if (json) stdout.write(`${JSON.stringify({ ok: ready, preflight })}\n`);
+      else stdout.write(`${formatPreflight(preflight, { ...(installRef ? { installRef } : {}) })}\n${ready && preflight.state !== "ready" ? "With the confirm items checked by you, this computer can install it (--confirm-requirements).\n" : ""}`);
+      if (!ready) process.exitCode = 1;
       return;
     }
     if (action === "remove") {
@@ -524,9 +557,10 @@ async function main(): Promise<void> {
         }
         return;
       }
-      const value = await updateCloudItem({ folder, call: callCloudTool });
+      const value = await updateCloudItem({ folder, call: callCloudTool, ...(args.includes("--confirm-requirements") ? { confirmRequirements: true } : {}) });
       if (args.includes("--json")) { stdout.write(`${JSON.stringify(value)}\n`); return; }
       stdout.write(`${value.kind === "prompt" ? "Prompt" : "Skill"}: ${value.name} (v${value.version})\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\n`);
+      if (value.preflight.checks.length > 0 || value.preflight.unsandboxed) stdout.write(`${formatPreflight(value.preflight)}\n`);
       if (value.premium === "pass_required") stdout.write("Paid part: not updated. Your access has ended, or this version is newer than your buy-out. Subscribe or buy again, then run this command again.\n");
       if (value.needsReview) stdout.write(`Frely has not scanned this version. Read every file in it, including scripts, before you use it. If it is safe, run: frely item trust ${value.path}\n`);
       if (value.kind === "skill") stdout.write("Restart or reload the agent session so it rescans Skills.\n");
@@ -627,7 +661,7 @@ async function main(): Promise<void> {
     const itemRef = args[2];
     if (!itemRef || itemRef.startsWith("-")) throw new Error(ITEM_INSTALL_USAGE);
     // An option this command does not know is an error, not a silent no-op (a host that adds --wait would otherwise think it waited).
-    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait"]);
+    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait", "--confirm-requirements"]);
     for (let i = 3; i < args.length; i++) {
       const arg = args[i]!;
       if (valueFlags.has(arg)) { i++; continue; }
@@ -744,7 +778,7 @@ async function main(): Promise<void> {
     const call = (name: string, input: Record<string, unknown>) => name === "mcps.connect" && resolved?.connect ? Promise.resolve(resolved.connect) : callCloudTool(name, input);
     const value = await (resolved?.kind === "remote_mcp"
       ? installRemoteMcpSkill({ ref: itemRef, call, host, scope, ...(dir ? { dir } : {}), ...(args.includes("--replace") ? { replace: true } : {}) })
-      : installCloudItem({ ...parseItemRef(itemRef), call: callCloudTool, host, scope, ...(dir ? { dir } : {}) })).catch(async (error: unknown) => {
+      : installCloudItem({ ...parseItemRef(itemRef), call: callCloudTool, host, scope, ...(dir ? { dir } : {}), ...(args.includes("--confirm-requirements") ? { confirmRequirements: true } : {}) })).catch(async (error: unknown) => {
       if (resolved !== null) throw error;
       // The older lookup: a name that is not a Skill may be a remote MCP.
       if (!isNotASkill(error) || itemRef.includes("@") || !/^[^/@]+\/[^/@]+$/u.test(itemRef)) throw error;
@@ -758,6 +792,7 @@ async function main(): Promise<void> {
     }
     if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ...value, ...extra, ...(entry ? { entrySkill: entry.path } : {}) })}\n`); return; }
     stdout.write(`${accountLine}${value.kind === "prompt" ? "Prompt" : "Skill"}: ${value.name} (v${value.version})\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
+    if (value.preflight.checks.length > 0 || value.preflight.unsandboxed) stdout.write(`${formatPreflight(value.preflight)}\n`);
     if (value.premium === "installed") stdout.write("Paid part: installed\n");
     if (value.premium === "pass_required") stdout.write(`Paid part: not installed. Buy a pass in the marketplace or with frely api call passes.buy --json '{"productKind":"cloud_skill","productId":"${value.id}","duration":"monthly"}', then run this command again.\n`);
     if (value.sealedScripts > 0) stdout.write(`${value.sealedScripts} paid script${value.sealedScripts === 1 ? " is" : "s are"} encrypted on this device. They run through frely item run (the placeholder files do that for you) inside the Frely command sandbox, and stop working when your pass ends. Frely cannot show you their source.\n`);
@@ -1444,7 +1479,8 @@ main().catch((error) => {
     process.exitCode = 3;
     return;
   }
-  if (jsonMode && command === "network") process.stdout.write(`${JSON.stringify(publicNetworkError(error))}\n`);
+  if (jsonMode && command === "item" && error instanceof PreflightNotReadyError) process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error.code, message: error.message }, preflight: error.preflight })}\n`);
+  else if (jsonMode && command === "network") process.stdout.write(`${JSON.stringify(publicNetworkError(error))}\n`);
   else if (jsonMode && command === "item" && (["status", "remove"].includes(process.argv[3] ?? "") || (process.argv[3] === "call" && !(process.argv[5] ?? "-").match(/^[^-]/u)))) process.stdout.write(`${JSON.stringify(error instanceof KeyBudgetError ? publicKeyBudgetError(error) : publicSkillAccessError(error))}\n`);
   // A managed service writes to a shared log, so startup failures there carry a time.
   else {

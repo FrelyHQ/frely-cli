@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { CLOUD_SKILL_ID, CloudItemError, installCloudItem, type CloudToolCaller } from "./cloud-item.js";
+import { CLOUD_SKILL_ID, CloudItemError, installCloudItem, PreflightNotReadyError, type CloudToolCaller } from "./cloud-item.js";
 import { installsOfItem } from "./item-remove.js";
 import { untouched, type InstallRecord } from "./registry.js";
 import { readRequiredSkills, writeRequiredSkills, REASONS, type RequiredSkillRecord, type RequiredSkillState, type RequiredSyncResult } from "./required-state.js";
@@ -10,6 +10,8 @@ import { readRequiredSkills, writeRequiredSkills, REASONS, type RequiredSkillRec
  *  - a folder edited since install is never overwritten (`managed_item_modified`), the same as an update;
  *  - a Skill the person removed with `frely item remove` is dismissed: the sync does not put it back until they install it again by hand;
  *  - a Skill whose paid part needs a pass the account lacks is skipped, with the reason kept for `frely item status`;
+ *  - a Skill whose declared requirements this computer does not meet (install preflight) is skipped the same way
+ *    (`preflight_not_ready`); it installs once the user fixes what is missing and installs by hand;
  *  - a Skill the Team stops requiring stays installed; it only stops following the Team;
  *  - any failure of the call itself (offline, signed out) is silent: the sync never gets in the way of the command that triggered it.
  */
@@ -80,6 +82,7 @@ async function syncOne(item: RequiredSkillRecord, dismissed: boolean, call: Clou
     }
     return changed ? "updated" : modified ? "modified" : "current";
   } catch (error) {
+    if (error instanceof PreflightNotReadyError) return "preflight_not_ready";
     if (error instanceof CloudItemError && error.code === "managed_item_modified") return "modified";
     return "failed";
   }

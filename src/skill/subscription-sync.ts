@@ -1,7 +1,7 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { CLOUD_SKILL_ID, CloudItemError, installCloudItem, SEALED_LEASE_FILE, type CloudToolCaller } from "./cloud-item.js";
+import { CLOUD_SKILL_ID, CloudItemError, installCloudItem, PreflightNotReadyError, SEALED_LEASE_FILE, type CloudToolCaller } from "./cloud-item.js";
 import { installsOfItem } from "./item-remove.js";
 import { skillManifestExpansion, type SkillCapabilityManifest } from "./manifest-expansion.js";
 import { readInstall, untouched, writeInstall, type InstallRecord } from "./registry.js";
@@ -24,6 +24,8 @@ import {
  *    backed up in memory first, and a failure part-way restores it and its install record (rollback);
  *  - a Skill that is unpublished, no longer visible, or whose paid part needs a missing pass is skipped with the
  *    reason kept for `frely item subscriptions`;
+ *  - a version whose declared requirements this computer does not meet (install preflight) is likewise skipped as
+ *    `preflight_not_ready`, never installed half-ready; the user fixes what is missing and installs by hand once;
  *  - any failure of the list call itself (offline, signed out) is silent, like the Team sync.
  */
 export interface SubscriptionSyncResult {
@@ -147,6 +149,7 @@ async function syncOne(
     if (!changed && modified) return keep("modified");
     return { state: "updated", acceptedVersion: item.version, acceptedManifest: item.capabilityManifest, updatedAt: at };
   } catch (error) {
+    if (error instanceof PreflightNotReadyError) return keep("preflight_not_ready", { lastError: error.message });
     if (error instanceof CloudItemError && error.code === "managed_item_modified") return keep("modified");
     return keep("failed", {
       lastError: error instanceof Error ? error.message : String(error),
