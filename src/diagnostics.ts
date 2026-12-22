@@ -121,8 +121,8 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
 
   const appInstall = await readAppInstall().then((install) => verifyCapsule(install).then(() => install)).catch(() => null);
   add("app", appInstall ? "pass" : "info",
-    appInstall ? `Frely App ${appInstall.appVersion} installed (capsule verified).`
-      : "Frely App not installed. Run frely app install.");
+    appInstall ? `Frely App ${appInstall.appVersion} installed (capsule verified; project paused, Pi Node not launched unless FRELY_APP_PI_NODE=1).`
+      : "Frely App not installed (project paused; the CLI does not install or launch it, Pi Node off by default).");
   const sandboxGap = dependencies.sandboxUnavailableReason();
   // Without a sandbox remote commands are refused, which only matters once device MCP is enabled.
   add("sandbox", isSandboxDisabled() ? "info" : sandboxGap ? (metadata ? "fail" : "info") : "pass",

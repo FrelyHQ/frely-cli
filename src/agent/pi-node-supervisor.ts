@@ -15,6 +15,15 @@ import type { LocalMcpHttpEntry } from "../runtime/local-mcp.js";
 import { readAppInstall, verifyCapsule, verifyCapsuleIntegrity, type AppInstall, type CapsuleFacts } from "./app-install.js";
 
 export const PI_NODE_MCP_NAME = "frely-app";
+/**
+ * The Frely App project is paused: the CLI must not install or launch it (or
+ * its headless Pi Node) as a side effect of install/`link on`/the relay
+ * service. Supervision is opt-in only, for machines that deliberately run
+ * the App: set FRELY_APP_PI_NODE=1 in the service environment.
+ */
+export function piNodeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.FRELY_APP_PI_NODE === "1";
+}
 export const PI_NODE_TICK_MS = 5_000;
 const ENDPOINT_WAIT_MS = 20_000;
 const MAX_BACKOFF_MS = 60_000;
