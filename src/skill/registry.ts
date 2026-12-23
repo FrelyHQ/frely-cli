@@ -12,6 +12,19 @@ import type { SkillCapabilityManifest } from "./manifest-expansion.js";
  * Frely config directory, never inside the folder, so an installed Skill is
  * byte-for-byte what a person would have copied there by hand.
  */
+/** Where an installed folder came from, when it is not a Frely marketplace item (a direct GitHub install). */
+export interface InstallSource {
+  readonly type: "github";
+  readonly login: string;
+  readonly repo: string;
+  /** Subdirectory of the repository holding SKILL.md; absent for the repository root. */
+  readonly path?: string;
+  /** The ref the person asked for (branch, tag or commit); absent means the default branch. */
+  readonly ref?: string;
+  /** The exact commit installed. */
+  readonly commit: string;
+}
+
 export interface InstallRecord {
   readonly version: 1;
   readonly kind: "skill" | "prompt" | "entry" | "mcp";
@@ -29,6 +42,8 @@ export interface InstallRecord {
   readonly dismissedLinks?: readonly string[];
   /** The capability manifest of the installed version, as accepted at install; `frely item recheck` and `frely item run` preflight against it. Absent for folders installed before manifests were recorded. */
   readonly capabilityManifest?: SkillCapabilityManifest;
+  /** Direct-install origin (GitHub), so `frely item update` can re-resolve the same ref. */
+  readonly source?: InstallSource;
 }
 
 export function installsDir(home = homedir()): string { return join(home, ".config", "frely", "installs"); }
@@ -88,5 +103,12 @@ function parse(text: string, expectedPath: string | null): InstallRecord | null 
   if (!item || !files || item.version !== 1 || !["skill", "prompt", "entry", "mcp"].includes(String(item.kind)) || typeof item.itemId !== "string" || typeof item.path !== "string") return null;
   if (expectedPath !== null && item.path !== expectedPath) return null;
   if (!Object.values(files).every((entry) => typeof entry === "string")) return null;
-  return Object.freeze({ version: 1, kind: item.kind as InstallRecord["kind"], itemId: item.itemId, path: item.path, files: files as Record<string, string>, ...(Number.isSafeInteger(item.itemVersion) ? { itemVersion: item.itemVersion as number } : {}), ...(typeof item.trustedDigest === "string" ? { trustedDigest: item.trustedDigest } : {}), ...(parseLinks(item.links).length > 0 ? { links: parseLinks(item.links) } : {}), ...(parseDismissed(item.dismissedLinks).length > 0 ? { dismissedLinks: parseDismissed(item.dismissedLinks) } : {}), ...(item.capabilityManifest === null || (typeof item.capabilityManifest === "object" && !Array.isArray(item.capabilityManifest)) ? { capabilityManifest: item.capabilityManifest as SkillCapabilityManifest } : {}) });
+  return Object.freeze({ version: 1, kind: item.kind as InstallRecord["kind"], itemId: item.itemId, path: item.path, files: files as Record<string, string>, ...(Number.isSafeInteger(item.itemVersion) ? { itemVersion: item.itemVersion as number } : {}), ...(typeof item.trustedDigest === "string" ? { trustedDigest: item.trustedDigest } : {}), ...(parseLinks(item.links).length > 0 ? { links: parseLinks(item.links) } : {}), ...(parseDismissed(item.dismissedLinks).length > 0 ? { dismissedLinks: parseDismissed(item.dismissedLinks) } : {}), ...(item.capabilityManifest === null || (typeof item.capabilityManifest === "object" && !Array.isArray(item.capabilityManifest)) ? { capabilityManifest: item.capabilityManifest as SkillCapabilityManifest } : {}), ...(parseSource(item.source) ? { source: parseSource(item.source)! } : {}) });
+}
+
+function parseSource(value: unknown): InstallSource | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  if (item.type !== "github" || typeof item.login !== "string" || typeof item.repo !== "string" || typeof item.commit !== "string") return null;
+  return Object.freeze({ type: "github" as const, login: item.login, repo: item.repo, ...(typeof item.path === "string" && item.path ? { path: item.path } : {}), ...(typeof item.ref === "string" && item.ref ? { ref: item.ref } : {}), commit: item.commit });
 }
