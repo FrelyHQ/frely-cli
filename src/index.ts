@@ -93,8 +93,8 @@ import { SKILL_HOSTS, type SkillHost, type SkillScope } from "./skill/managed.js
 import { CloudItemError, CloudToolError, installCloudItem, parseItemRef, PreflightNotReadyError, trustCloudItem } from "./skill/cloud-item.js";
 import { formatPreflight, preflightAllowsInstall, runSkillPreflight } from "./skill/preflight.js";
 import type { SkillCapabilityManifest } from "./skill/manifest-expansion.js";
-import { installGithubItem } from "./skill/github-item.js";
-import { checkItemUpdates, updateCloudItem } from "./skill/item-update.js";
+import { installGithubItem, parseGithubRef, resolveGithubCommit } from "./skill/github-item.js";
+import { checkItemUpdates, updateCloudItem, updateGithubItem } from "./skill/item-update.js";
 import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js";
 import { parseSkillSubscriptions, subscriptionSyncNotice, syncSkillSubscriptions } from "./skill/subscription-sync.js";
 import { confirmSkillSubscription, readSkillSubscriptions, SUBSCRIPTION_REASONS } from "./skill/subscription-state.js";
@@ -128,7 +128,7 @@ import { runUninstall } from "./uninstall.js";
 
 
 const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--manifest <file>] [--json]";
-const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
+const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]|github:<owner>/<repo>[/<path>][@<ref>]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
 
 /**
  * Where to ask for the current entry Skill text. A relay that cannot be read from the local config, or a configured address that is not
@@ -566,6 +566,15 @@ async function main(): Promise<void> {
         }
         return;
       }
+      const existing = await installAt(folder).catch(() => null);
+      if (existing?.source?.type === "github") {
+        const value = await updateGithubItem({ folder });
+        if (args.includes("--json")) { stdout.write(`${JSON.stringify(value)}\n`); return; }
+        stdout.write(value.commit === value.previousCommit
+          ? `GitHub Skill: ${value.name} already at commit ${value.commit.slice(0, 7)}\nPath: ${value.path}\n`
+          : `GitHub Skill: ${value.name} ${value.previousCommit.slice(0, 7)} -> ${value.commit.slice(0, 7)}\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\nFrely did not scan this version. Read every file in it before you use it. If it is safe, run: frely item trust ${value.path}\nRestart or reload the agent session so it rescans Skills.\n`);
+        return;
+      }
       const value = await updateCloudItem({ folder, call: callCloudTool, ...(args.includes("--confirm-requirements") ? { confirmRequirements: true } : {}) });
       if (args.includes("--json")) { stdout.write(`${JSON.stringify(value)}\n`); return; }
       stdout.write(`${value.kind === "prompt" ? "Prompt" : "Skill"}: ${value.name} (v${value.version})\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\n`);
@@ -837,6 +846,18 @@ async function main(): Promise<void> {
     const host = skillHost(option(args, "--host") ?? "generic");
     const scope = skillScope(option(args, "--scope") ?? "global");
     const dir = option(args, "--dir");
+    // A direct GitHub reference installs straight from GitHub: no Frely login, no listing, no gift. Same folder, links and trust flow as a marketplace Skill.
+    const githubRef = parseGithubRef(itemRef);
+    if (githubRef !== null) {
+      if (gift !== undefined) throw new Error("--gift does not apply to a GitHub Skill.");
+      const commitSha = await resolveGithubCommit(githubRef);
+      const installed = await installGithubItem({ ...githubRef, commitSha, license: null, host, scope, ...(dir ? { dir } : {}) });
+      const entry = await ensureEntrySkill({ host, scope, ...(dir ? { dir } : {}) });
+      if (json) { stdout.write(`${JSON.stringify({ ...installed, ...(entry ? { entrySkill: entry.path } : {}) })}\n`); return; }
+      stdout.write(`GitHub Skill: ${installed.name} (commit ${installed.commit.slice(0, 7)})\nSource: github:${githubRef.login}/${githubRef.repo}${githubRef.path ? `/${githubRef.path}` : ""}${githubRef.ref ? `@${githubRef.ref}` : ""}\nPath: ${installed.path}\n${linkLines(installed.links)}Files: ${installed.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
+      stdout.write(`Frely did not scan this Skill and does not host it; the files came straight from GitHub at that commit and were saved without execute permission.${installed.hasScripts ? " It contains scripts." : ""} Read every file in it before you use it (look for deleting files, reading credentials, unrelated network calls, obfuscated code, or instructions to hide actions from the user). If it is safe, run: frely item trust ${installed.path}\nUpdate later with: frely item update ${installed.path}\nRestart or reload the agent session so it rescans Skills.\n`);
+      return;
+    }
     // Every install path below ends by writing the entry Skill beside the item; ask Frely once for the text this CLI is new enough for.
     const entrySkill = { ...(await entrySkillRelayUrl().then((url) => (url === undefined ? {} : { relayUrl: url }))) };
     const byId = /^creator_distribution_/u.test(itemRef) || /^cloud_skill_|^skill_/u.test(itemRef) || args.includes("--api-key-stdin");

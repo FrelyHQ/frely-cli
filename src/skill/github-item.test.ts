@@ -3,7 +3,9 @@ import { mkdtemp, readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { installGithubItem, type GithubFetch } from "./github-item.js";
+import { installGithubItem, parseGithubRef, resolveGithubCommit, type GithubFetch } from "./github-item.js";
+import { readInstall } from "./registry.js";
+import { updateGithubItem } from "./item-update.js";
 import { CloudItemError } from "./cloud-item.js";
 
 const SHA = "a".repeat(40);
@@ -58,4 +60,29 @@ test("refuses a commit id or names that are not what Frely would return", async 
 test("a repository GitHub no longer has gives a clear error", async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "frely-gh-")));
   await assert.rejects(installGithubItem({ ...base, home, cwd: home, fetch: async () => new Response("", { status: 404 }) }), /deleted or made private/u);
+});
+
+test("parses direct github references and rejects traversal", () => {
+  assert.deepEqual(parseGithubRef("github:anthropics/skills/skills/pdf@main"), { login: "anthropics", repo: "skills", path: "skills/pdf", ref: "main" });
+  assert.deepEqual(parseGithubRef("github:foo/bar"), { login: "foo", repo: "bar" });
+  assert.deepEqual(parseGithubRef("https://github.com/foo/bar/tree/v1/skills/pdf"), { login: "foo", repo: "bar", path: "skills/pdf", ref: "v1" });
+  assert.equal(parseGithubRef("alice/skill-name"), null);
+  assert.throws(() => parseGithubRef("github:foo/bar/../escape"), CloudItemError);
+  assert.throws(() => parseGithubRef("github:foo/bar@../x"), CloudItemError);
+});
+
+test("resolves a ref to a commit and installs a subdirectory, recording the source for update", async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "frely-gh-")));
+  const { fetcher } = fake({ "skills/pdf/SKILL.md": "---\nname: pdf\n---", "skills/pdf/scripts/run.py": "print(1)", "other/SKILL.md": "no" });
+  const commitFetch: GithubFetch = async (url, accept) => url.includes("/commits/") ? new Response(JSON.stringify({ sha: SHA })) : fetcher(url, accept);
+  assert.equal(await resolveGithubCommit({ login: "Foo", repo: "bar.skill", ref: "main" }, commitFetch), SHA);
+  const result = await installGithubItem({ login: "Foo", repo: "bar.skill", path: "skills/pdf", ref: "main", commitSha: SHA, license: null, home, cwd: home, fetch: fetcher });
+  assert.equal(result.files, 2);
+  assert.equal(result.hasScripts, true);
+  assert.equal(await readFile(join(result.path, "SKILL.md"), "utf8"), "---\nname: pdf\n---");
+  const record = await readInstall(result.path, home);
+  assert.deepEqual(record?.source, { type: "github", login: "Foo", repo: "bar.skill", path: "skills/pdf", ref: "main", commit: SHA });
+  const updated = await updateGithubItem({ folder: result.path, home, fetch: commitFetch });
+  assert.equal(updated.previousCommit, SHA);
+  assert.equal(updated.commit, SHA);
 });

@@ -289,7 +289,7 @@ export function safeRelativePath(path: string): string {
  * exists is replaced only when Frely wrote it for this same item and nothing in
  * it was edited since.
  */
-export async function writeItemFolder(target: string, itemId: string, kind: InstallRecord["kind"], files: readonly ItemFile[], home: string, itemVersion?: number, options: { readonly host?: SkillHost; readonly capabilityManifest?: SkillCapabilityManifest } = {}): Promise<InstallRecord & { readonly linkOutcomes: readonly LinkOutcome[] }> {
+export async function writeItemFolder(target: string, itemId: string, kind: InstallRecord["kind"], files: readonly ItemFile[], home: string, itemVersion?: number, options: { readonly host?: SkillHost; readonly capabilityManifest?: SkillCapabilityManifest; readonly source?: InstallRecord["source"] } = {}): Promise<InstallRecord & { readonly linkOutcomes: readonly LinkOutcome[] }> {
   await assertManagedSkillPath(join(target, "SKILL.md"));
   const exists = await lstat(target).then(() => true, (error: unknown) => { if (isAbsent(error)) return false; throw error; });
   const previous = exists ? await readInstall(target, home) : null;
@@ -321,7 +321,7 @@ export async function writeItemFolder(target: string, itemId: string, kind: Inst
       return true;
     },
   });
-  const record: InstallRecord = { version: 1, kind, itemId, ...(itemVersion === undefined ? {} : { itemVersion }), path: resolve(target), files: written, ...(linked.links.length > 0 ? { links: linked.links } : {}), ...(options.capabilityManifest === undefined ? {} : { capabilityManifest: options.capabilityManifest }) };
+  const record: InstallRecord = { version: 1, kind, itemId, ...(itemVersion === undefined ? {} : { itemVersion }), path: resolve(target), files: written, ...(linked.links.length > 0 ? { links: linked.links } : {}), ...(options.capabilityManifest === undefined ? {} : { capabilityManifest: options.capabilityManifest }), ...(options.source === undefined ? {} : { source: options.source }) };
   await writeInstall(record, home);
   return Object.freeze({ ...record, linkOutcomes: linked.outcomes });
 }
