@@ -39,7 +39,7 @@ export function parseGithubRef(text: string): GithubRef | null {
   let urlPath: string | undefined;
   if (/^github:/iu.test(text)) rest = text.slice("github:".length).replace(/^\/\//u, "");
   else {
-    const url = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/tree\/([^/]+)(?:\/(.+))?)?\/?$/iu.exec(text);
+    const url = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/tree\/([^/]+)(?:\/(.+))?)?\/?$/iu.exec(text);
     if (!url) return null;
     rest = `${url[1]}/${url[2]}`;
     urlRef = url[3] ? decodeURIComponent(url[3]) : undefined;
