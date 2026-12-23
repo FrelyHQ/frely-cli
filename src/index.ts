@@ -942,7 +942,10 @@ async function main(): Promise<void> {
             probeRepo,
           });
           if (decision.source === "github") { await installGithubAndReport(decision.ref, decision.commitSha, decision.note); return; }
-          if (decision.source === "frely") { resolved = decision.resolved; namespaceWarning = decision.warning; namespaceNote = decision.note; }
+          if (decision.source === "frely") { resolved = decision.resolved; namespaceWarning = decision.warning; namespaceNote = decision.note;
+            // The same-name warning shows even when the install then stops (preflight, pass): stderr keeps --json stdout clean.
+            if (namespaceWarning) process.stderr.write(namespaceWarning + "\n");
+            else if (namespaceNote) process.stderr.write(namespaceNote + "\n"); }
         } else if (installEmail === undefined && plainSource.version === undefined && (await probeFrelyPublic(plainSource.owner, plainSource.name)) === false) {
           // Not signed in and no public Frely page: the GitHub repository is the fallback; a private Frely item needs a login first.
           const ref: GithubRef = { login: plainSource.owner, repo: plainSource.name };
