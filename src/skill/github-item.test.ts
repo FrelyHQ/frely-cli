@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, stat } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -85,4 +86,22 @@ test("resolves a ref to a commit and installs a subdirectory, recording the sour
   const updated = await updateGithubItem({ folder: result.path, home, fetch: commitFetch });
   assert.equal(updated.previousCommit, SHA);
   assert.equal(updated.commit, SHA);
+});
+
+test("falls back to the codeload tarball when the API is rate-limited", async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "frely-gh-")));
+  const entry = (name: string, body: string) => {
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100); header.write("0000644\0", 100, 8); header.write(body.length.toString(8).padStart(11, "0") + "\0", 124, 12);
+    header.write("        ", 148, 8); header[156] = 48; header.write("ustar\0", 257, 6);
+    let sum = 0; for (const byte of header) sum += byte;
+    header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8);
+    const padded = Buffer.alloc(Math.ceil(body.length / 512) * 512); padded.write(body);
+    return Buffer.concat([header, padded]);
+  };
+  const tar = gzipSync(Buffer.concat([entry("bar.skill-aaa/skills/pdf/SKILL.md", "---\nname: pdf\n---"), entry("bar.skill-aaa/other.txt", "no"), Buffer.alloc(1024)]));
+  const fetcher: GithubFetch = async (url) => url.startsWith("https://codeload.github.com/") ? new Response(tar) : new Response("", { status: 403 });
+  const result = await installGithubItem({ login: "Foo", repo: "bar.skill", path: "skills/pdf", commitSha: SHA, license: null, home, cwd: home, fetch: fetcher });
+  assert.equal(result.files, 1);
+  assert.equal(await readFile(join(result.path, "SKILL.md"), "utf8"), "---\nname: pdf\n---");
 });

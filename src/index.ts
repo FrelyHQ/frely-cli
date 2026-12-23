@@ -412,6 +412,8 @@ async function main(): Promise<void> {
     const installedFoldersOf = async (target: string): Promise<InstallRecord[] | null> => {
       const atFolder = await installAt(target);
       if (atFolder) return [atFolder];
+      const githubRef = parseGithubRef(target);
+      if (githubRef !== null) return installsOfItem(`github:${githubRef.login.toLowerCase()}/${githubRef.repo.toLowerCase()}${githubRef.path ? `/${githubRef.path}` : ""}`);
       // A folder on disk that Frely did not install is "not installed": no account lookup (a path is not an item name), so skills can ask offline.
       if (await stat(target).then((info) => info.isDirectory(), () => false)) return [];
       if (/^creator_distribution_[a-f0-9]{24}$/u.test(target) || await findManagedSkillByInstallName(target).catch(() => null)) return null;
