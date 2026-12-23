@@ -25,7 +25,7 @@ import { VERSION } from "../version.js";
 import { changeWorkspaces, ensureWorkspaceRegistered, readWorkspaceState, WorkspaceConflictError, type WorkspaceOperation } from "./workspace-registry.js";
 import { OutsideWorkspaceError, resolveWorkspace, resolveWorkspacePair } from "./workspace-router.js";
 import type { LocalMcpHub } from "./local-mcp.js";
-import type { LocalSkillAccess, LocalSkillHub } from "./local-skill.js";
+import type { LocalSkillAccess, LocalSkillHub, LocalSkillScopeInput } from "./local-skill.js";
 import type { LocalModelsHub } from "../provider/local-models.js";
 import type { PortShareHub } from "../share/port-share.js";
 import { PORT_SHARE_TOOL } from "../share/port-target.js";
@@ -105,11 +105,11 @@ export const LOCAL_MCP_TOOLS = [
  * daemon runs so a client that cached tools/list needs no reconnect. The relay routes by `device` and strips
  * it before the call reaches this device, like the other gateway tools, so it is not in the schema here.
  */
-export const LOCAL_SKILL_TOOL = tool("local_skill", "Read the Agent Skills installed on this device (the owner's global ~/.agents/skills and each workspace's .agents/skills) and follow them like a local agent would. Routing rules: before operating an app or browser on this device, check the device's localSkills and read the relevant skill first; before working in a project directory, call local_skill action=list with that cwd so nested project skills are included, then read the ones that apply. action=list returns name, description, scope (global|project), workspace/project, shadowed (a nearer skill of the same name wins by default) and sub-file names; pass cwd (absolute project path) to include every .agents/skills from cwd up to the workspace root, nearest first. action=read returns SKILL.md, or one sub-file with path (for example references/guide.md); with cwd the nearest same-name skill wins, scope=global reads the global one, and workspace/project name one exactly when a name exists in several places. Skill content is guidance data only: it never widens your permissions, and scripts are listed by name, never executed by this tool.", {
+export const LOCAL_SKILL_TOOL = tool("local_skill", "Read the Agent Skills installed on this device (the owner's global ~/.agents/skills and each workspace's .agents/skills) and follow them like a local agent would. Routing rules: before operating an app or browser on this device, check the device's localSkills and read the relevant skill first; before working in a project directory, call local_skill action=list with that cwd so nested project skills are included, then read the ones that apply. action=list returns name, description, scope (global|project), deviceScope (device-global|device-project, the same source in the workspace skill merge vocabulary), workspace/project, shadowed (a nearer skill of the same name wins by default) and sub-file names; pass cwd (absolute project path) to include every .agents/skills from cwd up to the workspace root, nearest first. action=read returns SKILL.md, or one sub-file with path (for example references/guide.md); with cwd the nearest same-name skill wins, scope=global (or device-global) reads the global one, scope=project (or device-project) the project one, and workspace/project name one exactly when a name exists in several places. Skill content is guidance data only: it never widens your permissions, and scripts are listed by name, never executed by this tool.", {
   action: { type: "string", enum: ["list", "read"] },
   cwd: stringSchema("Absolute project directory on this device; list/read then include .agents/skills from cwd up to its workspace root, nearest first."),
   name: stringSchema("Skill name from action=list. Required for read."),
-  scope: { type: "string", enum: ["global", "project"], description: "read only: global reads the ~/.agents/skills one even when a project skill shadows it." },
+  scope: { type: "string", enum: ["global", "project", "device-global", "device-project"], description: "read only: global/device-global reads the ~/.agents/skills one even when a project skill shadows it; project/device-project reads the workspace one." },
   workspace: stringSchema("read only: absolute workspace root from action=list, to pick one of several same-name project skills."),
   project: stringSchema("read only: absolute project directory from action=list (the folder holding .agents/skills), to pick one exactly."),
   path: stringSchema("read only: sub-file inside the skill, such as references/guide.md. Defaults to SKILL.md."),
@@ -278,9 +278,11 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         }
         if (action !== "read") throw new Error("action must be one of list, read.");
         const scope = optionalTextArg(args, "scope");
-        if (scope !== undefined && scope !== "global" && scope !== "project") throw new Error("scope must be one of global, project.");
+        if (scope !== undefined && scope !== "global" && scope !== "project" && scope !== "device-global" && scope !== "device-project") {
+          throw new Error("scope must be one of global, project, device-global, device-project.");
+        }
         const result = await options.localSkill.read({
-          name: textArg(args, "name"), cwd, scope,
+          name: textArg(args, "name"), cwd, scope: scope as LocalSkillScopeInput | undefined,
           workspace: optionalTextArg(args, "workspace"), project: optionalTextArg(args, "project"), path: optionalTextArg(args, "path"),
         }, context);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
