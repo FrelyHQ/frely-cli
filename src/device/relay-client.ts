@@ -716,6 +716,8 @@ export async function serveConnection(
           ...(next.address !== undefined ? { address: next.address } : {}),
           ...(entry?.switch ? { switch: entry.switch } : {}),
           ...(entry?.ownerPreview ? { ownerPreview:entry.ownerPreview } : {}),
+          ...(entry?.browserTakeover ? { browserTakeover: entry.browserTakeover } : {}),
+          ...(entry?.desktopTakeover ? { desktopTakeover: entry.desktopTakeover } : {}),
           ...(entry?.onMigrateFailed ? { onMigrateFailed: entry.onMigrateFailed } : {}),
         });
       })();
@@ -833,7 +835,9 @@ export async function serveConnection(
       if (!migrating) void sendCapabilities(socket, capabilities);
       ping();
       onReady?.();
-      if (!migrating && lease?.state().active) {
+      // A migrating replacement attaches too: its link replaces the old one here, before the old
+      // connection's takeover signal aborts, and the hubs only clear a link that is still theirs.
+      if (lease?.state().active) {
         const endTakeover = (id: string) => {
           if (finished || takeoverConnection.signal.aborted || carry.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
           try { socket.send(encodeDeviceRelayEnvelope({ protocol: DEVICE_RELAY_PROTOCOL, type: "browser_takeover_end", id })); } catch { /* the relay also ends it at expiry */ }

@@ -7,7 +7,10 @@ import type { DeviceRelayEnvelope, DeviceRelayResponse } from "./protocol.js";
 import type { ConnectionEvent } from "./connection-status.js";
 import { McpLease } from "../runtime/mcp-lease.js";
 import type { RelaySession } from "../runtime/relay-session.js";
-import { serveConnection } from "./relay-client.js";
+import { serveConnection, type ServeEntry } from "./relay-client.js";
+import { BROWSER_TAKEOVER_META_KEY, createBrowserTakeoverHub, type TakeoverLink } from "./browser-takeover-hub.js";
+import { createDesktopTakeoverHub, DESKTOP_TAKEOVER_APPROVAL_META_KEY, DESKTOP_TAKEOVER_META_KEY, type DesktopLink } from "./desktop-takeover-hub.js";
+import type { DesktopHelper, DesktopHelperEvents } from "./desktop-helper.js";
 
 const deviceId = `drd_${"a".repeat(32)}`;
 const authorizationId = `mca_${"a".repeat(32)}`;
@@ -52,7 +55,7 @@ const request = (id: string): DeviceRelayEnvelope => ({
 const until = async (condition: () => boolean) => { for (let i = 0; i < 300 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); assert.ok(condition(), "condition not reached"); };
 const responseIds = (peer: Peer) => peer.frames.filter((frame): frame is DeviceRelayResponse => frame.type === "response").map((frame) => frame.id);
 
-async function scenario(run: (ctx: { server: Awaited<ReturnType<typeof relay>>; fake: ReturnType<typeof fakeSession>; events: ConnectionEvent[]; lines: string[]; done: Promise<void>; state: { ended: boolean } }) => Promise<void>) {
+async function scenario(run: (ctx: { server: Awaited<ReturnType<typeof relay>>; fake: ReturnType<typeof fakeSession>; events: ConnectionEvent[]; lines: string[]; done: Promise<void>; state: { ended: boolean } }) => Promise<void>, entry?: ServeEntry) {
   const server = await relay();
   const fake = fakeSession();
   const lease = new McpLease(authorizationId, Date.now() + 60_000);
@@ -60,7 +63,7 @@ async function scenario(run: (ctx: { server: Awaited<ReturnType<typeof relay>>; 
   const events: ConnectionEvent[] = [];
   const lines: string[] = [];
   const state = { ended: false };
-  const done = serveConnection(server.url, "synthetic-test-token", deviceId, fake.session, lease, abort.signal, (line) => lines.push(line), (event) => events.push(event))
+  const done = serveConnection(server.url, "synthetic-test-token", deviceId, fake.session, lease, abort.signal, (line) => lines.push(line), (event) => events.push(event), undefined, undefined, undefined, undefined, false, undefined, entry)
     .then(() => { state.ended = true; }, () => { state.ended = true; });
   try {
     await until(() => server.peers.length === 1);
@@ -148,4 +151,74 @@ test("migrate: when the old socket dies first, its response is delivered on the 
     assert.equal(events.some((event) => event.type === "disconnected"), false);
     assert.equal(state.ended, false);
   });
+});
+
+test("migrate: browser and desktop takeover hubs move to the replacement connection", async () => {
+  const browserReal = createBrowserTakeoverHub({
+    available: () => true,
+    startSession: (async (_spaceId: number, events: { onReady: (size: { width: number; height: number }) => void }) => {
+      events.onReady({ width: 800, height: 600 });
+      return { stop: () => undefined, input: () => undefined };
+    }) as never,
+  });
+  let desktopEvents: DesktopHelperEvents = {};
+  const desktopHelper = {
+    start: () => queueMicrotask(() => desktopEvents.onStarted?.({ width: 1280, height: 800, codec: "avc1.42E01F" })),
+    settings: () => undefined, keyFrame: () => undefined, input: () => undefined, close: () => undefined,
+  } as unknown as DesktopHelper;
+  const desktopReal = createDesktopTakeoverHub({
+    available: () => true,
+    verifyStart: async () => undefined,
+    openHelper: (async (events: DesktopHelperEvents) => {
+      desktopEvents = events;
+      return { helper: desktopHelper, ready: { screenCapture: true, accessibility: true, displays: [] } };
+    }) as never,
+  });
+  const browserLinks: TakeoverLink[] = [];
+  const desktopLinks: DesktopLink[] = [];
+  const entry: ServeEntry = {
+    browserTakeover: { handle: (args, meta, signal) => browserReal.handle(args, meta, signal), receive: (message) => browserReal.receive(message),
+      attach: (link) => { browserLinks.push(link); browserReal.attach(link); } },
+    desktopTakeover: { handle: (args, meta, signal) => desktopReal.handle(args, meta, signal), receive: (message) => desktopReal.receive(message),
+      attach: (link) => { desktopLinks.push(link); desktopReal.attach(link); } },
+  };
+  await scenario(async ({ server }) => {
+    const [oldPeer] = server.peers as [Peer];
+    await until(() => oldPeer.frames.some((frame) => frame.type === "device_capabilities"));
+    await until(() => browserLinks.length === 1 && desktopLinks.length === 1);
+
+    oldPeer.peer.send(encodeDeviceRelayEnvelope(migrate));
+    await until(() => server.peers.length === 2);
+    const newPeer = server.peers[1]!;
+    await until(() => newPeer.frames.some((frame) => frame.type === "device_capabilities"));
+    // The old connection drains and closes; its abort must not clear the replacement's hub links.
+    await until(() => oldPeer.closed !== undefined);
+    await until(() => browserLinks.length === 2 && desktopLinks.length === 2);
+    assert.equal(browserLinks[0]!.connection.aborted, true);
+    assert.equal(desktopLinks[0]!.connection.aborted, true);
+    assert.equal(browserLinks[1]!.connection.aborted, false);
+    assert.equal(desktopLinks[1]!.connection.aborted, false);
+
+    const browserId = "takeover_0123456789ab";
+    const browser = await browserReal.handle(
+      { action: "start", id: browserId, spaceId: 7, expiresAt: Date.now() + 60_000 },
+      { [BROWSER_TAKEOVER_META_KEY]: { approvalId: "ap_1", action: "start", id: browserId, spaceId: 7 } },
+      new AbortController().signal,
+    ) as { width: number; height: number };
+    assert.deepEqual({ width: browser.width, height: browser.height }, { width: 800, height: 600 });
+
+    const desktopId = "desk_0123456789abcdef";
+    const desktop = await desktopReal.handle(
+      { action: "start", id: desktopId, display: "test", expiresAt: Date.now() + 60_000 },
+      { [DESKTOP_TAKEOVER_META_KEY]: { approvalId: "ap_1", action: "start", id: desktopId, display: "test" },
+        [DESKTOP_TAKEOVER_APPROVAL_META_KEY]: { signed: true } },
+      new AbortController().signal,
+    ) as { width: number; height: number };
+    assert.deepEqual({ width: desktop.width, height: desktop.height }, { width: 1280, height: 800 });
+
+    await browserReal.handle({ action: "stop", id: browserId },
+      { [BROWSER_TAKEOVER_META_KEY]: { approvalId: "ap_1", action: "stop", id: browserId } }, new AbortController().signal);
+    await desktopReal.handle({ action: "stop", id: desktopId },
+      { [DESKTOP_TAKEOVER_META_KEY]: { approvalId: "ap_1", action: "stop", id: desktopId } }, new AbortController().signal);
+  }, entry);
 });
