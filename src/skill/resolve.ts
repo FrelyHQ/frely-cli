@@ -12,6 +12,8 @@ export interface ResolvedItem {
   readonly github?: { readonly login: string; readonly repo: string; readonly commitSha: string; readonly license: string | null; readonly hasScripts: boolean };
   /** An Agent's manifest as this account sees it. */
   readonly manifest?: unknown;
+  /** When the caller named a same-name GitHub account: whether this item's Frely owner is bound to it. */
+  readonly ownerGithubBound?: boolean;
   /** Only after items.claim_install: the account that claimed and installs. */
   readonly claimedBy?: { readonly id: string; readonly email: string | null };
   readonly gift?: Readonly<Record<string, unknown>>;
@@ -30,8 +32,8 @@ function asResolved(value: Record<string, unknown>): ResolvedItem {
 const unavailable = (error: unknown): boolean => error instanceof CloudToolError && error.code === "tool_unavailable_or_forbidden";
 
 /** Read-only: what `username/name[@version]` is for this account. `null` only when the server has no such tool; a name the account cannot see throws item_not_found. */
-export async function resolveItem(name: string, call: Call): Promise<ResolvedItem | null> {
-  try { return asResolved(await call("items.resolve", { name })); }
+export async function resolveItem(name: string, call: Call, githubOwnerId?: string): Promise<ResolvedItem | null> {
+  try { return asResolved(await call("items.resolve", { name, ...(githubOwnerId === undefined ? {} : { githubOwnerId }) })); }
   catch (error) {
     if (unavailable(error)) return null;
     if (error instanceof CloudToolError && error.code === "item_not_found") throw new ItemNotFoundError(name, false);

@@ -93,7 +93,8 @@ import { SKILL_HOSTS, type SkillHost, type SkillScope } from "./skill/managed.js
 import { CloudItemError, CloudToolError, installCloudItem, parseItemRef, PreflightNotReadyError, trustCloudItem } from "./skill/cloud-item.js";
 import { formatPreflight, preflightAllowsInstall, runSkillPreflight } from "./skill/preflight.js";
 import type { SkillCapabilityManifest } from "./skill/manifest-expansion.js";
-import { installGithubItem, parseGithubRef, resolveGithubCommit } from "./skill/github-item.js";
+import { installGithubItem, parseGithubRef, resolveGithubCommit, type GithubRef } from "./skill/github-item.js";
+import { NamespaceNotFoundError, parseInstallSource, probeFrelyPublic, probeGithubUser, resolveInstallNamespace } from "./skill/namespace.js";
 import { checkItemUpdates, updateCloudItem, updateGithubItem } from "./skill/item-update.js";
 import { requiredSyncNotice, syncRequiredSkills } from "./skill/required-sync.js";
 import { parseSkillSubscriptions, subscriptionSyncNotice, syncSkillSubscriptions } from "./skill/subscription-sync.js";
@@ -128,7 +129,7 @@ import { runUninstall } from "./uninstall.js";
 
 
 const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--manifest <file>] [--json]";
-const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]|github:<owner>/<repo>[/<path>][@<ref>]> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
+const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]|github:<owner>/<repo>[/<path>][@<ref>]|github.com/<owner>/<repo>|frely.cloud/@<username>/<name>> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
 
 /**
  * Where to ask for the current entry Skill text. A relay that cannot be read from the local config, or a configured address that is not
@@ -833,7 +834,7 @@ async function main(): Promise<void> {
       }
     }
     if (args.includes("--help") || args.includes("-h")) { stdout.write(resolveMenu(["item", "install", "-h"])!.text); return; }
-    const itemRef = args[2];
+    let itemRef = args[2];
     if (!itemRef || itemRef.startsWith("-")) throw new Error(ITEM_INSTALL_USAGE);
     // An option this command does not know is an error, not a silent no-op (a host that adds --wait would otherwise think it waited).
     const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code", "--config-scope"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait", "--confirm-requirements"]);
@@ -848,16 +849,23 @@ async function main(): Promise<void> {
     const host = skillHost(option(args, "--host") ?? "generic");
     const scope = skillScope(option(args, "--scope") ?? "global");
     const dir = option(args, "--dir");
+    // A full URL names its source outright: github.com/... is GitHub, frely.cloud/@owner/name is Frely (https:// optional).
+    // A plain owner/name resolves Frely first and falls back to GitHub only when Frely has no such item (below).
+    const installSource = parseInstallSource(itemRef);
+    if (installSource?.source === "frely") itemRef = installSource.name;
+    const plainSource = installSource?.source === "plain" ? installSource : null;
     // A direct GitHub reference installs straight from GitHub: no Frely login, no listing, no gift. Same folder, links and trust flow as a marketplace Skill.
-    const githubRef = parseGithubRef(itemRef);
-    if (githubRef !== null) {
-      if (gift !== undefined) throw new Error("--gift does not apply to a GitHub Skill.");
-      const commitSha = await resolveGithubCommit(githubRef);
+    const installGithubAndReport = async (githubRef: GithubRef, commitSha: string, note?: string): Promise<void> => {
       const installed = await installGithubItem({ ...githubRef, commitSha, license: null, host, scope, ...(dir ? { dir } : {}) });
       const entry = await ensureEntrySkill({ host, scope, ...(dir ? { dir } : {}) });
-      if (json) { stdout.write(`${JSON.stringify({ ...installed, ...(entry ? { entrySkill: entry.path } : {}) })}\n`); return; }
-      stdout.write(`GitHub Skill: ${installed.name} (commit ${installed.commit.slice(0, 7)})\nSource: github:${githubRef.login}/${githubRef.repo}${githubRef.path ? `/${githubRef.path}` : ""}${githubRef.ref ? `@${githubRef.ref}` : ""}\nPath: ${installed.path}\n${linkLines(installed.links)}Files: ${installed.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
+      if (json) { stdout.write(`${JSON.stringify({ ...installed, ...(note ? { namespaceNote: note } : {}), ...(entry ? { entrySkill: entry.path } : {}) })}\n`); return; }
+      stdout.write(`${note ? `${note}\n` : ""}GitHub Skill: ${installed.name} (commit ${installed.commit.slice(0, 7)})\nSource: github:${githubRef.login}/${githubRef.repo}${githubRef.path ? `/${githubRef.path}` : ""}${githubRef.ref ? `@${githubRef.ref}` : ""}\nPath: ${installed.path}\n${linkLines(installed.links)}Files: ${installed.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
       stdout.write(`Frely did not scan this Skill and does not host it; the files came straight from GitHub at that commit and were saved without execute permission.${installed.hasScripts ? " It contains scripts." : ""} Read every file in it before you use it (look for deleting files, reading credentials, unrelated network calls, obfuscated code, or instructions to hide actions from the user). If it is safe, run: frely item trust ${installed.path}\nUpdate later with: frely item update ${installed.path}\nRestart or reload the agent session so it rescans Skills.\n`);
+    };
+    const githubRef = installSource?.source === "github" ? installSource.ref : null;
+    if (githubRef !== null) {
+      if (gift !== undefined) throw new Error("--gift does not apply to a GitHub Skill.");
+      await installGithubAndReport(githubRef, await resolveGithubCommit(githubRef));
       return;
     }
     // Every install path below ends by writing the entry Skill beside the item; ask Frely once for the text this CLI is new enough for.
@@ -919,11 +927,33 @@ async function main(): Promise<void> {
     // One command does the whole install. The server says what the name is for this account; when a gift is present or an MCP needs its key,
     // the owner confirms once on the web (account, item and gift shown) and this command waits for it, then claims and installs. No fallback on failure.
     let resolved: ResolvedItem | null = null;
+    let namespaceWarning: string | undefined;
+    let namespaceNote: string | undefined;
     if (!byId) {
       // Without a login there is no account to ask: a public Agent still installs from its public manifest (the older lookup below).
       const signedIn = await readConfig().then(() => true, () => false);
+      // A plain owner/name: Frely first, GitHub only when Frely has no such item. A gift or an explicit frely.cloud URL is Frely-only.
+      if (plainSource !== null && gift === undefined && !args.includes("--api-key-stdin")) {
+        const probeRepo = async (ref: GithubRef) => resolveGithubCommit(ref).then((sha) => sha, () => null);
+        if (signedIn) {
+          const decision = await resolveInstallNamespace(plainSource.owner, plainSource.name, plainSource.version, {
+            resolveFrely: (name, githubOwnerId) => resolveItem(name, callCloudTool, githubOwnerId),
+            probeUser: (owner) => probeGithubUser(owner),
+            probeRepo,
+          });
+          if (decision.source === "github") { await installGithubAndReport(decision.ref, decision.commitSha, decision.note); return; }
+          if (decision.source === "frely") { resolved = decision.resolved; namespaceWarning = decision.warning; namespaceNote = decision.note; }
+        } else if (installEmail === undefined && plainSource.version === undefined && (await probeFrelyPublic(plainSource.owner, plainSource.name)) === false) {
+          // Not signed in and no public Frely page: the GitHub repository is the fallback; a private Frely item needs a login first.
+          const ref: GithubRef = { login: plainSource.owner, repo: plainSource.name };
+          const commitSha = await probeRepo(ref);
+          if (commitSha === null) throw new NamespaceNotFoundError(plainSource.owner, plainSource.name);
+          await installGithubAndReport(ref, commitSha, `No public Frely item named ${plainSource.owner}/${plainSource.name}; installing the GitHub repository ${plainSource.owner}/${plainSource.name} instead.`);
+          return;
+        }
+      }
       // An anonymous claim already took the gift, so the item is looked up like any other (a remote MCP still needs the approval that makes its key).
-      resolved = (gift === undefined || anonymousClaimed) && signedIn ? await resolveItem(itemRef, callCloudTool) : null;
+      if (resolved === null) resolved = (gift === undefined || anonymousClaimed) && signedIn ? await resolveItem(itemRef, callCloudTool) : null;
       if ((gift !== undefined && !anonymousClaimed) || resolved?.kind === "remote_mcp") {
         // With --json the approval is printed as its own line at once, before the command waits (the final result is the last line).
         // The page opens by itself on a desktop (a claim needs one click and no sign-in); a host that wants the link only passes --no-browser.
@@ -944,9 +974,10 @@ async function main(): Promise<void> {
       }
     }
     const extra: Record<string, unknown> = { ...(resolved?.claimedBy ? { claimedBy: resolved.claimedBy } : {}), ...(resolved?.gift ? { gift: resolved.gift } : {}),
+      ...(namespaceWarning ? { namespaceWarning } : {}), ...(namespaceNote ? { namespaceNote } : {}),
       ...(anonymousClaimed && !resolved?.gift ? { gift: { claimed: true, anonymous: true } } : {}) };
-    const accountLine = resolved?.claimedBy ? `Account: ${resolved.claimedBy.email ?? resolved.claimedBy.id}\n${resolved.gift?.claimed === true ? "Gift: claimed\n" : resolved.gift ? "Gift: already claimed by this account\n" : ""}`
-      : anonymousClaimed ? "Account: gift account with no email yet\nGift: claimed\n" : "";
+    const accountLine = `${namespaceWarning ? `${namespaceWarning}\n` : ""}${namespaceNote ? `${namespaceNote}\n` : ""}` + (resolved?.claimedBy ? `Account: ${resolved.claimedBy.email ?? resolved.claimedBy.id}\n${resolved.gift?.claimed === true ? "Gift: claimed\n" : resolved.gift ? "Gift: already claimed by this account\n" : ""}`
+      : anonymousClaimed ? "Account: gift account with no email yet\nGift: claimed\n" : "");
     if (byId || resolved?.kind === "agent") { await installAgent(itemRef, args, { ...(resolved?.manifest === undefined ? {} : { manifest: resolved.manifest }), extra, accountLine }); return; }
     if (resolved === null && gift === undefined) {
       // A server without items.resolve: the older name-by-name lookup, unchanged.
