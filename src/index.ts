@@ -1423,11 +1423,14 @@ async function main(): Promise<void> {
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
         };
         if (localSkill) {
-          // Presence names for routing (localSkill:1, localSkills, localProjectSkills). The relay drops a
-          // capability report over 4 KB whole, so the names are fitted into whatever room the rest of the
-          // report leaves, deterministically, with localSkillsTruncated when some are left out.
+          // Presence names for routing (localSkill:1, localSkills, localProjectSkills) plus the meta index
+          // (localSkillMeta: name, description, device-global|device-project scope, workspace) the relay
+          // merges with Frely-configured skills. The relay drops a capability report over 4 KB whole, so
+          // the fields are fitted into whatever room the rest of the report leaves, deterministically:
+          // meta descriptions shorten, then meta entries drop (localSkillMetaTruncated), and only then
+          // names drop (localSkillsTruncated), exactly as before meta existed.
           const workspaces = Array.isArray(report.workspaces) ? report.workspaces.filter((root): root is string => typeof root === "string") : [];
-          const names = await localSkill.capabilityNames(workspaces).catch(() => ({ localSkills: [], localProjectSkills: {} }));
+          const names = await localSkill.capabilityNames(workspaces).catch(() => ({ localSkills: [], localProjectSkills: {}, localSkillMeta: [] }));
           const budget = 4096 - Buffer.byteLength(JSON.stringify(report)) - 1;
           // No room even for the marker: leave the fields out rather than push the whole report over.
           if (budget >= 96) Object.assign(report, fitLocalSkillCapabilities(names, budget));

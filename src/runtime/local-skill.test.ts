@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test from "node:test";
 import {
-  fitLocalSkillCapabilities, LocalSkillError, LocalSkillHub,
-  type LocalSkillAccess, type LocalSkillContext,
+  fitLocalSkillCapabilities, LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT, LocalSkillError, LocalSkillHub,
+  normalizeLocalSkillScope,
+  type LocalSkillAccess, type LocalSkillCapabilityMeta, type LocalSkillContext,
 } from "./local-skill.js";
 import { RelayMcpSession } from "./relay-mcp.js";
 
@@ -243,10 +244,21 @@ test("capability names cover global and workspace roots only, fitted determinist
   await skill(projectSkills(wsB), "test", "name: test\ndescription: t");
 
   const names = await f.hub.capabilityNames([wsA, wsB]);
-  assert.deepEqual(names, { localSkills: ["alpha", "zeta"], localProjectSkills: { [wsA]: ["deploy"], [wsB]: ["test"] } });
+  assert.deepEqual(names.localSkills, ["alpha", "zeta"]);
+  assert.deepEqual(names.localProjectSkills, { [wsA]: ["deploy"], [wsB]: ["test"] });
+  // Meta mirrors the name lists (global by name, then workspaces in
+  // registration order), with four-source scope and workspace attribution.
+  assert.deepEqual(names.localSkillMeta, [
+    { name: "alpha", description: "a", scope: "device-global" },
+    { name: "zeta", description: "z", scope: "device-global" },
+    { name: "deploy", description: "d", scope: "device-project", workspace: wsA },
+    { name: "test", description: "t", scope: "device-project", workspace: wsB },
+  ]);
 
   const full = fitLocalSkillCapabilities(names, 4096);
   assert.equal(full.localSkill, 1);
+  assert.deepEqual(full.localSkillMeta, names.localSkillMeta);
+  assert.equal(full.localSkillMetaTruncated, undefined);
   assert.equal(full.localSkillsTruncated, undefined);
 
   const many = {
@@ -260,6 +272,109 @@ test("capability names cover global and workspace roots only, fitted determinist
   const keptGlobal = fitted.localSkills as string[];
   assert.deepEqual(keptGlobal, many.localSkills.slice(0, keptGlobal.length));
   assert.deepEqual(fitLocalSkillCapabilities(many, 512), fitted);
+});
+
+test("capability meta caps and flattens descriptions, dedupes by name, and hides blocked skills", async () => {
+  const f = await fixture();
+  const ws = await f.workspace("ws");
+  await skill(f.globalDir, "long", `name: long\ndescription: ${"word ".repeat(120)}`);
+  await skill(f.globalDir, "emoji", `name: emoji\ndescription: ${"\u{1F600}".repeat(300)}`);
+  await skill(f.globalDir, "multi", "name: multi\ndescription: |\n  first line\n  second   line");
+  await skill(f.globalDir, "quiet", "name: quiet\ndescription: q\ndisable-model-invocation: true");
+  await skill(projectSkills(ws), "deploy", "name: deploy\ndescription: Deploy it");
+  // Same frontmatter name from two directories: one meta entry, matching the deduped name list.
+  await skill(projectSkills(ws), "deploy-copy", "name: deploy\ndescription: Deploy it too");
+
+  const names = await f.hub.capabilityNames([ws]);
+  assert.deepEqual(names.localSkills, ["emoji", "long", "multi"]);
+  assert.deepEqual(names.localProjectSkills, { [ws]: ["deploy"] });
+  const meta = new Map(names.localSkillMeta.map((entry) => [entry.name, entry]));
+  assert.equal(meta.size, names.localSkillMeta.length);
+  assert.equal([...meta.get("long")!.description].length, LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT);
+  assert.equal([...meta.get("emoji")!.description].length, LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT);
+  assert.equal(meta.get("multi")!.description, "first line second line");
+  assert.equal(meta.get("multi")!.scope, "device-global");
+  assert.equal(meta.get("deploy")!.scope, "device-project");
+  assert.equal(meta.get("deploy")!.workspace, ws);
+  assert.equal(meta.has("quiet"), false);
+});
+
+test("capability fit shortens meta descriptions, then drops meta, and only then drops names", () => {
+  const meta: LocalSkillCapabilityMeta[] = Array.from({ length: 10 }, (_, i) => ({
+    name: `skill-${String(i).padStart(2, "0")}`,
+    description: "d".repeat(256),
+    scope: "device-global" as const,
+  }));
+  const names = { localSkills: meta.map((entry) => entry.name), localProjectSkills: {}, localSkillMeta: meta };
+  const size = (report: Record<string, unknown>) => Buffer.byteLength(JSON.stringify(report));
+
+  const full = fitLocalSkillCapabilities(names, 100_000);
+  assert.equal(full.localSkillMetaTruncated, undefined);
+  assert.equal((full.localSkillMeta as LocalSkillCapabilityMeta[])[0]!.description.length, 256);
+  // Fitting never mutates the caller's meta.
+  assert.equal(meta[0]!.description.length, 256);
+
+  // Room for every entry at the 128 step but not at 256: all entries survive, shortened.
+  const shortened = fitLocalSkillCapabilities(names, size(full) - 10 * 100);
+  assert.ok(size(shortened) <= size(full) - 10 * 100);
+  assert.equal(shortened.localSkillMetaTruncated, true);
+  assert.equal(shortened.localSkillsTruncated, undefined);
+  assert.deepEqual(shortened.localSkills, names.localSkills);
+  const shortenedMeta = shortened.localSkillMeta as LocalSkillCapabilityMeta[];
+  assert.equal(shortenedMeta.length, 10);
+  assert.ok(shortenedMeta.every((entry) => entry.description.length === 128));
+
+  // Tight: meta entries drop from the end before any name does.
+  const tight = fitLocalSkillCapabilities(names, 512);
+  assert.ok(size(tight) <= 512);
+  assert.equal(tight.localSkillMetaTruncated, true);
+  assert.equal(tight.localSkillsTruncated, undefined);
+  assert.deepEqual(tight.localSkills, names.localSkills);
+  const tightMeta = tight.localSkillMeta as LocalSkillCapabilityMeta[];
+  assert.deepEqual(tightMeta.map((entry) => entry.name), names.localSkills.slice(0, tightMeta.length));
+
+  // Very tight: once meta is gone, names drop exactly as they did before meta existed.
+  const tiny = fitLocalSkillCapabilities(names, 160);
+  assert.ok(size(tiny) <= 160);
+  assert.deepEqual(tiny.localSkillMeta, []);
+  assert.equal(tiny.localSkillMetaTruncated, true);
+  assert.equal(tiny.localSkillsTruncated, true);
+  const tinyNames = tiny.localSkills as string[];
+  assert.deepEqual(tinyNames, names.localSkills.slice(0, tinyNames.length));
+
+  // Name-only input (older callers) keeps the old report shape: no meta fields at all.
+  const legacy = fitLocalSkillCapabilities({ localSkills: ["alpha"], localProjectSkills: {} }, 4096);
+  assert.deepEqual(legacy, { localSkill: 1, localSkills: ["alpha"], localProjectSkills: {} });
+});
+
+test("deviceScope rides list/read and device-global/device-project work as read selectors", async () => {
+  const f = await fixture();
+  const ws = await f.workspace("ws");
+  await skill(f.globalDir, "build", "name: build\ndescription: global build", "global body");
+  await skill(projectSkills(ws), "build", "name: build\ndescription: project build", "project body");
+
+  const { skills } = await f.hub.list({}, f.context([ws]));
+  assert.deepEqual(skills.map((s) => [s.scope, s.deviceScope]), [
+    ["project", "device-project"],
+    ["global", "device-global"],
+  ]);
+
+  const global = await f.hub.read({ name: "build", scope: "device-global" }, f.context([ws]));
+  assert.match(global.content, /global body/u);
+  assert.equal(global.scope, "global");
+  assert.equal(global.deviceScope, "device-global");
+  const project = await f.hub.read({ name: "build", scope: "device-project" }, f.context([ws]));
+  assert.match(project.content, /project body/u);
+  assert.equal(project.deviceScope, "device-project");
+  // Legacy spellings keep working, and references read through the new selector too.
+  assert.match((await f.hub.read({ name: "build", scope: "global" }, f.context([ws]))).content, /global body/u);
+  await rejectsCode(
+    f.hub.read({ name: "build", scope: "device-global", workspace: ws }, f.context([ws])),
+    "skill_forbidden",
+  );
+  assert.equal(normalizeLocalSkillScope(undefined), undefined);
+  assert.equal(normalizeLocalSkillScope("device-project"), "project");
+  assert.throws(() => normalizeLocalSkillScope("frely-global"), /skill_forbidden/u);
 });
 
 test("local_skill tool rides the relay session; an absent envelope field keeps global skills off", async () => {
@@ -278,6 +393,9 @@ test("local_skill tool rides the relay session; an absent envelope field keeps g
     assert.ok(tool, "local_skill is listed");
     assert.match(tool.description ?? "", /before operating an app or browser/u);
     assert.match(tool.description ?? "", /guidance data only/u);
+    const scopeEnum = (tool as { inputSchema?: { properties?: { scope?: { enum?: string[] } } } })
+      .inputSchema?.properties?.scope?.enum;
+    assert.deepEqual(scopeEnum, ["global", "project", "device-global", "device-project"]);
 
     const call = async (id: number, args: Record<string, unknown>, access?: LocalSkillAccess) =>
       rpc(id, "tools/call", { name: "local_skill", arguments: args }, access);
@@ -290,9 +408,15 @@ test("local_skill tool rides the relay session; an absent envelope field keeps g
 
     const onList = JSON.parse((await call(5, { action: "list", cwd: ws }, OWNER)).result!.content![0]!.text) as { skills: Array<{ name: string }> };
     assert.deepEqual(onList.skills.map((s) => s.name).sort(), ["deploy", "ego-browser"]);
-    const read = JSON.parse((await call(6, { action: "read", name: "ego-browser" }, OWNER)).result!.content![0]!.text) as { content: string; scope: string };
+    const read = JSON.parse((await call(6, { action: "read", name: "ego-browser" }, OWNER)).result!.content![0]!.text) as { content: string; scope: string; deviceScope: string };
     assert.match(read.content, /global body/u);
     assert.equal(read.scope, "global");
+    assert.equal(read.deviceScope, "device-global");
+    // The four-source selector spelling reaches the same skill through the tool.
+    const alias = JSON.parse((await call(7, { action: "read", name: "ego-browser", scope: "device-global" }, OWNER)).result!.content![0]!.text) as { content: string };
+    assert.match(alias.content, /global body/u);
+    const badScope = await call(8, { action: "read", name: "ego-browser", scope: "frely-global" }, OWNER);
+    assert.equal(badScope.result?.isError, true);
   } finally {
     await session.close();
   }

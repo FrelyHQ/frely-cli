@@ -33,6 +33,18 @@ import { pathProtection } from "./protected-paths.js";
  *   to `global === "owner-default"` (the relay only offers the owner's
  *   global skills to the owner), which fails closed for shared connections.
  *
+ * For the workspace-skills merge on the relay (four sources: device-global,
+ * device-project, frely-global, frely-workspace) this side only reports
+ * facts: the capability report carries `localSkillMeta` (name, one-line
+ * description capped at LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT, scope
+ * `device-global`|`device-project`, and the workspace root for project
+ * skills) next to the legacy name lists, and list/read entries carry the
+ * same `deviceScope`. The legacy `global`|`project` scope values keep
+ * working everywhere; `device-global`|`device-project` are accepted as
+ * read selectors. Priority/shadowing between the four sources is decided
+ * by the relay; here project still shadows global and same-rank duplicates
+ * stay ambiguous (see `read`).
+ *
  * The owner can hide skills locally in
  * `~/.config/frely/mcp-v1/local-skills.json` as `{ "disabled": [...] }`,
  * where an entry is a bare name (everywhere), `global|<name>`, or
@@ -43,12 +55,34 @@ import { pathProtection } from "./protected-paths.js";
 export const LOCAL_SKILL_LIST_LIMIT = 64;
 export const LOCAL_SKILL_FILE_LIMIT = 256 * 1024;
 export const LOCAL_SKILL_DESCRIPTION_LIMIT = 512;
+/** Hard cap (code points) for a description in the capability report; the frame is 4 KB, so this is tighter than the list cap. */
+export const LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT = 256;
+/** Description caps the capability fit steps through before it drops meta entries (see fitLocalSkillCapabilities). */
+const CAPABILITY_DESCRIPTION_FIT_STEPS = [128, 64];
 const FRONTMATTER_LIMIT = 64 * 1024;
 const FILES_LIMIT = 128;
 const FILES_DEPTH_LIMIT = 4;
 const SCAN_ENTRIES_LIMIT = 512;
 
 export type LocalSkillScope = "global" | "project";
+
+/** The relay's four-source scope names for the two device sources; reported as `deviceScope`, accepted as a read selector. */
+export type LocalSkillDeviceScope = "device-global" | "device-project";
+
+/** A read scope as callers may spell it: legacy `global`|`project`, or the four-source `device-global`|`device-project`. */
+export type LocalSkillScopeInput = LocalSkillScope | LocalSkillDeviceScope;
+
+export function deviceScopeOf(scope: LocalSkillScope): LocalSkillDeviceScope {
+  return scope === "global" ? "device-global" : "device-project";
+}
+
+/** Map a caller-spelled scope to the legacy value; undefined stays undefined, anything else is refused. */
+export function normalizeLocalSkillScope(scope: string | undefined): LocalSkillScope | undefined {
+  if (scope === undefined || scope === "global" || scope === "project") return scope;
+  if (scope === "device-global") return "global";
+  if (scope === "device-project") return "project";
+  throw new LocalSkillError("skill_forbidden", `scope must be one of global, project, device-global, device-project; got ${JSON.stringify(scope)}.`);
+}
 
 /** Relay envelope field (`device/protocol.ts`); absent means global skills are off. */
 export interface LocalSkillAccess {
@@ -78,6 +112,8 @@ export interface LocalSkillEntry {
   version?: string;
   bootstrap?: true;
   scope: LocalSkillScope;
+  /** `scope` in the relay's four-source vocabulary (`device-global`|`device-project`); additive, `scope` keeps its legacy values. */
+  deviceScope: LocalSkillDeviceScope;
   /** Absolute workspace root (project skills only). */
   workspace?: string;
   /** Absolute directory holding `.agents/skills` (project skills only; the workspace root itself for root skills). */
@@ -96,6 +132,7 @@ export interface LocalSkillListResult {
 export interface LocalSkillReadResult {
   name: string;
   scope: LocalSkillScope;
+  deviceScope: LocalSkillDeviceScope;
   workspace?: string;
   project?: string;
   path: string;
@@ -108,6 +145,23 @@ export interface LocalSkillContext {
   access?: LocalSkillAccess | undefined;
 }
 
+/** One device skill as reported to the relay in the capability frame: identity and index text only, never the body. */
+export interface LocalSkillCapabilityMeta {
+  name: string;
+  /** One line (whitespace collapsed), at most LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT code points; may be shorter after frame fitting. */
+  description: string;
+  scope: LocalSkillDeviceScope;
+  /** Absolute workspace root (device-project only). */
+  workspace?: string;
+}
+
+/** Presence report for the capability frame: legacy name lists plus the meta index over the same skills, in the same order. */
+export interface LocalSkillCapabilityNames {
+  localSkills: string[];
+  localProjectSkills: Record<string, string[]>;
+  localSkillMeta: LocalSkillCapabilityMeta[];
+}
+
 export interface LocalSkillListArgs {
   cwd?: string | undefined;
 }
@@ -115,7 +169,7 @@ export interface LocalSkillListArgs {
 export interface LocalSkillReadArgs {
   name: string;
   cwd?: string | undefined;
-  scope?: LocalSkillScope | undefined;
+  scope?: LocalSkillScopeInput | undefined;
   workspace?: string | undefined;
   project?: string | undefined;
   path?: string | undefined;
@@ -179,10 +233,11 @@ export class LocalSkillHub {
   /** `local_skill` action=read: `SKILL.md` by default, or one sub-file via `path`, strictly inside the skill directory. */
   async read(args: LocalSkillReadArgs, context: LocalSkillContext): Promise<LocalSkillReadResult> {
     if (!args.name || typeof args.name !== "string") throw new LocalSkillError("skill_not_found", "name is required.");
-    if (args.scope === "global" && (args.workspace !== undefined || args.project !== undefined)) {
-      throw new LocalSkillError("skill_forbidden", "scope=global cannot be combined with workspace or project; drop one of them.");
+    const selectorScope = normalizeLocalSkillScope(args.scope);
+    if (selectorScope === "global" && (args.workspace !== undefined || args.project !== undefined)) {
+      throw new LocalSkillError("skill_forbidden", "scope=global (device-global) cannot be combined with workspace or project; drop one of them.");
     }
-    const candidates = await this.collect(args.cwd, context, args);
+    const candidates = await this.collect(args.cwd, context, { ...args, scope: selectorScope });
     const named = candidates.filter((candidate) => candidate.entry.name === args.name);
     const visible = named.filter((candidate) => !candidate.blocked);
     if (visible.length === 0) {
@@ -199,30 +254,37 @@ export class LocalSkillHub {
     const winner = winners[0]!;
     const path = args.path ?? "SKILL.md";
     const content = await this.readSkillFile(winner, path);
-    const { name, scope, workspace, project } = winner.entry;
-    return { name, scope, ...(workspace ? { workspace } : {}), ...(project ? { project } : {}), path, content };
+    const { name, scope, deviceScope, workspace, project } = winner.entry;
+    return { name, scope, deviceScope, ...(workspace ? { workspace } : {}), ...(project ? { project } : {}), path, content };
   }
 
   /**
-   * Presence names for the capability report: global names and, per workspace
-   * root (registration order), project names. Nested projects are not
-   * enumerated. Owner view: symlink targets outside the workspace count, but
-   * disabled, denylisted and protected skills never advertise.
+   * Presence names plus the meta index for the capability report: global
+   * skills and, per workspace root (registration order), project skills.
+   * Nested projects are not enumerated. Owner view: symlink targets outside
+   * the workspace count, but disabled, denylisted and protected skills never
+   * advertise. Meta order mirrors the name lists (global by name, then each
+   * workspace in registration order by name) so frame fitting truncates a
+   * deterministic suffix; meta names match the name lists exactly.
    */
-  async capabilityNames(workspaces: readonly string[]): Promise<{ localSkills: string[]; localProjectSkills: Record<string, string[]> }> {
+  async capabilityNames(workspaces: readonly string[]): Promise<LocalSkillCapabilityNames> {
     const context: LocalSkillContext = { workspaces, access: { global: "owner-default", owner: true } };
     const candidates = await this.collect(undefined, context);
-    const localSkills = sortedNames(candidates.filter((c) => !c.blocked && c.entry.scope === "global"));
+    const visible = candidates.filter((c) => !c.blocked);
+    const localSkills = sortedNames(visible.filter((c) => c.entry.scope === "global"));
     const localProjectSkills: Record<string, string[]> = {};
+    const localSkillMeta: LocalSkillCapabilityMeta[] = capabilityMeta(visible.filter((c) => c.entry.scope === "global"));
     for (const workspace of await canonicalWorkspaces(workspaces)) {
-      localProjectSkills[workspace] = sortedNames(candidates.filter((c) => !c.blocked && c.entry.scope === "project" && c.entry.workspace === workspace));
+      const project = visible.filter((c) => c.entry.scope === "project" && c.entry.workspace === workspace);
+      localProjectSkills[workspace] = sortedNames(project);
+      localSkillMeta.push(...capabilityMeta(project));
     }
-    return { localSkills, localProjectSkills };
+    return { localSkills, localProjectSkills, localSkillMeta };
   }
 
   // ------------------------------------------------------------------ scan
 
-  private async collect(cwd: string | undefined, context: LocalSkillContext, read?: LocalSkillReadArgs): Promise<Candidate[]> {
+  private async collect(cwd: string | undefined, context: LocalSkillContext, read?: Omit<LocalSkillReadArgs, "scope"> & { scope?: LocalSkillScope | undefined }): Promise<Candidate[]> {
     const workspaces = await canonicalWorkspaces(context.workspaces);
     const access = context.access;
     const globalAllowed = access?.global === "owner-default";
@@ -311,6 +373,7 @@ export class LocalSkillHub {
       name: dirName,
       description: "",
       scope: source.scope,
+      deviceScope: deviceScopeOf(source.scope),
       ...(source.workspace ? { workspace: source.workspace } : {}),
       ...(source.project ? { project: source.project } : {}),
       files: [],
@@ -402,31 +465,54 @@ export class LocalSkillHub {
 }
 
 /**
- * Fit the presence names into the capability frame: the relay drops a report
- * over 4 KB whole, so names are kept in a deterministic order (global names
- * in dictionary order, then workspaces in registration order with names in
- * dictionary order) until `budgetBytes` — the room left in the frame for
- * these fields — runs out. `localSkill: 1` always rides along.
+ * Fit the presence names and meta index into the capability frame: the relay
+ * drops a report over 4 KB whole, so fields are kept in a deterministic order
+ * (global in dictionary order, then workspaces in registration order) until
+ * `budgetBytes` — the room left in the frame for these fields — runs out.
+ * `localSkill: 1` always rides along, and the legacy name lists keep their
+ * exact pre-meta fitting: meta is enrichment, so it yields first (descriptions
+ * shorten through CAPABILITY_DESCRIPTION_FIT_STEPS, then entries drop from the
+ * end of the order) and names only drop once no meta is left. Either kind of
+ * loss is flagged (`localSkillMetaTruncated` / `localSkillsTruncated`); a
+ * relay that sees the meta flag must treat the index as partial and fetch the
+ * full one with `local_skill` action=list. Callers without meta (older code
+ * paths, tests) get the name-only report unchanged.
  */
 export function fitLocalSkillCapabilities(
-  names: { localSkills: string[]; localProjectSkills: Record<string, string[]> },
+  names: { localSkills: string[]; localProjectSkills: Record<string, string[]>; localSkillMeta?: LocalSkillCapabilityMeta[] },
   budgetBytes: number,
 ): Record<string, unknown> {
   const keptGlobal = [...names.localSkills];
   const keptProject: Record<string, string[]> = {};
   for (const [workspace, projectNames] of Object.entries(names.localProjectSkills)) keptProject[workspace] = [...projectNames];
-  let truncated = false;
+  const keptMeta = names.localSkillMeta?.map((meta) => ({ ...meta }));
+  let namesTruncated = false;
+  let metaTruncated = false;
   const report = (): Record<string, unknown> => ({
     localSkill: 1,
     localSkills: keptGlobal,
     localProjectSkills: keptProject,
-    ...(truncated ? { localSkillsTruncated: true } : {}),
+    ...(keptMeta ? { localSkillMeta: keptMeta } : {}),
+    ...(metaTruncated ? { localSkillMetaTruncated: true } : {}),
+    ...(namesTruncated ? { localSkillsTruncated: true } : {}),
   });
   const size = () => Buffer.byteLength(JSON.stringify(report()));
-  // Drop from the end of the deterministic order (last workspace's last name
-  // first, global names last) until the fields fit the frame budget.
+  // Shorten every description before dropping any entry: an index that still
+  // names every skill with a shorter description beats a partial index.
+  for (const cap of CAPABILITY_DESCRIPTION_FIT_STEPS) {
+    if (size() <= budgetBytes || !keptMeta?.some((meta) => [...meta.description].length > cap)) continue;
+    for (const meta of keptMeta) meta.description = [...meta.description].slice(0, cap).join("");
+    metaTruncated = true;
+  }
   while (size() > budgetBytes) {
-    truncated = true;
+    if (keptMeta && keptMeta.length > 0) {
+      keptMeta.pop();
+      metaTruncated = true;
+      continue;
+    }
+    // Drop names from the end of the deterministic order (last workspace's
+    // last name first, global names last) until the fields fit the budget.
+    namesTruncated = true;
     const workspaces = Object.keys(keptProject);
     const lastWorkspace = workspaces[workspaces.length - 1];
     if (lastWorkspace !== undefined && keptProject[lastWorkspace]!.length > 0) keptProject[lastWorkspace]!.pop();
@@ -436,6 +522,25 @@ export function fitLocalSkillCapabilities(
     else break;
   }
   return report();
+}
+
+/** Meta entries for one source group: deduped by name (first in name, then description order), capped like the name lists. */
+function capabilityMeta(candidates: Candidate[]): LocalSkillCapabilityMeta[] {
+  const byName = new Map<string, LocalSkillCapabilityMeta>();
+  const sorted = [...candidates].sort((a, b) =>
+    compareText(a.entry.name, b.entry.name) || compareText(a.entry.description, b.entry.description));
+  for (const candidate of sorted) {
+    const { name, description, deviceScope, workspace } = candidate.entry;
+    if (byName.has(name)) continue;
+    const oneLine = description.replace(/\s+/gu, " ").trim();
+    byName.set(name, {
+      name,
+      description: [...oneLine].slice(0, LOCAL_SKILL_CAPABILITY_DESCRIPTION_LIMIT).join(""),
+      scope: deviceScope,
+      ...(workspace ? { workspace } : {}),
+    });
+  }
+  return [...byName.values()].slice(0, LOCAL_SKILL_LIST_LIMIT);
 }
 
 // -------------------------------------------------------------------- helpers
