@@ -1,5 +1,5 @@
 /** Frely's reviewed app-scoped subset, independent of the upstream tool list and schema. */
-type Field = { type: "string" | "number" | "integer"; values?: readonly string[]; min?: number; textLimit?: true; description?: string };
+type Field = { type: "string" | "number" | "integer"; values?: readonly string[]; min?: number; textLimit?: true; description?: string; default?: string };
 type Tool = { required: readonly string[]; fields: Record<string, Field>; description: string };
 const app = { type: "string", description: "App name or bundle identifier" } as const;
 const string = { type: "string" } as const;
@@ -8,15 +8,19 @@ const positiveInteger = { type: "integer", min: 1 } as const;
 
 const reviewed: Record<string, Tool> = {
   list_apps: { required: [], fields: {}, description: "List apps that are available to the computer tool." },
+  list_windows: {
+    required: ["app"], fields: { app },
+    description: "List the named app's windows with their window_id, without launching, activating or raising it. Call this first, then pass a window_id to get_app_state so reading and acting stay in the background and do not steal focus.",
+  },
   get_app_state: {
-    required: ["app"], fields: { app, max_tree_depth: positiveInteger, max_tree_nodes: positiveInteger, text_limit: { type: "integer", textLimit: true, min: 1 } },
-    description: "Read the accessibility tree and screenshot of the named app.",
+    required: ["app"], fields: { app, window_id: { type: "integer", min: 1, description: "Window from list_windows; read and act on it without activating or raising it" }, max_tree_depth: positiveInteger, max_tree_nodes: positiveInteger, text_limit: { type: "integer", textLimit: true, min: 1 } },
+    description: "Read the accessibility tree and screenshot of the named app. Prefer passing window_id from list_windows: that reads in the background without activating the app. Without window_id, a missing or uncapturable window may be recovered by activating the app, which steals focus.",
   },
   click: {
     required: ["app"], fields: { app, element_index: string, x: number, y: number, click_count: positiveInteger,
       mouse_button: { type: "string", values: ["left", "right", "middle"] },
-      click_method: { type: "string", values: ["auto", "accessibility", "app_post", "sky_click"] } },
-    description: "Click an accessibility element or a point in the named app's screenshot, without global pointer fallback.",
+      click_method: { type: "string", values: ["auto", "accessibility", "app_post", "sky_click"], description: "Defaults to sky_click for coordinate clicks and auto for element clicks; sky_click/accessibility/app_post stay in the background, auto may fall back within the app" } },
+    description: "Click an accessibility element or a point in the named app's screenshot, without global pointer fallback and without stealing focus by default (coordinate clicks default to sky_click). Pass click_method auto explicitly for the previous fallback behaviour.",
   },
   perform_secondary_action: {
     required: ["app", "element_index", "action"], fields: { app, element_index: string, action: string },
@@ -31,10 +35,12 @@ const reviewed: Record<string, Tool> = {
     description: "Drag between points in the named app's screenshot.",
   },
   type_text: {
-    required: ["app", "text"], fields: { app, text: string }, description: "Type literal text in the named app.",
+    required: ["app", "text"], fields: { app, text: string, key_method: { type: "string", values: ["auto", "sky_key"], default: "sky_key", description: "Defaults to sky_key: background delivery to the current target window without changing foreground focus; requires a prior get_app_state. Pass auto for the previous behaviour." } },
+    description: "Type literal text in the named app, in the background by default (key_method sky_key after get_app_state, ideally window_id-bound).",
   },
   press_key: {
-    required: ["app", "key"], fields: { app, key: string }, description: "Press a key combination in the named app.",
+    required: ["app", "key"], fields: { app, key: string, key_method: { type: "string", values: ["auto", "sky_key"], default: "sky_key", description: "Defaults to sky_key: background delivery to the current target window without changing foreground focus; requires a prior get_app_state. Pass auto for the previous behaviour." } },
+    description: "Press a key combination in the named app, in the background by default (key_method sky_key after get_app_state, ideally window_id-bound).",
   },
   set_value: {
     required: ["app", "element_index", "value"], fields: { app, element_index: string, value: string },
@@ -48,7 +54,7 @@ export function computerToolContract(name: string) {
   const properties = Object.fromEntries(Object.entries(tool.fields).map(([key, field]) => [
     key, field.textLimit ? { anyOf: [{ type: "integer", minimum: 1 }, { type: "string", enum: ["max"] }] } : {
       type: field.type, ...(field.values ? { enum: [...field.values] } : {}), ...(field.min === undefined ? {} : { minimum: field.min }),
-      ...(field.description ? { description: field.description } : {}),
+      ...(field.description ? { description: field.description } : {}), ...(field.default ? { default: field.default } : {}),
     },
   ]));
   return { name, description: tool.description + " Controls the user's real desktop on this device.", inputSchema: {
@@ -70,5 +76,17 @@ export function checkedComputerArguments(name: string, args: Record<string, unkn
     if (!valid) throw new Error("An argument is invalid for the app-scoped computer tool.");
     return [key, value];
   });
-  return Object.fromEntries(checked);
+  const out = Object.fromEntries(checked);
+  // Background by default: keyboard goes through SkyLight unless the caller
+  // explicitly asked for auto; coordinate clicks use sky_click (left button,
+  // single/double click only upstream), element clicks keep auto's AX-first
+  // in-app fallback. Explicit values are never rewritten.
+  if ((name === "type_text" || name === "press_key") && out.key_method === undefined) out.key_method = "sky_key";
+  if (name === "click" && out.click_method === undefined && out.element_index === undefined
+    && typeof out.x === "number" && typeof out.y === "number"
+    && (out.mouse_button === undefined || out.mouse_button === "left")
+    && (out.click_count === undefined || (typeof out.click_count === "number" && out.click_count <= 2))) {
+    out.click_method = "sky_click";
+  }
+  return out;
 }

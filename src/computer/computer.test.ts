@@ -64,7 +64,7 @@ test("screenshots are downscaled to the long-edge cap with the scale reported; s
 });
 
 const TOOLS: OcuTool[] = [
-  ...["list_apps", "get_app_state", "click", "perform_secondary_action", "scroll", "drag", "type_text", "press_key", "set_value"].map((name) => ({ name, description: `${name} desc. This tool is part of plugin \`Computer Use\`.`, inputSchema: { type: "object" } })),
+  ...["list_apps", "list_windows", "get_app_state", "click", "perform_secondary_action", "scroll", "drag", "type_text", "press_key", "set_value"].map((name) => ({ name, description: `${name} desc. This tool is part of plugin \`Computer Use\`.`, inputSchema: { type: "object" } })),
   { name: "run_shell", description: "must stay hidden", inputSchema: { type: "object" } },
 ];
 
@@ -92,7 +92,7 @@ test("toolset exposes only the reviewed tools, prefixed, and only while locally 
   assert.match(refused.content[0]!.text!, /turned off/);
   enabled = true;
   const names = (await toolset.listTools()).map((tool) => tool.name);
-  assert.equal(names.length, 9);
+  assert.equal(names.length, 10);
   assert.ok(names.every((name) => name.startsWith("")));
   assert.ok(!names.includes("run_shell"));
   assert.ok(!(await toolset.listTools())[0]!.description!.includes("plugin"));
@@ -115,23 +115,24 @@ test("blocked apps never reach the backend; list is redacted; audit holds metada
   assert.ok(!JSON.stringify(audit).includes("secret typed text") && !JSON.stringify(audit).includes("rm -rf"));
 });
 
-test("new upstream tools, target arguments and native pointer policies stay outside Frely's computer contract", async () => {
+test("background parameters pass through; other upstream tools and native pointer policies stay outside Frely's computer contract", async () => {
   const backend = fakeBackend(checker(100, 100));
   backend.listTools = async () => [...TOOLS.map((tool) => ({
     ...tool, description: "Unsafe upstream capability description",
     inputSchema: { type: "object", properties: { app: {}, key_method: {}, window_id: {}, scroll_mode: {}, window_placement: {} } },
-  })), { name: "list_windows", inputSchema: { type: "object" } }];
+  })), { name: "query", inputSchema: { type: "object" } }];
   const toolset = new ComputerToolset({ backend, isLocallyEnabled: async () => true, audit: async () => undefined });
   const reviewed = await toolset.listTools();
-  assert.equal(reviewed.length, 9);
-  assert.ok(!JSON.stringify(reviewed).match(/key_method|window_id|scroll_mode|window_placement|"global"|Unsafe upstream/));
+  assert.equal(reviewed.length, 10);
+  assert.ok(!JSON.stringify(reviewed).match(/scroll_mode|window_placement|"global"|Unsafe upstream/));
+  assert.ok(JSON.stringify(reviewed).match(/key_method/) && JSON.stringify(reviewed).match(/window_id/));
   assert.deepEqual(reviewed.find((tool) => tool.name === "scroll")?.inputSchema.required, ["app", "element_index", "direction"]);
 
   for (const [tool, args] of [
-    ["get_app_state", { app: "Safari", window_id: 5 }],
+    ["get_app_state", { app: "Safari", window_id: 0 }],
     ["get_app_state", { app: "Safari", window_placement: "agent_display" }],
-    ["press_key", { app: "Safari", key: "Return", key_method: "sky_key" }],
-    ["type_text", { app: "Safari", text: "example", key_method: "sky_key" }],
+    ["press_key", { app: "Safari", key: "Return", key_method: "global" }],
+    ["type_text", { app: "Safari", text: "example", key_method: "global" }],
     ["click", { app: "Safari", x: 1, y: 2, click_method: "global" }],
     ["scroll", { app: "Safari", direction: "down", x: 1, y: 2 }],
     ["scroll", { app: "Safari", direction: "down", element_index: "1", scroll_mode: "global" }],
@@ -141,10 +142,20 @@ test("new upstream tools, target arguments and native pointer policies stay outs
     assert.equal((await toolset.call(tool, args)).isError, true);
   }
   assert.equal(backend.calls.length, 0);
-  await toolset.call("get_app_state", { app: "Safari", max_tree_nodes: 30, text_limit: "max" });
+  await toolset.call("list_windows", { app: "Safari" });
+  await toolset.call("get_app_state", { app: "Safari", window_id: 5, max_tree_nodes: 30, text_limit: "max" });
+  await toolset.call("type_text", { app: "Safari", text: "hi" });
+  await toolset.call("press_key", { app: "Safari", key: "Return", key_method: "auto" });
+  await toolset.call("click", { app: "Safari", x: 1, y: 2 });
+  await toolset.call("click", { app: "Safari", element_index: "3" });
   await toolset.call("scroll", { app: "Safari", direction: "down", element_index: "1", pages: 0.5 });
   assert.deepEqual(backend.calls, [
-    { name: "get_app_state", args: { app: "Safari", max_tree_nodes: 30, text_limit: "max" } },
+    { name: "list_windows", args: { app: "Safari" } },
+    { name: "get_app_state", args: { app: "Safari", window_id: 5, max_tree_nodes: 30, text_limit: "max" } },
+    { name: "type_text", args: { app: "Safari", text: "hi", key_method: "sky_key" } },
+    { name: "press_key", args: { app: "Safari", key: "Return", key_method: "auto" } },
+    { name: "click", args: { app: "Safari", x: 1, y: 2, click_method: "sky_click" } },
+    { name: "click", args: { app: "Safari", element_index: "3" } },
     { name: "scroll", args: { app: "Safari", direction: "down", element_index: "1", pages: 0.5 } },
   ]);
   assert.equal(pinnedOcuVersion("darwin"), "1.1.7");
@@ -166,10 +177,10 @@ test("model coordinates are mapped back to device pixels using the latest screen
   assert.deepEqual([decodePngPixels(Buffer.from(image.data!, "base64"))!.width], [1280]);
   await toolset.call("click", { app: "Safari", x: 100, y: 50 });
   await toolset.call("drag", { app: "Safari", from_x: 10, from_y: 20, to_x: 30, to_y: 40 });
-  await toolset.call("click", { app: "Notes", x: 100, y: 50 });
-  assert.deepEqual(backend.calls[1]!.args, { app: "Safari", x: 200, y: 100 });
+  await toolset.call("click", { app: "Notes", x: 100, y: 50, click_method: "sky_click" });
+  assert.deepEqual(backend.calls[1]!.args, { app: "Safari", x: 200, y: 100, click_method: "sky_click" });
   assert.deepEqual(backend.calls[2]!.args, { app: "Safari", from_x: 20, from_y: 40, to_x: 60, to_y: 80 });
-  assert.deepEqual(backend.calls[3]!.args, { app: "Notes", x: 100, y: 50 });
+  assert.deepEqual(backend.calls[3]!.args, { app: "Notes", x: 100, y: 50, click_method: "sky_click" });
 });
 
 test("the MCP server lists the reviewed tools and passes image blocks through intact", async () => {
@@ -180,7 +191,7 @@ test("the MCP server lists the reviewed tools and passes image blocks through in
   await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 9);
+    assert.equal(tools.length, 10);
     assert.ok(!tools.some((tool) => tool.name === "run_shell"));
     const blocked = await client.callTool({ name: "click", arguments: { app: "Terminal", x: 1, y: 1 } });
     assert.equal(blocked.isError, true);
