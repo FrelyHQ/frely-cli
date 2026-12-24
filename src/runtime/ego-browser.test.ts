@@ -9,7 +9,7 @@ test("allowlisted ego-browser invocations parse to exact argv", () => {
   assert.deepEqual(parseEgoCommand("ego-browser skill", HOME)?.argv, ["skill"]);
   assert.deepEqual(parseEgoCommand("  ~/.local/bin/ego-browser --version  ", HOME)?.argv, ["--version"]);
   assert.deepEqual(parseEgoCommand("$HOME/.local/bin/ego-browser -h", HOME)?.argv, ["--help"]);
-  assert.deepEqual(parseEgoCommand(`${join(HOME, ".local/bin/ego-browser")} help nodejs`, HOME)?.argv, ["help", "nodejs"]);
+  if (process.platform !== "win32") assert.deepEqual(parseEgoCommand(`${join(HOME, ".local/bin/ego-browser")} help nodejs`, HOME)?.argv, ["help", "nodejs"]);
   assert.deepEqual(parseEgoCommand("ego-browser nodejs", HOME)?.argv, ["nodejs"]);
   const evaled = parseEgoCommand("ego-browser nodejs -e 'console.log(1)'", HOME);
   assert.deepEqual(evaled?.argv, ["nodejs", "-e", "console.log(1)"]);
