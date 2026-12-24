@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { WebSocketServer } from "ws";
-import { connectionReporter, connectionStatusPath, readConnectionStatus, connectionIsLive, type ConnectionStatus } from "./connection-status.js";
+import { classifyConnection, connectionReporter, connectionStatusPath, readConnectionStatus, connectionIsLive, HEARTBEAT_MAX_AGE_MS, type ConnectionStatus } from "./connection-status.js";
+import { heartbeatTimedOutAt, RELAY_SILENCE_LIMIT_MS } from "./relay-client.js";
 import { serveConnection } from "./relay-client.js";
 import { DEVICE_RELAY_PROTOCOL } from "./protocol.js";
 import type { DeviceBinding } from "./state.js";
@@ -85,4 +86,29 @@ test("a terminal stop never erases a fresher record owned by a live transport", 
     live.kill();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("classifyConnection never calls a stale record live", () => {
+  const now = Date.now();
+  const base: ConnectionStatus = { version: 1, pid: process.pid, relayUrl: "https://test.invalid", userId: "test",
+    deviceId: "drd_" + "a".repeat(32), mcpEnabled: true, state: "connected",
+    updatedAt: new Date(now).toISOString(), heartbeatAt: new Date(now).toISOString() };
+  assert.equal(classifyConnection(base, now).health, "live");
+  const stale = { ...base, heartbeatAt: new Date(now - HEARTBEAT_MAX_AGE_MS - 1000).toISOString() };
+  assert.equal(classifyConnection(stale, now).health, "stale");
+  assert.ok((classifyConnection(stale, now).heartbeatAgeMs ?? 0) > HEARTBEAT_MAX_AGE_MS);
+  assert.equal(classifyConnection({ ...base, heartbeatAt: undefined }, now).health, "stale");
+  assert.equal(classifyConnection({ ...base, state: "connecting", heartbeatAt: undefined }, now).health, "connecting");
+  assert.equal(classifyConnection({ ...base, state: "connecting", heartbeatAt: undefined,
+    updatedAt: new Date(now - HEARTBEAT_MAX_AGE_MS - 1000).toISOString() }, now).health, "stale");
+  assert.equal(classifyConnection({ ...base, state: "disconnected" }, now).health, "disconnected");
+});
+
+test("heartbeat timeout fires on pong starvation even while inbound traffic arrives", () => {
+  const now = 1_000_000;
+  // Relay pings/frames keep arriving (fresh inbound) but our pings go unanswered:
+  // the relay heartbeat-times-out this device while it looks connected.
+  assert.equal(heartbeatTimedOutAt(now, now, now - RELAY_SILENCE_LIMIT_MS - 1), true);
+  assert.equal(heartbeatTimedOutAt(now, now - RELAY_SILENCE_LIMIT_MS - 1, now), true);
+  assert.equal(heartbeatTimedOutAt(now, now - 1000, now - 1000), false);
 });

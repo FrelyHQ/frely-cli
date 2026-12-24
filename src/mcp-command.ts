@@ -4,9 +4,9 @@ import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { attachDeviceCodeMcp, loginDevice, registerPrefilledDevicePairing, requireLogin } from "./auth.js";
 import { clearMcpAuthorization, discardForeignMcpAuthorization, generateMcpKey, isStaleAuthorizationError, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, MCP_DEFAULT_DAYS, parseMcpDays, requireMcpAuthorization, setupMcpAuthorization, takeDeviceCodeMcpPreapproval, type McpAuthorization, type McpMetadata, type McpPreset } from "./mcp-authorization.js";
-import { installMcpService, serviceStatus, startMcpService } from "./service.js";
+import { installMcpService, serviceLogPath, serviceStatus, startMcpService } from "./service.js";
 import { resetDeviceRegistration } from "./device/control.js";
-import { connectionStatusPath } from "./device/connection-status.js";
+import { classifyConnection, connectionStatusPath, type ConnectionHealth, type ConnectionStatus } from "./device/connection-status.js";
 
 /**
  * The controlled-side group is `frely link`: whether this computer accepts remote control, whatever the channel (an MCP client, `frely device run`
@@ -161,12 +161,68 @@ export async function ensureMcpAuthorization(
   return setupMcp(metadata, input, installService);
 }
 
+export interface RunningConnection { health: ConnectionHealth; heartbeatAgeMs?: number; pid?: number; }
 export interface McpStartDeps {
   installService: typeof installMcpService;
   startService: typeof startMcpService;
   serviceStatus: typeof serviceStatus;
   /** True when the running service is connected but no longer runs remote commands (its session closed, for example after the login expired). */
   serviceStalled?: () => Promise<boolean>;
+  /**
+   * The running service's relay verdict for this authorization, or null when unreadable.
+   * Present in the default deps so `link on` verifies the connection instead of trusting
+   * "process running"; absent only in tests that inject their own service doubles.
+   */
+  connectionHealth?: (authorizationId: string) => Promise<RunningConnection | null>;
+  /** Asks the running service to skip its reconnect delay once (SIGUSR2). */
+  requestReconnect?: (pid: number) => boolean;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Reads the service status record and classifies it; a live verdict needs this authorization serving. */
+export async function runningConnectionHealth(authorizationId: string): Promise<RunningConnection | null> {
+  try {
+    const status = JSON.parse(await readFile(connectionStatusPath(), "utf8")) as ConnectionStatus;
+    if (!status || typeof status.pid !== "number" || typeof status.state !== "string") return null;
+    const classified = classifyConnection(status);
+    // Connected transport under another authorization/workspace is not this link being on.
+    if (classified.health === "live" && (status.mcpEnabled !== true || status.authorizationId !== authorizationId)) {
+      return { health: "stale", ...(classified.heartbeatAgeMs !== undefined ? { heartbeatAgeMs: classified.heartbeatAgeMs } : {}), pid: status.pid };
+    }
+    return { ...classified, pid: status.pid };
+  } catch { return null; }
+}
+
+function requestServiceReconnect(pid: number): boolean {
+  if (process.platform === "win32") return false;
+  try { process.kill(pid, "SIGUSR2"); return true; } catch { return false; }
+}
+
+const VERIFY_POLL_MS = 1_500;
+const VERIFY_POLLS_AFTER_NUDGE = 10;
+const VERIFY_POLLS_AFTER_RESTART = 14;
+
+async function pollLive(deps: McpStartDeps, authorizationId: string, polls: number): Promise<RunningConnection | null> {
+  let last: RunningConnection | null = null;
+  for (let i = 0; i < polls; i++) {
+    last = await deps.connectionHealth!(authorizationId).catch(() => null);
+    if (last?.health === "live") return last;
+    if (i + 1 < polls) await (deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(VERIFY_POLL_MS);
+  }
+  return last;
+}
+
+function healthText(connection: RunningConnection | null): string {
+  if (!connection) return "unknown (no readable status record)";
+  const age = connection.heartbeatAgeMs !== undefined ? `, last heartbeat ${Math.round(connection.heartbeatAgeMs / 1000)}s ago` : "";
+  return `${connection.health}${age}`;
+}
+
+/** A bare transport timeout gives the user nothing to do; name the step that failed and the next action. */
+export function actionableLinkError(error: unknown, step: string): unknown {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!/timed out/iu.test(message) && !(error instanceof TypeError)) return error;
+  return new Error(`Frely request timed out while ${step}. The background service was not restarted. Check this computer's network/proxy, then run \`frely link on\` again; \`frely doctor -v\` shows the connection state and last heartbeat.`);
 }
 
 /** Reads the running service's own status record; unreadable or absent means "not known to be stalled". */
@@ -183,24 +239,65 @@ export async function runningServiceStalled(): Promise<boolean> {
  */
 export async function startMcp(
   input: McpSetupInput,
-  deps: McpStartDeps = { installService: installMcpService, startService: startMcpService, serviceStatus, serviceStalled: runningServiceStalled },
+  deps: McpStartDeps = { installService: installMcpService, startService: startMcpService, serviceStatus, serviceStalled: runningServiceStalled,
+    connectionHealth: runningConnectionHealth, requestReconnect: requestServiceReconnect },
 ): Promise<McpAuthorization> {
   const metadata = await discardForeignMcpAuthorization(await inspectMcpMetadataOrQuarantine(input.notify), input.notify);
   await checkWorkspace(metadata, input.workspace);
   if (!metadata || grantInactive(metadata) || input.days !== undefined) return setupMcp(metadata, input, deps.installService);
-  const authorization = await requireOrDiscardStale(metadata, input);
+  const authorization = await requireOrDiscardStale(metadata, input)
+    .catch((error: unknown) => { throw actionableLinkError(error, "verifying this computer's MCP authorization"); });
   if (!authorization) return setupMcp(null, { ...input, workspace: input.workspace ?? metadata.grant.workspace }, deps.installService);
   const status = await deps.serviceStatus();
+  const verify = deps.connectionHealth !== undefined;
+  const authorizationId = authorization.grant.id;
   if (status.active && await deps.serviceStalled?.()) {
     // The authorization was just verified, yet the service refuses remote commands: only a restart gives it a new session.
     const service = await deps.installService(authorization.grant.workspace);
     input.notify(`Background service: restarted (it had stopped running remote commands)${service.active ? "" : "; not active"}\n`);
-  } else if (status.active) input.notify("Background service: already running\n");
-  else {
+    if (verify && service.active) await reportVerified(input, deps, authorizationId, "after restart");
+  } else if (status.active) {
+    if (!verify) { input.notify("Background service: already running\n"); return authorization; }
+    // "Already running" is not "online": verify a recent relay heartbeat for this
+    // authorization, force a reconnect when stale, and restart when that does not recover.
+    const connection = await deps.connectionHealth!(authorizationId).catch(() => null);
+    if (connection?.health === "live") {
+      input.notify(`Background service: already running; relay connection verified (${healthText(connection)})\n`);
+      return authorization;
+    }
+    input.notify(`Background service: running, but the relay connection is ${healthText(connection)} — asking it to reconnect now\n`);
+    const pid = connection?.pid ?? status.pid;
+    if (pid && (deps.requestReconnect ?? requestServiceReconnect)(pid)) {
+      const after = await pollLive(deps, authorizationId, VERIFY_POLLS_AFTER_NUDGE);
+      if (after?.health === "live") {
+        input.notify(`Relay connection: verified online after reconnect (${healthText(after)})\n`);
+        return authorization;
+      }
+      input.notify(`Relay connection: still ${healthText(after)} — restarting the background service\n`);
+    } else {
+      input.notify("Relay connection: could not signal the service — restarting the background service\n");
+    }
+    const service = await deps.installService(authorization.grant.workspace);
+    input.notify(`Background service: restarted${service.active ? "" : "; not active"}\n`);
+    if (service.active) await reportVerified(input, deps, authorizationId, "after restart");
+    else input.notify(notConnectedNextStep());
+  } else {
     const service = status.installed ? await deps.startService() : await deps.installService(authorization.grant.workspace);
     input.notify(`Background service: ${service.active ? "running" : "not active"}\n`);
+    if (verify && service.active) await reportVerified(input, deps, authorizationId, "after start");
+    else if (verify) input.notify(notConnectedNextStep());
   }
   return authorization;
+}
+
+function notConnectedNextStep(): string {
+  return `Relay connection: NOT verified online. Next: run \`frely doctor -v\` (connection state + last heartbeat), check this computer's network/proxy, and read the service log at ${serviceLogPath()}; then run \`frely link on\` again.\n`;
+}
+
+async function reportVerified(input: McpSetupInput, deps: McpStartDeps, authorizationId: string, when: string): Promise<void> {
+  const after = await pollLive(deps, authorizationId, VERIFY_POLLS_AFTER_RESTART);
+  if (after?.health === "live") input.notify(`Relay connection: verified online ${when} (${healthText(after)})\n`);
+  else input.notify(`Relay connection: still ${healthText(after)} ${when}. ${notConnectedNextStep()}`);
 }
 
 export interface McpStartLoginDeps {
@@ -223,7 +320,7 @@ export async function mcpStartLogin(
   deps: McpStartLoginDeps = { requireLogin, loginDevice, attachDeviceCodeMcp, takeDeviceCodeMcpPreapproval, registerPrefilledDevicePairing },
 ): Promise<{ workspace?: string; days?: string; preset?: McpPreset }> {
   const signedIn = await deps.requireLogin().then((auth) => auth.user, (error: unknown) => {
-    if (!(error instanceof Error && /Run `frely login`/u.test(error.message))) throw error;
+    if (!(error instanceof Error && /Run `frely login`/u.test(error.message))) throw actionableLinkError(error, "checking the saved login");
     return null;
   });
   if (signedIn && !input.pairingCode) return {};

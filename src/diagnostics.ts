@@ -4,7 +4,7 @@ import { authConfigPath, inspectAuth, probeCredentialStore, whoami, type AuthSna
 import { clearMcpAuthorization, inspectMcpMetadata, McpAuthorizationError, McpConfigInvalidError, mcpMetadataPath, requireMcpAuthorization } from "./mcp-authorization.js";
 import { resetDeviceRegistration } from "./device/control.js";
 import { readDeviceBinding } from "./device/state.js";
-import { connectionIsLive, connectionStatusPath, readConnectionStatus } from "./device/connection-status.js";
+import { classifyConnection, connectionIsLive, connectionStatusPath, readConnectionStatus } from "./device/connection-status.js";
 import { credentialStore } from "./credential-store.js";
 import { serviceStatus } from "./service.js";
 import { VERSION } from "./version.js";
@@ -95,21 +95,28 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
 
   const connection = bindingMatches && binding ? await dependencies.readConnectionStatus(binding).catch(() => null) : null;
   const live = Boolean(connection && connectionIsLive(connection));
+  const classified = connection ? classifyConnection(connection) : null;
+  const heartbeatAge = classified?.heartbeatAgeMs !== undefined
+    ? `last heartbeat ${Math.round(classified.heartbeatAgeMs / 1000)}s ago${connection?.heartbeatAt ? ` (${connection.heartbeatAt})` : ""}` : "no heartbeat recorded";
   const mcpReady = live && Boolean(connection?.mcpEnabled && metadata && mcpMatches && !expired
     && connection.authorizationId === metadata.grant.id && connection.workspace === metadata.grant.workspace);
+  // "stale" is its own verdict: the record claims connected/connecting, but no recent relay
+  // pong proves the relay sees this device. A running process alone is never "connected".
   const connectionState = !metadata && !binding ? "not_configured"
     : !bindingMatches || !connection ? "unknown"
     : live ? "connected"
-    : connection.state === "disconnected" || connection.state === "stopped" ? connection.state : "unknown";
+    : classified!.health;
   // The status file is last-writer-wins across transports, so a stopped record beside an
   // active service is a stale or overwritten observation, not a final stop.
   const staleStopped = connectionState === "stopped" && Boolean(service?.active);
   add("connection", connectionState === "not_configured" ? "info" : live && (!metadata || mcpReady) ? "pass" : staleStopped ? "info" : "fail",
     connectionState === "not_configured" ? "Not configured."
       : live && metadata && !mcpReady ? "Device transport connected, but this MCP authorization/workspace is not active in the running service."
-      : live ? "Device transport connected; recent heartbeat received."
+      : live ? `Device transport connected; ${heartbeatAge}.`
       : staleStopped ? "Stale status record: a transport reported stopped, but the background service is running. Re-run frely doctor; restart with frely link on only if this persists."
-      : connectionState === "disconnected" ? "Disconnected; the device transport is retrying."
+      : connectionState === "stale" ? `Stale: the service process is running but the relay connection is not verified (${heartbeatAge}${connection?.lastError ? `; last error: ${connection.lastError}` : ""}). Run frely link on to force a reconnect; if it stays stale, check the network/proxy and the service log.`
+      : connectionState === "connecting" ? `Connecting; ${heartbeatAge}. Re-run frely doctor in a few seconds.`
+      : connectionState === "disconnected" ? `Disconnected; the device transport is retrying (${heartbeatAge}${connection?.lastError ? `; last error: ${connection.lastError}` : ""}). Run frely link on to retry now.`
       : connectionState === "stopped" ? "Device transport stopped. Run frely link on."
       : "Unknown: no recent heartbeat for this account/device. Run frely doctor -v.");
 
@@ -163,7 +170,7 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
   if (addon) add("computer_use_runtime", "info", addon.ocuInstalled ? `Installed (open-computer-use ${addon.ocuVersion})` : "Not installed yet; it installs with frely link computer on, or on first use");
 
   // After the report is built, so the diagnosis shows the state found, not the effect of this nudge.
-  if (!live && connectionState === "disconnected" && service?.active && service.pid && connection?.pid === service.pid
+  if (!live && (connectionState === "disconnected" || connectionState === "stale") && service?.active && service.pid && connection?.pid === service.pid
     && connection.cliVersion === VERSION && (dependencies.requestReconnect ?? requestReconnect)(service.pid)) {
     add("reconnect", "info", "Asked the running service to retry the connection now (one attempt). Run frely doctor again to see the result.");
   }
@@ -183,8 +190,10 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
           ? `Running ${connection.cliVersion}; installed ${VERSION}. ${refreshGuidance}` : "Running")
         : service.installed ? "Stopped" : "Not installed",
       connection: connectionState === "not_configured" ? "Not configured"
-        : live ? metadata && !mcpReady ? "Device transport connected; MCP unavailable" : "Connected (recent heartbeat)"
-        : connectionState === "disconnected" ? "Disconnected (retrying)"
+        : live ? metadata && !mcpReady ? "Device transport connected; MCP unavailable" : `Connected (${heartbeatAge})`
+        : connectionState === "stale" ? `Stale — not verified online (${heartbeatAge}); run frely link on`
+        : connectionState === "connecting" ? "Connecting"
+        : connectionState === "disconnected" ? `Disconnected (retrying; ${heartbeatAge})`
         : connectionState === "stopped" ? staleStopped ? "Stopped (stale record; service running)" : "Stopped"
         : "Unknown (no recent heartbeat)",
     },

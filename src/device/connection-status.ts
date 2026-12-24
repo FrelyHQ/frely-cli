@@ -146,6 +146,27 @@ export async function readConnectionStatus(binding: DeviceBinding): Promise<Conn
     ...(typeof value.lastError === "string" ? { lastError: value.lastError.slice(0, 240) } : {}),
   };
 }
+export type ConnectionHealth = "live" | "stale" | "connecting" | "disconnected" | "stopped";
+export interface ClassifiedConnection { health: ConnectionHealth; heartbeatAgeMs?: number; }
+
+/**
+ * One verdict for every caller (doctor, link on): a record that claims "connected" without a
+ * recent relay pong, or a "connecting" record older than the heartbeat window, is stale — the
+ * process may be alive, but nothing proves the relay still sees this device. Never report it
+ * as connected.
+ */
+export function classifyConnection(status: ConnectionStatus, now = Date.now()): ClassifiedConnection {
+  const heartbeatAgeMs = status.heartbeatAt ? now - Date.parse(status.heartbeatAt) : undefined;
+  const age = heartbeatAgeMs !== undefined && Number.isFinite(heartbeatAgeMs) && heartbeatAgeMs >= 0 ? { heartbeatAgeMs } : {};
+  if (connectionIsLive(status, now)) return { health: "live", ...age };
+  if (status.state === "connected") return { health: "stale", ...age };
+  if (status.state === "connecting") {
+    const connectingAgeMs = now - Date.parse(status.updatedAt);
+    return { health: Number.isFinite(connectingAgeMs) && connectingAgeMs > HEARTBEAT_MAX_AGE_MS ? "stale" : "connecting", ...age };
+  }
+  return { health: status.state, ...age };
+}
+
 export function connectionIsLive(status: ConnectionStatus, now = Date.now()): boolean {
   if (status.state !== "connected" || !status.heartbeatAt) return false;
   const age = now - Date.parse(status.heartbeatAt);

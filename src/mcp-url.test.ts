@@ -175,6 +175,33 @@ test("frely link on configures once, then only starts the service", async (t) =>
   assert.deepEqual(f.state.installations, [workspace, workspace]);
   assert.deepEqual(started, ["start"]);
   f.state.installations.pop();
+  // Already running but the relay connection is stale: link on must not claim success.
+  // It asks the service to reconnect, verifies a live heartbeat, and only then reports online.
+  const nudges: number[] = [];
+  let healthChecks = 0;
+  f.state.messages.length = 0;
+  await startMcp({ notify: f.notify }, { ...deps,
+    connectionHealth: async () => (++healthChecks === 1
+      ? { health: "stale" as const, heartbeatAgeMs: 7_200_000, pid: 4242 }
+      : { health: "live" as const, heartbeatAgeMs: 1000, pid: 4242 }),
+    requestReconnect: (pid: number) => { nudges.push(pid); return true; },
+    sleep: async () => undefined });
+  assert.deepEqual(nudges, [4242]);
+  assert.match(f.state.messages.join(""), /relay connection is stale, last heartbeat 7200s ago/);
+  assert.match(f.state.messages.join(""), /verified online after reconnect/);
+  assert.doesNotMatch(f.state.messages.join(""), /already running\n/);
+  // Stale and the nudge does not recover: restart the service, then verify again.
+  healthChecks = 0;
+  f.state.messages.length = 0;
+  await startMcp({ notify: f.notify }, { ...deps,
+    connectionHealth: async () => (++healthChecks <= 11
+      ? { health: "disconnected" as const, pid: 4242 }
+      : { health: "live" as const, heartbeatAgeMs: 500, pid: 4243 }),
+    requestReconnect: () => true,
+    sleep: async () => undefined });
+  assert.match(f.state.messages.join(""), /restarting the background service/);
+  assert.match(f.state.messages.join(""), /verified online after restart/);
+  f.state.installations.pop();
   // Authorized but service removed: reinstall without a new approval.
   status = { installed: false, active: false, platform: process.platform };
   await startMcp({ notify: f.notify }, deps);
