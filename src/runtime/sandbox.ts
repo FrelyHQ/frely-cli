@@ -7,6 +7,7 @@ import { cliLaunchArguments } from "../cli-launch.js";
 import { gitConfigGuardAvailable } from "./git-config-guard.js";
 import { insideWorkRoot, workRoot } from "./work-root.js";
 import { resolveUpstreamProxy, type UpstreamProxy } from "./sandbox-proxy.js";
+import { EGO_MACH_SERVICES, egoAuditLine, egoExecCommand, egoOptInPath, egoSandboxEnabled, parseEgoCommand, verifyEgoBinary, type EgoCommand } from "./ego-browser.js";
 
 /**
  * OS-level sandboxing for `run_command` / `start_process`.
@@ -32,6 +33,9 @@ import { resolveUpstreamProxy, type UpstreamProxy } from "./sandbox-proxy.js";
  * is never silently run unsandboxed. The only ways to run without the sandbox
  * are the two deliberate opt-outs: the device owner sets `FRELY_SANDBOX=off`,
  * or the owner approves the `unsandboxed` grant on the web (request_permission).
+ * One narrow opening stays inside the sandbox: when the owner opts in on the
+ * device, an allowlisted ego-browser invocation gets a profile that also
+ * allows mach-lookup of the ego lite browser's Mach service (ego-browser.ts).
  * `FRELY_SANDBOX_STRICT` is still accepted but has no effect: strict is always on.
  *
  * `FRELY_SANDBOX=off` disables this layer entirely (no attempt, no
@@ -421,12 +425,19 @@ let wrapQueue: Promise<unknown> = Promise.resolve();
  * switching it back right after the wrap leaves that command's sandbox as it was made and later commands without it. Only the wrap
  * (milliseconds) is queued; the commands themselves run concurrently.
  */
-export function wrapSerialized(manager: WrapManager, base: SandboxRuntimeConfig, wrap: () => Promise<string>, allowGitConfig: boolean, signal?: AbortSignal): Promise<string> {
+export function wrapSerialized(manager: WrapManager, base: SandboxRuntimeConfig, wrap: () => Promise<string>, allowGitConfig: boolean, signal?: AbortSignal, allowMachLookup?: readonly string[]): Promise<string> {
   const task = async (): Promise<string> => {
     // A caller that gave up while queued must not hold the queue for the ones behind it.
     signal?.throwIfAborted();
-    if (!allowGitConfig) return wrap();
-    manager.updateConfig({ ...base, filesystem: { ...base.filesystem, allowGitConfig: true } as SandboxRuntimeConfig["filesystem"] });
+    if (!allowGitConfig && !allowMachLookup?.length) return wrap();
+    // srt reads allowGitConfig and allowMachLookup from the global config while
+    // wrapping and bakes them into that command's own profile, so both are
+    // switched on only for this wrap and restored right after, inside the queue.
+    manager.updateConfig({
+      ...base,
+      ...(allowGitConfig ? { filesystem: { ...base.filesystem, allowGitConfig: true } as SandboxRuntimeConfig["filesystem"] } : {}),
+      ...(allowMachLookup?.length ? { network: { ...base.network, allowMachLookup: [...allowMachLookup] } as SandboxRuntimeConfig["network"] } : {}),
+    });
     try {
       return await wrap();
     } finally {
@@ -509,7 +520,18 @@ export async function sandboxCommandDetailed(command: string, workspaceRoot: str
   const update = ownUpdateCommand(command);
   if (update) return { command: update, gitConfig: false };
   if (autostartCommand(command)) throw new Error(AUTOSTART_REFUSAL);
-  const denied = deniedReadReference(command, allowedGroups);
+  // Sandboxed ego-browser (ego-browser.ts): only on macOS, only when the owner
+  // opted in on this device, and never for confined session runs or a process
+  // whose network was restricted -- those keep the generic profile. A failed
+  // identity check falls back to the generic sandbox and is logged with its code.
+  const ego: EgoCommand | undefined = process.platform === "darwin" && !options.confineHome && !networkPolicy ? parseEgoCommand(command) : undefined;
+  let egoBinary: string | undefined;
+  if (ego && egoSandboxEnabled()) {
+    const check = await verifyEgoBinary();
+    if (check.ok) egoBinary = check.binary;
+    else process.stderr.write(`frely-cli: ego-browser.sandbox refused code=${check.code} reason=${check.reason}\n`);
+  }
+  const denied = egoBinary ? undefined : deniedReadReference(command, allowedGroups);
   if (denied) throw new Error(deniedReadMessage(denied));
   const startedAt = Date.now();
   let stage = "start-up";
@@ -543,7 +565,13 @@ export async function sandboxCommandDetailed(command: string, workspaceRoot: str
   // initialize() fixed allowWrite to the first workspace that ran a command; give every call its own workspace.
   const { allowGitConfig: _unused, ...filesystem } = buildSandboxConfig(workspaceRoot, allowedGroups, { allowGitConfig: gitConfig, ...(options.confineHome === undefined ? {} : { confineHome: options.confineHome }) }).filesystem ?? {};
   try {
-    const wrapped = await wrapSerialized(SandboxManager, baseConfig, () => SandboxManager.wrapWithSandbox(sshProxyPrefix() + command, undefined, { filesystem }, signal, { commandId, commandText: command }), gitConfig, signal);
+    // The ego variant runs one quoted argv invocation of the verified binary
+    // (no shell interpretation of the original text) and needs no network of
+    // its own -- the browser does the networking -- so its domains are empty.
+    const inner = egoBinary && ego ? egoExecCommand(egoBinary, ego) : sshProxyPrefix() + command;
+    const custom = egoBinary ? { filesystem, network: { allowedDomains: [], deniedDomains: [] } } : { filesystem };
+    const wrapped = await wrapSerialized(SandboxManager, baseConfig, () => SandboxManager.wrapWithSandbox(inner, undefined, custom, signal, { commandId, commandText: command }), gitConfig, signal, egoBinary ? EGO_MACH_SERVICES : undefined);
+    if (egoBinary && ego) process.stderr.write(egoAuditLine(ego, egoBinary));
     return { command: wrapped, commandId, gitConfig };
   } catch (error) {
     if (options.signal?.aborted) throw error;
@@ -656,7 +684,9 @@ export function sandboxDenialHint(stderr: string, command?: string, exitCode?: n
   const lines = [...stderr.split(/\r?\n/u), ...violations];
   const text = lines.join("\n");
   const rawTcp = command !== undefined && RAW_TCP_CLIENT.test(command) && CONNECTION_FAILURE.test(stderr) || violations.some((line) => SEATBELT_NETWORK_DENIAL.test(line));
-  if (!(DENIAL_TEXT.test(text) || DOCKER_SOCKET.test(text) || XPC_DENIAL.test(text) || rawTcp || violations.length > 0)) return undefined;
+  // ego-browser reports a blocked Mach lookup as a plain start failure, with no XPC wording.
+  const egoStartFailure = command !== undefined && process.platform === "darwin" && parseEgoCommand(command) !== undefined && /Failed to start ego lite/u.test(text);
+  if (!(DENIAL_TEXT.test(text) || DOCKER_SOCKET.test(text) || XPC_DENIAL.test(text) || rawTcp || egoStartFailure || violations.length > 0)) return undefined;
   const UNSANDBOXED_ASK = `Call request_permission with resource "${UNSANDBOXED_GROUP}", the reason and this exact command; the owner approves it once by default, for just this command. Then run the same command again.`;
   // The Docker socket is the whole story: nothing narrower opens it, and the config.json / socket directory that show up in the same
   // output are not something a path: grant can or should open (~/.docker is never opened; /var/run is far too broad).
@@ -686,8 +716,19 @@ export function sandboxDenialHint(stderr: string, command?: string, exitCode?: n
     hints.push("The Frely command sandbox only routes HTTP(S) and SOCKS traffic, so a direct TCP connection (database and redis clients, nc) is blocked. "
       + "Stay in the sandbox: start `frely link tunnel <host>:<port>` in the same command and point the client at 127.0.0.1:<port>, for example `frely link tunnel db.example.com:5432 & sleep 1; psql -h 127.0.0.1 -p 5432 ...`. "
       + `If a tunnel cannot work for this client, ${UNSANDBOXED_ASK.replace(/^Call/u, "call")}`);
-  } else if (XPC_DENIAL.test(text)) {
-    hints.push(`The command needs a macOS system service (XPC) that the Frely command sandbox does not open, and only ${UNSANDBOXED_GROUP} reaches it. ${UNSANDBOXED_ASK}`);
+  } else if (XPC_DENIAL.test(text) || egoStartFailure) {
+    const ego = command !== undefined && process.platform === "darwin" ? parseEgoCommand(command) : undefined;
+    if (ego && !egoSandboxEnabled()) {
+      hints.push("ego-browser reaches the ego lite browser over a Mach service the Frely command sandbox does not open by default. "
+        + `The device owner can enable sandboxed ego-browser once on this device by writing "on" to ${egoOptInPath()} (or setting FRELY_EGO_BROWSER_SANDBOX=on for the service); after that, ego-browser runs inside the sandbox with only that Mach service opened and no approval is needed. `
+        + "Warn the owner before they enable it: scripts ego-browser submits run in the browser's Node service with full Node access and operate their logged-in browser session, so enabling it lets sandboxed clients run code as the owner through the browser. "
+        + `Until then, ${UNSANDBOXED_ASK.replace(/^Call/u, "call")}`);
+    } else if (ego) {
+      hints.push("Sandboxed ego-browser is enabled on this device but the call still could not reach the ego lite browser: check that ego lite is running, and the daemon log for an ego-browser.sandbox identity refusal. "
+        + UNSANDBOXED_ASK);
+    } else {
+      hints.push(`The command needs a macOS system service (XPC) that the Frely command sandbox does not open, and only ${UNSANDBOXED_GROUP} reaches it. ${UNSANDBOXED_ASK}`);
+    }
   }
   if (hints.length > 0) return hints.join(" ");
 
