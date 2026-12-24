@@ -129,7 +129,7 @@ test("shims point at the ~/Applications binary and uninstall removes only Frely 
   await put(join(home, ".local", "bin", "ocu"), "#!/bin/sh\necho mine\n");
   const results = await installOcuShims(binary, { home, platform: "darwin", allowTempTarget: true });
   assert.deepEqual(results.map((r) => r.action), ["skipped-conflict", "installed"]);
-  assert.match(await readFile(join(home, ".local", "bin", "open-computer-use"), "utf8"), /Applications\/Open Computer Use\.app/u);
+  assert.match(await readFile(join(home, ".local", "bin", "open-computer-use"), "utf8"), /Applications[\\/]Open Computer Use\.app/u);
   const removed = await removeOcuShims({ home });
   assert.deepEqual(removed, [join(home, ".local", "bin", "open-computer-use")]);
   assert.match(await readFile(join(home, ".local", "bin", "ocu"), "utf8"), /echo mine/u);
@@ -185,7 +185,7 @@ test("cli upgrade sync migrates the symlink, refreshes shims, and respects a lat
   assert.equal(await upgradeManagedOcu(options), "updated");
   assert.equal((await lstat(appPath)).isSymbolicLink(), false);
   assert.equal(await reachableOcuBinary(options), applicationsOcuBinaryPath(home));
-  assert.match(await readFile(join(home, ".local", "bin", "ocu"), "utf8"), /Applications\/Open Computer Use\.app/u);
+  assert.match(await readFile(join(home, ".local", "bin", "ocu"), "utf8"), /Applications[\\/]Open Computer Use\.app/u);
   assert.equal(await upgradeManagedOcu(options), "current");
   await rm(appPath, { recursive: true });
   assert.equal(await upgradeManagedOcu(options), "skipped");
