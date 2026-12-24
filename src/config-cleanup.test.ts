@@ -24,10 +24,13 @@ test("sweep removes stale tmp, dead sockets and gone install records, keeps live
     await aged(join(dir, "config.json"), 90 * DAY, now);
     const deadSock = join(dir, "upgrade-424242.sock");
     const liveSock = join(dir, "upgrade-424243.sock");
-    const servers = [createServer(), createServer()];
-    await Promise.all([new Promise<void>((r) => servers[0]!.listen(deadSock, r)), new Promise<void>((r) => servers[1]!.listen(liveSock, r))]);
-    await aged(deadSock, DAY, now);
-    await aged(liveSock, DAY, now);
+    // Windows has no unix socket files (the maintenance socket is not used there either).
+    const servers = process.platform === "win32" ? [] : [createServer(), createServer()];
+    if (servers.length > 0) {
+      await Promise.all([new Promise<void>((r) => servers[0]!.listen(deadSock, r)), new Promise<void>((r) => servers[1]!.listen(liveSock, r))]);
+      await aged(deadSock, DAY, now);
+      await aged(liveSock, DAY, now);
+    }
     const installs = join(dir, "installs");
     await mkdir(installs);
     const kept = join(dir, "kept-skill");
@@ -43,8 +46,8 @@ test("sweep removes stale tmp, dead sockets and gone install records, keeps live
       await aged(join(installs, name), record.age, now);
     }
     const removed = await sweepConfigResidue({ dir, now, isAlive: (pid) => pid === 424243 });
-    assert.equal(removed, 4);
-    assert.deepEqual((await readdir(dir)).sort(), ["config.json", "fresh.tmp", "installs", "kept-skill", "upgrade-424243.sock"]);
+    assert.equal(removed, servers.length > 0 ? 4 : 3);
+    assert.deepEqual((await readdir(dir)).sort(), ["config.json", "fresh.tmp", "installs", "kept-skill", ...(servers.length > 0 ? ["upgrade-424243.sock"] : [])]);
     assert.deepEqual((await readdir(installs)).sort(), ["gone-recent.json", "kept.json"]);
     for (const server of servers) await new Promise<void>((r) => server.close(() => r()));
   } finally { await rm(dir, { recursive: true, force: true }); }
