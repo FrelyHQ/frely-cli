@@ -11,8 +11,7 @@ import { VERSION } from "./version.js";
 import { dirname } from "node:path";
 import { readAppInstall, verifyCapsule } from "./agent/app-install.js";
 import { isSandboxDisabled, sandboxUnavailableReason } from "./runtime/sandbox.js";
-import { desktopAddonState } from "./desktop/addon.js";
-import { desktopPermissionSummary, desktopState, type DesktopState } from "./desktop/command.js";
+import { computerAddonState } from "./computer/addon.js";
 
 export interface DiagnosticCheck { name: string; ok: boolean; detail: string; status: "pass" | "fail" | "info" | "warn" }
 export interface DoctorOptions { verbose?: boolean; }
@@ -28,9 +27,8 @@ const defaultDependencies = { inspectAuth, probeCredentialStore, whoami, inspect
     if (code === "device_not_found" || code === "device_revoked") await resetDeviceRegistration();
   },
   readDeviceBinding, readConnectionStatus, serviceStatus, inspectUpdate, sandboxUnavailableReason,
-  pendingSkillLinks: () => syncAgentLinks({ mode: "full", dryRun: true }), requestReconnect, desktopState };
-type DoctorDependencies = Omit<typeof defaultDependencies, "reconcileMcpAuthorization" | "pendingSkillLinks" | "requestReconnect" | "desktopState"> & {
-  desktopState?: () => Promise<DesktopState>;
+  pendingSkillLinks: () => syncAgentLinks({ mode: "full", dryRun: true }), requestReconnect };
+type DoctorDependencies = Omit<typeof defaultDependencies, "reconcileMcpAuthorization" | "pendingSkillLinks" | "requestReconnect"> & {
   ocuPresent?: () => Promise<boolean>;
   reconcileMcpAuthorization?: typeof defaultDependencies.reconcileMcpAuthorization;
   pendingSkillLinks?: typeof defaultDependencies.pendingSkillLinks;
@@ -160,19 +158,9 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
     } else add("mcp_authorization", "info", "Not checked: MCP configuration/authorization is unavailable.");
   }
 
-  // Desktop takeover is optional and not installed with the CLI: a missing helper or permission is a warning, never a failure.
-  // Once installed, doctor starts the helper briefly (no prompt) to read each macOS permission, so the owner can follow
-  // their progress: macOS asks for the two one at a time, which otherwise looks like the same prompt coming back.
-  const desktop = process.platform === "darwin" ? await (dependencies.desktopState ?? (() => desktopState(true)))().catch(() => undefined) : undefined;
-  const desktopSummary = !desktop ? undefined
-    : !desktop.installed ? "Not set up (Frely Desktop Helper is not installed; run frely link desktop on)"
-    : !desktop.enabled ? "Blocked on this Mac (run frely link desktop on)"
-    : desktopPermissionSummary(desktop);
-  const desktopReady = desktopSummary?.startsWith("Ready") === true;
-  if (desktopSummary) add("desktop_takeover", desktopReady ? "pass" : "warn", desktopSummary);
-  // The computer-use runtime is the other half of the desktop add-on; it installs with either `frely link computer on` or `frely link desktop on`.
-  const addon = await desktopAddonState({ ...(dependencies.ocuPresent ? { ocuPresent: dependencies.ocuPresent } : {}) }).catch(() => undefined);
-  if (addon) add("computer_use_runtime", "info", addon.ocuInstalled ? `Installed (open-computer-use ${addon.ocuVersion})` : "Not installed yet; it installs with frely link computer on or frely link desktop on, or on first use");
+  // Desktop takeover was removed; doctor reports only the computer-use runtime (browser takeover needs no install).
+  const addon = await computerAddonState({ ...(dependencies.ocuPresent ? { ocuPresent: dependencies.ocuPresent } : {}) }).catch(() => undefined);
+  if (addon) add("computer_use_runtime", "info", addon.ocuInstalled ? `Installed (open-computer-use ${addon.ocuVersion})` : "Not installed yet; it installs with frely link computer on, or on first use");
 
   // After the report is built, so the diagnosis shows the state found, not the effect of this nudge.
   if (!live && connectionState === "disconnected" && service?.active && service.pid && connection?.pid === service.pid
@@ -199,8 +187,6 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
         : connectionState === "disconnected" ? "Disconnected (retrying)"
         : connectionState === "stopped" ? staleStopped ? "Stopped (stale record; service running)" : "Stopped"
         : "Unknown (no recent heartbeat)",
-      // A ready helper keeps the summary short; only something to set up earns a line.
-      ...(desktopSummary ? { desktop: desktopSummary } : {}),
     },
     checks,
     ...(verbose ? { details: {
@@ -218,12 +204,11 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
 export function formatDoctor(report: Awaited<ReturnType<typeof doctor>>, color = process.stdout.isTTY === true && !process.env.NO_COLOR): string {
   const clean = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
   const yellow = (value: string) => color ? `\u001b[33m${value}\u001b[39m` : value;
-  const warned = new Set(report.checks.filter((check) => check.status === "warn").map((check) => check.name));
   const lines = [`Frely CLI ${report.version}`];
   if (report.mode === "summary") {
     for (const [label, detail] of Object.entries(report.summary)) {
-      const line = `${label === "mcp" ? "MCP" : label === "desktop" ? "Desktop takeover" : label[0]!.toUpperCase() + label.slice(1)}: ${clean(detail)}`;
-      lines.push(label === "desktop" && warned.has("desktop_takeover") ? yellow(line) : line);
+      const line = `${label === "mcp" ? "MCP" : label[0]!.toUpperCase() + label.slice(1)}: ${clean(detail)}`;
+      lines.push(line);
     }
     if (!report.checks.find((check) => check.name === "runtime")!.ok) lines.push("Runtime: Node.js 22 or later is required.");
     lines.push("Run frely doctor -v for detailed diagnostics.");

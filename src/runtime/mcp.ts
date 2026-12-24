@@ -30,7 +30,6 @@ import type { LocalModelsHub } from "../provider/local-models.js";
 import type { PortShareHub } from "../share/port-share.js";
 import { PORT_SHARE_TOOL } from "../share/port-target.js";
 import { BROWSER_TAKEOVER_TOOL, type BrowserTakeoverHub } from "../device/browser-takeover-hub.js";
-import { DESKTOP_TAKEOVER_TOOL, type DesktopTakeoverHub } from "../device/desktop-takeover-hub.js";
 import { DEVICE_ADMIN_TOOL, type DeviceAdminHub } from "../device/device-admin.js";
 import { customWritePath, pathGrantsFromMeta } from "./sandbox.js";
 import { networkAllowFromMeta, webFetch } from "./web-fetch.js";
@@ -70,8 +69,6 @@ export interface McpRuntimeOptions {
   portShare?: PortShareHub;
   /** The relay-made `browser_takeover` tool: the owner drives an Ego Lite tab from the Frely web page. Never listed. */
   browserTakeover?: BrowserTakeoverHub;
-  /** The relay-made `desktop_takeover` tool: the owner drives one screen of this Mac from the Frely web page. Never listed. */
-  desktopTakeover?: DesktopTakeoverHub;
   /** The relay-made `device_admin` tool (upgrade/doctor for this computer), behind the relay's owner-channel stamp. Never listed. */
   deviceAdmin?: DeviceAdminHub;
   /**
@@ -310,10 +307,9 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         if (!options.browserTakeover) throw new Error("Browser takeover is not available on this connection.");
         return { content: [{ type: "text" as const, text: JSON.stringify(await options.browserTakeover.handle(args, request.params._meta, AbortSignal.any([lifecycle.signal, extra.signal]))) }] };
       }
-      if (name === DESKTOP_TAKEOVER_TOOL) {
-        // Relay-made, never listed. Every call carries the relay's stamp; a start also carries the owner's passkey approval, checked here.
-        if (!options.desktopTakeover) throw new Error("Desktop takeover is not available on this connection.");
-        return { content: [{ type: "text" as const, text: JSON.stringify(await options.desktopTakeover.handle(args, request.params._meta, AbortSignal.any([lifecycle.signal, extra.signal]))) }] };
+      if (name === "desktop_takeover") {
+        // Removed: an older relay may still offer it. Answer explicitly instead of unknown-tool.
+        throw new Error("Desktop takeover has been removed from Frely. Browser takeover and computer use are still available.");
       }
       if (name === WORKSPACE_MANAGE_TOOL) {
         const state = await manageWorkspaces(args, request.params._meta, launchRoot);

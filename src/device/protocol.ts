@@ -96,21 +96,14 @@ export function isTakeoverJpeg(value: Uint8Array): boolean {
 export type DeviceRelayTakeoverInput = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_input"; id: string; input: Record<string, unknown> };
 /** Relay to device: end the session `id`. Device to relay: the session `id` ended on the device. */
 export type DeviceRelayTakeoverStop = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "browser_takeover_stop" | "browser_takeover_end"; id: string };
-/** One H.264 access unit as the desktop helper made it: 1 flag byte (bit 0 = key frame), 8-byte big-endian time in microseconds, Annex B NAL units. */
-export const DEVICE_RELAY_DESKTOP_MAX_FRAME_BYTES = 1024 * 1024;
-export type DeviceRelayDesktopFrame = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_frame"; id: string; data: string };
-export function isDesktopVideoFrame(value: Uint8Array): boolean {
-  // Flags, time, then a 4-byte start code.
-  return value.byteLength >= 14 && value.byteLength <= DEVICE_RELAY_DESKTOP_MAX_FRAME_BYTES && (value[0]! & 0xfe) === 0 &&
-    value[9] === 0 && value[10] === 0 && value[11] === 0 && value[12] === 1;
-}
-/** Relay to device: one input or settings change for the desktop session `id`; the helper re-checks it. */
-export type DeviceRelayDesktopInput = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_input"; id: string; input: Record<string, unknown> };
-/** Relay to device: end the desktop session `id`. Device to relay: it ended on the device. */
-export type DeviceRelayDesktopStop = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_stop" | "desktop_takeover_end"; id: string };
+/**
+ * Desktop takeover was removed. An older relay may still send its envelopes; they decode as this
+ * legacy type so the device can ignore them instead of dropping the connection. Nothing sends them.
+ */
+export type DeviceRelayDesktopLegacy = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "desktop_takeover_frame" | "desktop_takeover_input" | "desktop_takeover_stop" | "desktop_takeover_end"; id: string; data?: string; input?: Record<string, unknown> };
 export type DeviceRelayOwnerPreview = { protocol: typeof DEVICE_RELAY_PROTOCOL; type: "owner_preview_request" | "owner_preview_result"; id: string; payload: Record<string, unknown> };
 
-export type DeviceRelayEnvelope = DeviceRelayOwnerPreview | DeviceRelayDesktopFrame | DeviceRelayDesktopInput | DeviceRelayDesktopStop | DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
+export type DeviceRelayEnvelope = DeviceRelayOwnerPreview | DeviceRelayDesktopLegacy | DeviceRelayTakeoverFrame | DeviceRelayTakeoverInput | DeviceRelayTakeoverStop | DeviceRelayMcpDisabled | DeviceRelayRequest | DeviceRelayResponse | DeviceRelayCancel | DeviceRelayStreamStart | DeviceRelayStreamChunk | DeviceRelayStreamEnd | DeviceRelayCapabilities | DeviceRelayUpgrade | DeviceRelayMigrate;
 
 export class DeviceRelayProtocolError extends Error {
   constructor(readonly code: "frame_invalid" | "frame_too_large" | "duplicate_request" | "inflight_limit") {
@@ -185,21 +178,12 @@ export function validateDeviceRelayEnvelope(value: unknown): asserts value is De
     if (!isTakeoverJpeg(bytes) || bytes.toString("base64url") !== data) throw new DeviceRelayProtocolError("frame_invalid");
     return;
   }
-  if (record.type === "desktop_takeover_frame") {
-    exactKeys(record, ["protocol", "type", "id", "data"]);
-    const data = record.data;
-    if (typeof data !== "string" || data.length > Math.ceil(DEVICE_RELAY_DESKTOP_MAX_FRAME_BYTES * 4 / 3)) throw new DeviceRelayProtocolError("frame_invalid");
-    const bytes = Buffer.from(data, "base64url");
-    if (!isDesktopVideoFrame(bytes) || bytes.toString("base64url") !== data) throw new DeviceRelayProtocolError("frame_invalid");
-    return;
-  }
-  if (record.type === "desktop_takeover_input") {
-    exactKeys(record, ["protocol", "type", "id", "input"]);
-    if (!record.input || typeof record.input !== "object" || Array.isArray(record.input) || Buffer.byteLength(JSON.stringify(record.input)) > 4096) throw new DeviceRelayProtocolError("frame_invalid");
-    return;
-  }
-  if (record.type === "desktop_takeover_stop" || record.type === "desktop_takeover_end") {
-    exactKeys(record, ["protocol", "type", "id"]);
+  if (record.type === "desktop_takeover_frame" || record.type === "desktop_takeover_input" ||
+      record.type === "desktop_takeover_stop" || record.type === "desktop_takeover_end") {
+    // Legacy desktop takeover (removed): shape-check loosely; the device ignores these.
+    for (const key of Object.keys(record)) if (!["protocol", "type", "id", "data", "input"].includes(key)) throw new DeviceRelayProtocolError("frame_invalid");
+    if (record.data !== undefined && typeof record.data !== "string") throw new DeviceRelayProtocolError("frame_invalid");
+    if (record.input !== undefined && (!record.input || typeof record.input !== "object" || Array.isArray(record.input))) throw new DeviceRelayProtocolError("frame_invalid");
     return;
   }
   if (record.type === "browser_takeover_input") {

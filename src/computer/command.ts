@@ -1,7 +1,7 @@
 import { subcommandUsage } from "../agent-help.js";
 import { loadManualEntries, removeManualEntry } from "../runtime/local-mcp.js";
 import { COMPUTER_MCP_NAME, computerLocallyVetoed, setComputerLocalVeto } from "./builtin.js";
-import { addonWarning, desktopAddonState, installDesktopAddon, walkDesktopPermissions } from "../desktop/addon.js";
+import { addonWarning, computerAddonState, installComputerAddon, walkComputerPermissions } from "./addon.js";
 import {
   clearRuntimeChoice, describeOcuRuntime, detectExternalOcu, installOcuShims, saveRuntimeChoice,
   shimSummary, verifyExternalOcu, type ExternalCandidate,
@@ -89,22 +89,20 @@ export async function runComputerCommand(args: string[]): Promise<string> {
   if (action === "runtime") return runRuntimeCommand(args.slice(1));
   if (action === "locked-use") return runLockedUseCommand(args.slice(1));
   if (action === "on") {
-    // Lifting the veto is all that is needed; downloading the pinned runtimes (checksums verified) now only saves the wait on first use.
-    // The computer-use runtime and Frely Desktop Helper (macOS) install together, and their permission prompts are walked once, in order.
-    const addon = await installDesktopAddon();
-    const warning = addonWarning(addon, "ocu");
+    // Lifting the veto is all that is needed; downloading the pinned runtime (checksum verified) now only saves the wait on first use.
+    const addon = await installComputerAddon();
+    const warning = addonWarning(addon);
     await setComputerLocalVeto(false);
     await removeLegacyEntry();
     await pruneManagedOcuVersions().catch(() => []);
     const runtime = await describeOcuRuntime();
     const shims = runtime.installed ? shimSummary(await installOcuShims(runtime.binary)) : "";
-    const walk = await walkDesktopPermissions();
+    const walk = await walkComputerPermissions();
     return [
       "Computer use is allowed on this device. It stays off until you turn it on for this device on the Frely connections page.",
       "While it is on, a connected client can see this screen and operate apps as you, except terminals, password managers, OS security prompts, system settings and Frely itself.",
       addon.ocu === "installed" ? `Installed the computer-use runtime (open-computer-use ${OCU_VERSION}, checksum verified${process.platform === "darwin" ? ", in ~/Applications" : ""}).` : "",
       `Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.appPath ?? runtime.binary}`,
-      addon.helper === "installed" ? "Installed Frely Desktop Helper too, in ~/Applications (desktop takeover stays blocked until you run `frely link desktop on`)." : "",
       warning,
       shims,
       walk.text,
@@ -134,7 +132,7 @@ export async function runComputerCommand(args: string[]): Promise<string> {
   if (action === "status") {
     const enabled = !(await computerLocallyVetoed());
     const runtime = await describeOcuRuntime();
-    const addon = await desktopAddonState();
+    const addon = await computerAddonState();
     const fallback = !runtime.installed && !runtime.optedOut && runtime.source.startsWith("managed") ? await reachableOcuBinary() : null;
     const lockedUse = process.platform === "darwin"
       ? await fetchLockedUseStatus(fallback ?? runtime.binary).catch(() => null) : null;
