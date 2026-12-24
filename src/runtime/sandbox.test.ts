@@ -406,3 +406,40 @@ test("a denied path with spaces is read whole, so every folder of one run is nam
   assert.equal((hint.match(/Call request_permission/gu) ?? []).length, 1);
   assert.doesNotMatch(hint, /resource "path:~\/Library"/u);
 });
+
+test("allowMachLookup is on only while the wrap of the one ego command runs", async () => {
+  let mach: string[] | undefined;
+  const seen = new Map<string, string[] | undefined>();
+  const manager: WrapManager = {
+    updateConfig(config) { mach = config.network?.allowMachLookup; },
+    async wrapWithSandbox(command) { await new Promise((resolve) => setTimeout(resolve, 5)); seen.set(command, mach); return `wrapped:${command}`; },
+  };
+  const base = baseConfig();
+  const services = ["com.citrolabs.ego.lite.ego-browser"];
+  const results = await Promise.all([
+    wrapSerialized(manager, base, () => manager.wrapWithSandbox("plain"), false),
+    wrapSerialized(manager, base, () => manager.wrapWithSandbox("ego"), false, undefined, services),
+    wrapSerialized(manager, base, () => manager.wrapWithSandbox("after"), false),
+  ]);
+  assert.deepEqual(results, ["wrapped:plain", "wrapped:ego", "wrapped:after"]);
+  assert.equal(seen.get("plain"), undefined, "ordinary commands never see the ego Mach service");
+  assert.deepEqual(seen.get("ego"), services);
+  assert.equal(seen.get("after"), undefined, "switched back after the ego wrap");
+  assert.equal(mach, undefined);
+});
+
+test("an ego-browser XPC denial names the owner opt-in instead of only unsandboxed", { skip: process.platform !== "darwin" }, () => {
+  const previous = process.env.FRELY_EGO_BROWSER_SANDBOX;
+  const previousConfig = process.env.XDG_CONFIG_HOME;
+  try {
+    delete process.env.FRELY_EGO_BROWSER_SANDBOX;
+    process.env.XDG_CONFIG_HOME = "/nonexistent-ego-opt-in";
+    const hint = sandboxDenialHint("Connection Invalid error for service com.citrolabs.ego.lite.ego-browser (mach-lookup)", "ego-browser nodejs -e 'await listTaskSpaces()'", 1);
+    assert.match(hint ?? "", /ego-browser-sandbox/u);
+    assert.match(hint ?? "", /full Node access/u);
+    assert.match(hint ?? "", /resource "unsandboxed"/u);
+  } finally {
+    if (previous === undefined) delete process.env.FRELY_EGO_BROWSER_SANDBOX; else process.env.FRELY_EGO_BROWSER_SANDBOX = previous;
+    if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousConfig;
+  }
+});

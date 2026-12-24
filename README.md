@@ -113,7 +113,7 @@ Run this command from your signed-in controller, not inside a Frely remote shell
 
 ## Safety
 
-File tools stay inside the shared workspaces and protect credential and shell start-up files. Commands run as your OS user inside an OS sandbox, and are refused where the computer cannot sandbox them. Clients hold OAuth tokens; the CLI keeps its own key in the system credential store. [Is it safe?](https://cli.frely.cloud/docs/help/is-it-safe/) · [Sandbox and permissions](https://cli.frely.cloud/docs/help/sandbox-and-permissions/) · [Credential storage](docs/credential-storage.md)
+File tools stay inside the shared workspaces and protect credential and shell start-up files. Commands run as your OS user inside an OS sandbox, and are refused where the computer cannot sandbox them. On macOS, the owner can enable sandboxed ego-browser (the ego lite browser CLI) once per device by writing `on` to `~/.config/frely/ego-browser-sandbox`; allowlisted ego-browser calls then run inside the sandbox with only the ego Mach service opened, instead of needing an unsandboxed approval each time. Scripts ego-browser submits run in the browser's Node service with full Node access and operate the logged-in browser session, so only enable it if that is acceptable for every client that can run commands on the device. Clients hold OAuth tokens; the CLI keeps its own key in the system credential store. [Is it safe?](https://cli.frely.cloud/docs/help/is-it-safe/) · [Sandbox and permissions](https://cli.frely.cloud/docs/help/sandbox-and-permissions/) · [Credential storage](docs/credential-storage.md)
 
 ## Documentation
 
