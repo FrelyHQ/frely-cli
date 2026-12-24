@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatLockedUse, lockedUseBlocker, parseLockedUseStatus, runLockedUseCommand } from "./locked-use.js";
+import {
+  applyLeaseProbe, formatLockedUse, leaseFailureIsCurrent, lockedUseBlocker, lockedUseUnavailableMessage,
+  parseLockedUseSessionLog, parseLockedUseStatus, parseScreenLockedSince, prepareLockedUseLease, runLockedUseCommand,
+} from "./locked-use.js";
 
 const raw = JSON.stringify({
   stage: "not-installed", enabled: false, available: false,
@@ -41,4 +44,75 @@ test("status --json reports lockedUse and blocker; non-mac explains", async () =
   assert.equal(payload.lockedUse.stage, "not-installed");
   assert.match(payload.blocker, /screen is locked/);
   assert.match(await runLockedUseCommand(["status"], { ...deps, platform: "linux" as const }), /macOS feature/);
+});
+
+const failedLog = [
+  { event: "preparing", seconds: 300 },
+  { event: "guardianState", phase: "shielding", session: "locked" },
+  { event: "stopping", reason: "stopRequested" },
+  { event: "lockConfirmed", shieldReleased: true },
+].map((row) => JSON.stringify(row)).join("\n");
+const unlockedLog = [
+  { event: "preparing", seconds: 300 },
+  { event: "guardianState", phase: "shielding", session: "locked" },
+  { event: "guardianState", phase: "shielding", session: "unlocked" },
+  { event: "stopping", reason: "idleTimeout" },
+].map((row) => JSON.stringify(row)).join("\n");
+
+test("lease probe distinguishes never-unlocked from unlocked attempts", () => {
+  const ended = Date.parse("2026-12-24T15:56:53.000Z");
+  const failed = parseLockedUseSessionLog(failedLog, ended, ended + 60_000);
+  assert.equal(failed.outcome, "never-unlocked");
+  assert.equal(failed.stopReason, "stopRequested");
+  assert.equal(failed.ageSeconds, 60);
+  assert.equal(parseLockedUseSessionLog(unlockedLog, ended, ended).outcome, "unlocked");
+  assert.equal(parseLockedUseSessionLog("{}", ended, ended).outcome, "incomplete");
+});
+
+test("a current-episode lease failure overrides the static available=true", () => {
+  const status = parseLockedUseStatus(JSON.stringify({
+    stage: "enabled", enabled: true, available: true,
+    session: { state: "locked", userID: 501 }, clientApproved: true,
+    brokerInstalled: true, pluginInstalled: true, blockers: [],
+  }))!;
+  const lockedSince = Date.parse("2026-12-24T15:56:41.000Z");
+  const probe = parseLockedUseSessionLog(failedLog, lockedSince + 12_000, lockedSince + 900_000);
+  const enriched = applyLeaseProbe(status, probe, lockedSince);
+  assert.equal(enriched.available, false);
+  assert.equal(enriched.leaseProbe?.outcome, "never-unlocked");
+  assert.match(lockedUseBlocker(enriched)!, /waits for a manual unlock/);
+  assert.match(formatLockedUse(enriched), /Lease probe: last attempt ended .*outcome=never-unlocked/);
+  assert.match(lockedUseUnavailableMessage(probe), /awaitingManualUnlock/);
+  // A failure from a previous lock episode does not poison a fresh lock.
+  assert.equal(leaseFailureIsCurrent(probe, lockedSince + 3_600_000), false);
+  assert.equal(applyLeaseProbe(status, probe, lockedSince + 3_600_000).available, true);
+  // Unlocked session: probe is reported but availability stands.
+  const unlockedStatus = { ...status, sessionState: "unlocked" };
+  assert.equal(applyLeaseProbe(unlockedStatus, probe, lockedSince).available, true);
+});
+
+test("screen-lock timestamp parses only while locked", () => {
+  const raw = '"IOConsoleUsers" = ({"CGSSessionScreenLockedTime"=1798127801,"CGSSessionScreenIsLocked"=Yes})';
+  assert.equal(parseScreenLockedSince(raw), 1798127801000);
+  assert.equal(parseScreenLockedSince(raw.replace("=Yes", "=No")), null);
+  assert.equal(parseScreenLockedSince(""), null);
+});
+
+test("prepare sleeps the display only on the first attempt of a lock episode", async () => {
+  const lockedSince = Date.parse("2026-12-24T15:56:41.000Z");
+  let sleeps = 0;
+  const deps = (probe: ReturnType<typeof parseLockedUseSessionLog> | null, since: number | null = lockedSince) => ({
+    lockedSince: async () => since,
+    probe: async () => probe,
+    sleepDisplay: async () => { sleeps += 1; },
+    wait: async () => undefined,
+  });
+  assert.equal(await prepareLockedUseLease(deps(null)), true);
+  assert.equal(sleeps, 1);
+  // Broker already parked this episode: sleeping again cannot help.
+  const failed = parseLockedUseSessionLog(failedLog, lockedSince + 12_000, lockedSince + 60_000);
+  assert.equal(await prepareLockedUseLease(deps(failed)), false);
+  // Unlocked: never touch the display.
+  assert.equal(await prepareLockedUseLease(deps(null, null)), false);
+  assert.equal(sleeps, 1);
 });

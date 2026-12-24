@@ -341,3 +341,33 @@ test("a missing-permission error is rewritten and starts doctor once per interva
   assert.doesNotMatch(first.content[0]!.text!, /open-computer-use doctor/);
   assert.equal(doctorRuns, 1);
 });
+
+test("Locked Use unavailable is explained with lease evidence; prepare runs throttled, never for list_apps", async () => {
+  const backend: OcuBackend = {
+    listTools: async () => [],
+    callTool: async (name) => name === "list_apps"
+      ? { content: [{ type: "text", text: "Safari — com.apple.Safari" }] }
+      : { isError: true, content: [{ type: "text", text: "Locked Use is unavailable. Enable and validate it in Open Computer Use settings." }] },
+    close: async () => undefined,
+  };
+  const audit: ComputerAuditEntry[] = [];
+  let prepares = 0;
+  const toolset = new ComputerToolset({
+    backend, isLocallyEnabled: async () => true,
+    audit: async (entry) => { audit.push(entry); },
+    prepareLockedUse: async () => { prepares += 1; },
+    lockedUseProbe: async () => ({
+      lastAttemptEndedAt: "2026-12-24T15:56:53.000Z", outcome: "never-unlocked" as const, ageSeconds: 900, stopReason: "stopRequested",
+    }),
+  });
+  await toolset.call("list_apps", {});
+  assert.equal(prepares, 0);
+  const first = await toolset.call("get_app_state", { app: "Safari" });
+  const second = await toolset.call("get_app_state", { app: "Safari" });
+  assert.equal(prepares, 1);
+  assert.equal(first.isError, true);
+  assert.match(first.content[0]!.text!, /awaitingManualUnlock/);
+  assert.match(first.content[0]!.text!, /2026-12-24T15:56:53/);
+  assert.match(second.content[0]!.text!, /Unlock the Mac once by hand/);
+  assert.deepEqual(audit.map((entry) => entry.reason), [undefined, "locked_use_unavailable", "locked_use_unavailable"]);
+});

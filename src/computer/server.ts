@@ -7,6 +7,7 @@ import { COMPUTER_MCP_NAME, computerLocallyVetoed } from "./builtin.js";
 import { ocuBinaryPath, runOcuDoctor, StdioOcuBackend } from "./ocu.js";
 import { ensureReachableOcuRuntime, reachableOcuBinary } from "./managed-upgrade.js";
 import { ComputerToolset } from "./toolset.js";
+import { prepareLockedUseLease, probeLockedUseLease } from "./locked-use.js";
 
 export { COMPUTER_MCP_NAME };
 
@@ -21,7 +22,9 @@ export function createComputerToolset(): ComputerToolset {
     backend: new StdioOcuBackend(ocuBinaryPath(), ensureReachableOcuRuntime),
     isLocallyEnabled: computerLocallyEnabled,
     enforceReviewedArguments: process.platform === "darwin",
-    ...(process.platform === "darwin" ? {} : { runDoctor: async () => runOcuDoctor(await reachableOcuBinary() ?? undefined) }),
+    ...(process.platform === "darwin"
+      ? { prepareLockedUse: () => prepareLockedUseLease(), lockedUseProbe: () => probeLockedUseLease() }
+      : { runDoctor: async () => runOcuDoctor(await reachableOcuBinary() ?? undefined) }),
   });
 }
 
