@@ -210,7 +210,6 @@
       "workspace",
       "local",
       "computer",
-      "desktop",
       "proxy",
       "tunnel"
     ],
@@ -220,11 +219,6 @@
       "status",
       "runtime",
       "locked-use"
-    ],
-    "link desktop": [
-      "on",
-      "off",
-      "status"
     ],
     "link local": [
       "list",

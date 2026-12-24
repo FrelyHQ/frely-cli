@@ -4,7 +4,7 @@ import { formatApprovalCode } from "./approval-code.js";
 import { applyDataDir, activeDataDir } from "./data-dir.js";
 import { update } from "./update/update.js";
 import { upgradeManagedOcu } from "./computer/managed-upgrade.js";
-import { syncDesktopHelperIfInstalled } from "./desktop/install.js";
+import { cleanupDesktopHelper, runDesktopCommand } from "./desktop-removed.js";
 import { isDefinitiveAuthorizationFailure, requireMcpAuthorization, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, revokeMcpAuthorization, lockLinkOnServer, generateMcpKey, parseMcpDays, MCP_DEFAULT_DAYS } from "./mcp-authorization.js";
 import { ensureDefaultWorkspace } from "./default-workspace.js";
 import { chmod, readFile, realpath, stat, writeFile } from "node:fs/promises";
@@ -33,8 +33,6 @@ import { adoptMcpService, migrateRelayRestartPolicy, SERVICE_AUTH_REQUIRED, inst
 import { createLocalModelsHub } from "./provider/local-models.js";
 import { createPortShareHub } from "./share/port-share.js";
 import { createBrowserTakeoverHub } from "./device/browser-takeover-hub.js";
-import { createDesktopTakeoverHub } from "./device/desktop-takeover-hub.js";
-import { runDesktopCommand } from "./desktop/command.js";
 import { takeoverAvailable } from "./device/ego-takeover-session.js";
 import { shareLocalProvider } from "./provider/share.js";
 import { askTerminal, confirmLanEndpoint, registerLocalOnlyProvider, removeLocalOnlyProvider, setProviderKey, type RegisterIo } from "./provider/register.js";
@@ -212,7 +210,7 @@ async function main(): Promise<void> {
   if (command === "self") {
     if (args[1] === "sync-computer-runtime" && args.length === 2) {
       const outcome = await upgradeManagedOcu().catch(() => "skipped");
-      await syncDesktopHelperIfInstalled().catch(() => "failed");
+      await cleanupDesktopHelper().catch(() => undefined);
       stdout.write(outcome + "\n");
       return;
     }
@@ -1427,7 +1425,7 @@ async function main(): Promise<void> {
     // Covers managed services updated by an older CLI and the Windows pending-swap path.
     if (serviceConfigHome) {
       void upgradeManagedOcu({ oncePerCli: VERSION, signal: controller.signal }).catch(() => undefined);
-      void syncDesktopHelperIfInstalled().catch(() => undefined);
+      void cleanupDesktopHelper().catch(() => undefined);
     }
     // Device-local MCP servers are only served with device MCP, never for a provider-only relay.
     // The Frely App is paused: its headless Pi Node is NOT launched by default
@@ -1480,7 +1478,7 @@ async function main(): Promise<void> {
           resumable: true,
           // Which process this is: when two processes share one device key the relay logs both (pid, version, hashed program path).
           instance: { pid: process.pid, version: VERSION, entry: createHash("sha256").update(IS_STANDALONE ? process.execPath : process.argv[1] ?? "").digest("hex").slice(0, 16) },
-          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 3, deviceAdmin: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}), ...(process.platform === "darwin" ? { desktopTakeover: 1 } : {}) }))),
+          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 3, deviceAdmin: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}) }))),
           ...(localMcp ? { localMcp: localMcp.capabilities() } : {}),
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
@@ -1500,7 +1498,7 @@ async function main(): Promise<void> {
         }
         return report;
       };
-      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(localSkill ? { localSkill } : {}), ...(providerOnly ? {} : { localModels, portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}), ...(process.platform === "darwin" ? { desktopTakeover: createDesktopTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
+      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(localSkill ? { localSkill } : {}), ...(providerOnly ? {} : { localModels, portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
@@ -1600,7 +1598,7 @@ async function main(): Promise<void> {
   if (command === "mcp" && args[1] === "service" && args[2] === "adopt") {
     // Official standalone installers invoke this command in the new executable.
     await upgradeManagedOcu({ oncePerCli: VERSION }).catch(() => undefined);
-    await syncDesktopHelperIfInstalled().catch(() => undefined);
+    await cleanupDesktopHelper().catch(() => undefined);
     stdout.write(`${await adoptMcpService()}\n`);
     return;
   }

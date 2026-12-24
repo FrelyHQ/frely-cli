@@ -10,7 +10,6 @@ import {
 } from "./applications.js";
 import { describeOcuRuntime, detectExternalOcu, installOcuShims, removeOcuShims } from "./external.js";
 import { applicationsOcuBinaryPath, managedOcuBinaryPath, OCU_BINARY_SHA256 } from "./ocu.js";
-import { installDesktopHelper, syncDesktopHelperIfInstalled } from "../desktop/install.js";
 
 async function setup(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "frely-applications-"));
@@ -139,33 +138,6 @@ test("the pinned cache binary hash is what makes a receipt-less bundle adoptable
   assert.match(OCU_BINARY_SHA256["1.1.7"]!["darwin-arm64"]!, /^[0-9a-f]{64}$/u);
   assert.equal(createHash("sha256").update("x").digest("hex").length, 64);
   assert.ok(managedOcuBinaryPath("1.1.7", "darwin", "/cache/bin").includes(join("1.1.7", "Open Computer Use.app")));
-});
-
-const onMac = { skip: process.platform !== "darwin" };
-test("Desktop Helper publishes into ~/Applications, syncs only if installed, and respects opt-out", onMac, async (t) => {
-  const { root, home } = await setup(t);
-  const helperRoot = join(root, "helper");
-  const zip = new Uint8Array([1, 2, 3]);
-  const digest = createHash("sha256").update(zip).digest("hex");
-  const run = async (command: string, args: string[]) => {
-    if (command === "ditto") {
-      const bin = join(args[3]!, "Frely Desktop Helper.app", "Contents", "MacOS");
-      await mkdir(bin, { recursive: true });
-      await writeFile(join(bin, "frely-desktop-helper"), "bin");
-    }
-    if (command.endsWith("openssl") && args[0] === "req") await writeFile(args[args.indexOf("-out") + 1]!, "cert");
-    return { stdout: "" };
-  };
-  const deps = { root: helperRoot, home, download: async () => zip, sha256: digest, run };
-  assert.equal(await syncDesktopHelperIfInstalled(deps), "skipped");
-  const installed = await installDesktopHelper({ ...deps, explicit: true });
-  assert.equal(installed.path, join(home, "Applications", "Frely Desktop Helper.app"));
-  assert.equal((await lstat(installed.path)).isSymbolicLink(), false);
-  assert.equal(await syncDesktopHelperIfInstalled(deps), "current");
-  await rm(installed.path, { recursive: true });
-  assert.equal(await syncDesktopHelperIfInstalled(deps), "opted-out");
-  await assert.rejects(lstat(installed.path));
-  assert.equal((await installDesktopHelper({ ...deps, explicit: true })).installed, true);
 });
 
 test("cli upgrade sync migrates the symlink, refreshes shims, and respects a later opt-out", async (t) => {

@@ -28,7 +28,6 @@ function fixture() {
     probeCredentialStore: async () => { calls.storage++; },
     whoami: async () => { calls.session++; return { id: binding.userId, email: "user@example.com" }; },
     requireMcpAuthorization: async () => { calls.mcp++; return { ...metadata, mcpUrl: metadata.mcpResource, sign: () => "unused" }; },
-    desktopState: async () => ({ supported: true, installed: true, enabled: true, screenCapture: true, accessibility: true }),
   };
   return { binding, metadata, connection, calls, dependencies };
 }
@@ -40,8 +39,8 @@ test("doctor summary is concise and performs no account, keyring or write probes
   assert.equal(report.details, undefined);
   assert.match(report.summary.connection, /recent heartbeat/);
   const output = formatDoctor(report);
-  // The desktop takeover line shows only on macOS.
-  assert.equal(output.trim().split("\n").length, process.platform === "darwin" ? 9 : 8);
+  assert.equal(output.trim().split("\n").length, 8);
+  assert.doesNotMatch(output, /Desktop takeover|Desktop Helper/u);
   assert.doesNotMatch(output, /\/test\/config|\/test\/workspace|mca_/);
   assert.match(output, /frely doctor -v/);
 });
@@ -223,26 +222,11 @@ test("doctor also nudges a disconnected standby service (null state, no MCP leas
   assert.match(report.summary.connection, /Disconnected/);
 });
 
-test("a Mac without Frely Desktop Helper gets a yellow warning, never a failure", { skip: process.platform !== "darwin" }, async () => {
+test("doctor never reports the removed desktop takeover or Desktop Helper", async () => {
   const f = fixture();
-  f.dependencies.desktopState = async () => ({ supported: true, installed: false, enabled: false });
   const report = await doctor({}, f.dependencies);
-  assert.equal(report.ok, true);
-  assert.equal(report.checks.find((check) => check.name === "desktop_takeover")?.status, "warn");
-  const plain = formatDoctor(report, false);
-  assert.match(plain, /^Desktop takeover: Not set up .*frely link desktop on\)$/mu);
-  assert.doesNotMatch(plain, /\u001b/u);
-  assert.match(formatDoctor(report, true), /\u001b\[33mDesktop takeover: Not set up[^\n]*\u001b\[39m/u);
-  f.dependencies.desktopState = async () => ({ supported: true, installed: true, enabled: true, screenCapture: true, accessibility: false });
-  assert.match(formatDoctor(await doctor({}, f.dependencies), false), /Needs permission: 1 of 2 on \(Screen Recording on, Accessibility off; run frely link desktop on\)/u);
-});
-
-test("a ready Mac shows both permissions on in the summary and passes the verbose check", { skip: process.platform !== "darwin" }, async () => {
-  const f = fixture();
-  const summary = formatDoctor(await doctor({}, f.dependencies), true);
-  assert.match(summary, /^Desktop takeover: Ready \(Screen Recording on, Accessibility on\)$/mu);
-  assert.doesNotMatch(summary, /\u001b\[33mDesktop takeover/u);
+  assert.equal(report.checks.find((check) => check.name === "desktop_takeover"), undefined);
+  assert.doesNotMatch(formatDoctor(report, false), /Desktop takeover|Desktop Helper|link desktop/u);
   const verbose = await doctor({ verbose: true }, f.dependencies);
-  assert.equal(verbose.checks.find((check) => check.name === "desktop_takeover")?.status, "pass");
-  assert.match(formatDoctor(verbose, false), /PASS desktop_takeover: Ready \(Screen Recording on, Accessibility on\)/u);
+  assert.doesNotMatch(formatDoctor(verbose, false), /desktop_takeover/u);
 });

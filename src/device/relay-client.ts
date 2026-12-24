@@ -30,7 +30,6 @@ import {
   DEVICE_RELAY_TAKEOVER_MAX_LEASE_MS,
   decodeDeviceRelayEnvelope,
   encodeDeviceRelayEnvelope,
-  isDesktopVideoFrame,
   isTakeoverJpeg,
   type DeviceRelayEnvelope,
   type DeviceRelayRequest,
@@ -46,7 +45,6 @@ import { OWNER_HTTP_PREVIEW_CAPABILITY, createOwnerPreviewDaemon, ownerPreviewSi
 import { loadOrCreateDeviceIdentity } from "./identity.js";
 import type { PortShareHub } from "../share/port-share.js";
 import type { BrowserTakeoverHub } from "./browser-takeover-hub.js";
-import { DESKTOP_TAKEOVER_MAX_LEASE_MS, type DesktopTakeoverHub } from "./desktop-takeover-hub.js";
 import type { RelaySession } from "../runtime/relay-session.js";
 import { openLocalProviderRequest, readLocalProviderBody } from "../provider/local.js";
 import { relayReachable, startStuckWatchdog } from "./stuck-watchdog.js";
@@ -89,8 +87,6 @@ export interface RelayServeOptions {
   portShare?: PortShareHub;
   /** The relay-made `browser_takeover` tool and its frames. Default off. */
   browserTakeover?: BrowserTakeoverHub;
-  /** The relay-made `desktop_takeover` tool and its video. Default off. */
-  desktopTakeover?: DesktopTakeoverHub;
 }
 
 interface InflightRequest {
@@ -369,7 +365,6 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
                 ...(options.localModels ? { localModels: options.localModels } : {}),
                 ...(options.portShare ? { portShare: options.portShare } : {}),
                 ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
-                ...(options.desktopTakeover ? { desktopTakeover: options.desktopTakeover } : {}),
                 deviceAdmin,
                 ...(activeUpgrader ? { requestUpgrade: () => startSelfUpgrade(activeUpgrader!) } : {}),
               });
@@ -447,7 +442,6 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
             ...(handshakeTimeoutFor(transports, selectedKey) !== undefined ? { handshakeTimeoutMs: handshakeTimeoutFor(transports, selectedKey)! } : {}),
             switch: entrySwitch,
             ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
-            ...(options.desktopTakeover ? { desktopTakeover: options.desktopTakeover } : {}),
             onMigrateFailed: (key) => { pendingKey = undefined; entryTracker.markDown(key); diagnostic(log, `relay.entry_move_failed.${key}`); recovery?.start(); },
           },
         );
@@ -603,7 +597,6 @@ export function nextReconnectDelay(
 export interface ServeEntry {
   ownerPreview?: (connectionSignal: AbortSignal) => ReturnType<typeof createOwnerPreviewDaemon>;
   browserTakeover?: BrowserTakeoverHub;
-  desktopTakeover?: DesktopTakeoverHub;
   /** The {@link transportKey} of the address this connection opened. */
   key?: string;
   /** Where to open the TCP connection (an edge that forwards to the relay); TLS still names the URL's host. */
@@ -723,7 +716,6 @@ export async function serveConnection(
           ...(entry?.switch ? { switch: entry.switch } : {}),
           ...(entry?.ownerPreview ? { ownerPreview:entry.ownerPreview } : {}),
           ...(entry?.browserTakeover ? { browserTakeover: entry.browserTakeover } : {}),
-          ...(entry?.desktopTakeover ? { desktopTakeover: entry.desktopTakeover } : {}),
           ...(entry?.onMigrateFailed ? { onMigrateFailed: entry.onMigrateFailed } : {}),
         });
       })();
@@ -818,19 +810,6 @@ export async function serveConnection(
         return true;
       } catch { return false; } // No logs, retry or queue for screenshots.
     };
-    // Desktop video: same rules as browser frames, and a frame is skipped while the socket is still sending earlier data.
-    const publishDesktop = (tab: { id: string; expiresAt: number; signal: AbortSignal; isCurrent: () => boolean }, frame: Uint8Array): boolean => {
-      if (!lease || !active || finished || signal.aborted || takeoverConnection.signal.aborted || tab.signal.aborted || carry.socket !== socket ||
-          socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 || !isDesktopVideoFrame(frame)) return false;
-      const now = Date.now();
-      if (!Number.isFinite(tab.expiresAt) || tab.expiresAt <= now || tab.expiresAt - now > DESKTOP_TAKEOVER_MAX_LEASE_MS) return false;
-      try {
-        lease.assert();
-        if (!tab.isCurrent() || tab.signal.aborted) return false;
-        socket.send(encodeDeviceRelayEnvelope({ protocol: DEVICE_RELAY_PROTOCOL, type: "desktop_takeover_frame", id: tab.id, data: Buffer.from(frame).toString("base64url") }));
-        return true;
-      } catch { return false; }
-    };
     const opened = () => {
       active = true;
       carry.socket = socket;
@@ -849,11 +828,6 @@ export async function serveConnection(
           try { socket.send(encodeDeviceRelayEnvelope({ protocol: DEVICE_RELAY_PROTOCOL, type: "browser_takeover_end", id })); } catch { /* the relay also ends it at expiry */ }
         };
         try { entry?.browserTakeover?.attach({ publish: publishTakeover, end: endTakeover, connection: takeoverConnection.signal }); } catch { /* An optional hub cannot interrupt the device connection. */ }
-        const endDesktop = (id: string) => {
-          if (finished || takeoverConnection.signal.aborted || carry.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
-          try { socket.send(encodeDeviceRelayEnvelope({ protocol: DEVICE_RELAY_PROTOCOL, type: "desktop_takeover_end", id })); } catch { /* the relay also ends it at expiry */ }
-        };
-        try { entry?.desktopTakeover?.attach({ publish: publishDesktop, end: endDesktop, connection: takeoverConnection.signal }); } catch { /* An optional hub cannot interrupt the device connection. */ }
       }
     };
     socket.once("open", () => {
@@ -882,7 +856,7 @@ export async function serveConnection(
       // WebSocket peers may deliver the same JSON envelope as either a text
       // or a binary frame. `rawDataBuffer` normalizes both forms before the
       // protocol validator parses the JSON.
-      void handleFrame(rawDataBuffer(data), socket, carry, session, lease, log, maintenance, capabilities, migrate, active && !takeoverConnection.signal.aborted ? entry?.browserTakeover : undefined, active && !takeoverConnection.signal.aborted ? entry?.desktopTakeover : undefined, active && !takeoverConnection.signal.aborted ? ownerPreview : undefined,previewInflight).catch((error) => { diagnostic(log, "relay.frame_failed", {}, error); finish(error); });
+      void handleFrame(rawDataBuffer(data), socket, carry, session, lease, log, maintenance, capabilities, migrate, active && !takeoverConnection.signal.aborted ? entry?.browserTakeover : undefined, active && !takeoverConnection.signal.aborted ? ownerPreview : undefined,previewInflight).catch((error) => { diagnostic(log, "relay.frame_failed", {}, error); finish(error); });
     });
   });
 }
@@ -898,7 +872,6 @@ async function handleFrame(
   capabilitiesSource?: () => Record<string, unknown> | Promise<Record<string, unknown>> | undefined,
   onMigrate?: () => void,
   takeover?: BrowserTakeoverHub,
-  desktop?: DesktopTakeoverHub,
   preview?: ReturnType<typeof createOwnerPreviewDaemon>,
   previewInflight = new Set<string>(),
 ): Promise<void> {
@@ -919,9 +892,9 @@ async function handleFrame(
   if (envelope.type === "browser_takeover_input") { takeover?.receive({ type: "input", id: envelope.id, input: envelope.input }); return; }
   if (envelope.type === "browser_takeover_stop") { takeover?.receive({ type: "stop", id: envelope.id }); return; }
   if (envelope.type === "browser_takeover_end" || envelope.type === "browser_takeover_frame") return;
-  if (envelope.type === "desktop_takeover_input") { desktop?.receive({ type: "input", id: envelope.id, input: envelope.input }); return; }
-  if (envelope.type === "desktop_takeover_stop") { desktop?.receive({ type: "stop", id: envelope.id }); return; }
-  if (envelope.type === "desktop_takeover_end" || envelope.type === "desktop_takeover_frame") return;
+  // Desktop takeover was removed: an older relay may still send its frames; ignore them, never disconnect over them.
+  if (envelope.type === "desktop_takeover_input" || envelope.type === "desktop_takeover_stop" ||
+      envelope.type === "desktop_takeover_end" || envelope.type === "desktop_takeover_frame") return;
   if (envelope.type === "mcp_disabled") {
     if (lease?.authorizationId === envelope.id) { lease.close(); await session?.close(); }
     return;

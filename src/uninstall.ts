@@ -24,7 +24,7 @@ import { inspectInstallation, type Installation } from "./update/installation.js
 import { inspectManagedApp, removeManagedApp } from "./computer/applications.js";
 import { removeOcuShims } from "./computer/external.js";
 import { ocuManagedAppSpec } from "./computer/ocu.js";
-import { desktopHelperManagedAppSpec } from "./desktop/install.js";
+import { desktopHelperManagedAppSpec, desktopHelperRoot } from "./desktop-removed.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -182,7 +182,7 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
   // Managed ~/Applications apps and terminal shims (macOS): only bundles Frely installed
   // (receipt or cache symlink) are removed; a user's own copy at the same path stays.
   if (deps.platform === "darwin") {
-    const helperRoot = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frely", "desktop-helper");
+    const helperRoot = desktopHelperRoot(env, home);
     const specs = [
       ocuManagedAppSpec({ binRoot: join(configDir, "computer", "bin"), receiptPath: join(configDir, "computer", "applications-ocu.json"), verifySignature: false }),
       desktopHelperManagedAppSpec(helperRoot),
@@ -199,14 +199,14 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     }
     if (appPaths.length > 0 || shimPaths.length > 0) {
       steps.push({ id: "remove-applications", group: "data",
-        label: "Remove the Frely-managed ~/Applications apps (Open Computer Use, Frely Desktop Helper) and ocu terminal shims",
+        label: "Remove the Frely-managed ~/Applications apps (Open Computer Use, and the removed Frely Desktop Helper if present) and ocu terminal shims",
         paths: [...appPaths, ...shimPaths],
         run: async () => {
           for (const spec of specs) await removeManagedApp(spec, { home });
           await removeOcuShims({ home });
         } });
     }
-    if (await exists(helperRoot)) notes.push("Frely Desktop Helper's signing keychain and cache under ~/.local/share/frely/desktop-helper are removed with the data below.");
+    if (await exists(helperRoot)) notes.push("The removed Frely Desktop Helper's signing keychain and cache under ~/.local/share/frely/desktop-helper are removed with the data below.");
   }
 
   // C/D. Local data, credentials, state and cache.
@@ -220,7 +220,7 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
   for (const path of [configDir, stateDir, cacheDir, ...(legacySkills.startsWith(configDir + "/") || legacySkills.startsWith(configDir + "\\") ? [] : [legacySkills])]) if (await exists(path)) dataPaths.push(path);
   // The run work area (buyer session copies, task worktrees) holds nothing worth keeping once Frely is gone.
   if (await exists(workRoot())) dataPaths.push(workRoot());
-  const helperDataRoot = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frely", "desktop-helper");
+  const helperDataRoot = desktopHelperRoot(env, home);
   if (await exists(helperDataRoot)) dataPaths.push(helperDataRoot);
   if (dataPaths.length > 0) {
     const vaultRoot = resolve(join(configDir, "system-credentials-v1"));
@@ -246,7 +246,7 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     const path = join(home, profile);
     if ((await readFile(path, "utf8").catch(() => "")).includes(PROFILE_MARKER)) notes.push(`${path} still has the "${PROFILE_MARKER}" PATH lines added by install.sh; they are harmless, remove them by hand if you want.`);
   }
-  if (deps.platform === "darwin") notes.push("macOS permission entries (TCC) for Open Computer Use and Frely Desktop Helper cannot be deleted by Frely; they may still list under Accessibility / Screen Recording in System Settings — remove them there if you enabled computer use or desktop takeover.");
+  if (deps.platform === "darwin") notes.push("macOS permission entries (TCC) for Open Computer Use and the removed Frely Desktop Helper cannot be deleted by Frely; they may still list under Accessibility / Screen Recording in System Settings — remove them there if you enabled computer use or used desktop takeover.");
   notes.push("The Device MCP URL you added to MCP clients (Claude, ChatGPT, ...) stops working for this device; delete that connection in the client.");
   notes.push("Marketplace items installed with `frely item install` are not removed.");
   return { steps, keeps, notes };
