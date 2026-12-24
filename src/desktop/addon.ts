@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
+import { access, lstat } from "node:fs/promises";
 import { join } from "node:path";
+import { describeOcuRuntime } from "../computer/external.js";
 import { OCU_VERSION, ocuBinaryPath, runOcuDoctor } from "../computer/ocu.js";
+import { readRuntimeChoiceSync } from "../computer/state.js";
 import { installOcuRuntime } from "../computer/runtime.js";
 import { DesktopHelper, desktopHelperPath, type DesktopReady } from "../device/desktop-helper.js";
 import { DESKTOP_HELPER_VERSION, installDesktopHelper } from "./install.js";
@@ -34,8 +36,12 @@ export interface AddonDeps {
   pollMs?: number;
 }
 
+/** True only for the real ~/Applications bundle; a pre-P1 symlink does not count as installed. */
 export async function helperInstalled(): Promise<boolean> {
-  return exists(join(desktopHelperPath(), "Contents", "MacOS", "frely-desktop-helper"));
+  const app = desktopHelperPath();
+  const entry = await lstat(app).catch(() => null);
+  return Boolean(entry?.isDirectory() && !entry.isSymbolicLink()) &&
+    exists(join(app, "Contents", "MacOS", "frely-desktop-helper"));
 }
 
 /** Starts the helper briefly to ask macOS whether it may record the screen and post input. */
@@ -57,14 +63,23 @@ const message = (error: unknown): string => error instanceof Error ? error.messa
 export async function installDesktopAddon(deps: AddonDeps = {}): Promise<AddonInstallResult> {
   const platform = deps.platform ?? process.platform;
   const result: AddonInstallResult = { ocu: "present", helper: platform === "darwin" ? "present" : "unsupported", errors: {} };
-  const ocuPresent = deps.ocuPresent ?? (() => exists(ocuBinaryPath()));
-  if (!(await ocuPresent())) {
-    try { await (deps.installOcu ?? installOcuRuntime)(); result.ocu = "installed"; }
-    catch (error) { result.ocu = "failed"; result.errors.ocu = message(error); }
+  // Explicit `link ... on`: always run the managed install so a cache symlink migrates to the real
+  // ~/Applications bundle and a deleted bundle (opt-out) is reinstalled only by this command.
+  // An external/override runtime is the owner's choice and is never replaced.
+  const managed = !process.env.FRELY_COMPUTER_BIN && readRuntimeChoiceSync().source !== "external";
+  const ocuPresent = deps.ocuPresent ?? (async () => managed && platform === "darwin"
+    ? (await describeOcuRuntime()).installed
+    : exists(ocuBinaryPath()));
+  const wasPresent = await ocuPresent();
+  if (!wasPresent || (managed && !deps.installOcu)) {
+    try {
+      await (deps.installOcu ?? (() => installOcuRuntime({ explicit: true })))();
+      result.ocu = wasPresent ? "present" : "installed";
+    } catch (error) { result.ocu = "failed"; result.errors.ocu = message(error); }
   }
   if (platform === "darwin") {
     try {
-      const installed = await (deps.installHelper ?? installDesktopHelper)();
+      const installed = await (deps.installHelper ?? (() => installDesktopHelper({ explicit: true })))();
       result.helper = installed.installed ? "installed" : "present";
     } catch (error) { result.helper = "failed"; result.errors.helper = message(error); }
   }
@@ -115,7 +130,10 @@ export interface AddonState { ocuInstalled: boolean; ocuVersion: string; helperI
 export async function desktopAddonState(deps: Pick<AddonDeps, "platform" | "ocuPresent" | "helperPresent"> = {}): Promise<AddonState> {
   const supported = (deps.platform ?? process.platform) === "darwin";
   return {
-    ocuInstalled: await (deps.ocuPresent ?? (() => exists(ocuBinaryPath())))(),
+    ocuInstalled: await (deps.ocuPresent ?? (async () => (deps.platform ?? process.platform) === "darwin" &&
+      !process.env.FRELY_COMPUTER_BIN && readRuntimeChoiceSync().source !== "external"
+      ? (await describeOcuRuntime()).installed
+      : exists(ocuBinaryPath())))(),
     ocuVersion: OCU_VERSION,
     helperInstalled: supported && await (deps.helperPresent ?? helperInstalled)(),
     helperVersion: DESKTOP_HELPER_VERSION,

@@ -1,9 +1,10 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { access, chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { managedOcuBinaryPath, OCU_MAC_BUNDLE_ID, OCU_MAC_TEAM_ID, OCU_VERSION, pinnedOcuVersion } from "./ocu.js";
+import { inspectManagedApp } from "./applications.js";
+import { applicationsOcuAppPath, applicationsOcuBinaryPath, managedOcuBinaryPath, OCU_APP_NAME, OCU_MAC_BUNDLE_ID, OCU_MAC_TEAM_ID, OCU_VERSION, ocuManagedAppSpec, pinnedOcuVersion } from "./ocu.js";
 import { computerDir, readRuntimeChoiceSync, runtimeChoicePath, type OcuRuntimeChoice } from "./state.js";
 
 const execFile = promisify(execFileCallback);
@@ -15,6 +16,9 @@ export interface VerifiedExternal { binary: string; appPath?: string; version: s
 export interface ExternalDeps {
   platform?: NodeJS.Platform;
   home?: string;
+  /** Receipt/bin-root overrides so detection can tell Frely's ~/Applications app from a user copy (tests). */
+  receiptPath?: string;
+  binRoot?: string;
   pathEnv?: string;
   /** Runs a verification helper (codesign/plutil/binary --version); returns stdout+stderr. */
   run?: (command: string, args: string[]) => Promise<string>;
@@ -60,9 +64,15 @@ export async function detectExternalOcu(deps: ExternalDeps = {}): Promise<Extern
     found.set(real, { binary: real, origin, ...(appPath ? { appPath } : {}) });
   };
   if (platform === "darwin") {
-    for (const app of ["/Applications/Open Computer Use.app", join(home, "Applications", "Open Computer Use.app")]) {
-      await consider(appBinary(app), "applications", app);
-    }
+    await consider(appBinary("/Applications/Open Computer Use.app"), "applications", "/Applications/Open Computer Use.app");
+    // ~/Applications holds Frely's own managed app after P1; only a bundle Frely did not install
+    // (conflict: no receipt, not the pinned build, not a cache symlink) is a user copy to opt into.
+    const userApp = join(home, "Applications", OCU_APP_NAME);
+    const managed = await inspectManagedApp(ocuManagedAppSpec({
+      ...(deps.receiptPath ? { receiptPath: deps.receiptPath } : {}),
+      ...(deps.binRoot ? { binRoot: deps.binRoot } : {}),
+    }), { home }).catch(() => null);
+    if (!managed || managed.kind === "conflict") await consider(appBinary(userApp), "applications", userApp);
   }
   const names = platform === "win32" ? ["open-computer-use.exe", "ocu.exe"] : ["open-computer-use", "ocu"];
   const pathEnv = deps.pathEnv ?? process.env.PATH ?? "";
@@ -118,15 +128,21 @@ export async function clearRuntimeChoice(path: string = runtimeChoicePath()): Pr
 }
 
 export interface RuntimeDescription {
-  source: "managed" | "external" | "override";
+  /** managed-applications: the real ~/Applications bundle (macOS); managed: the pinned cache copy. */
+  source: "managed" | "managed-applications" | "external" | "override";
   version: string;
   binary: string;
   appPath?: string;
   installed: boolean;
+  /** The owner deleted Frely's ~/Applications app; only the recovery command reinstalls it. */
+  optedOut?: boolean;
+  /** A bundle Frely did not install occupies the ~/Applications path and is left untouched. */
+  conflict?: boolean;
+  recovery?: string;
 }
 
 /** What doctor/status show: which runtime Frely will run, its version and exact path. */
-export async function describeOcuRuntime(): Promise<RuntimeDescription> {
+export async function describeOcuRuntime(deps: ExternalDeps = {}): Promise<RuntimeDescription> {
   const override = process.env.FRELY_COMPUTER_BIN;
   if (override) return { source: "override", version: "unknown", binary: override, installed: await exists(override) };
   const choice = readRuntimeChoiceSync();
@@ -134,9 +150,22 @@ export async function describeOcuRuntime(): Promise<RuntimeDescription> {
     return { source: "external", version: choice.version ?? "unknown", binary: choice.binary,
       ...(choice.appPath ? { appPath: choice.appPath } : {}), installed: await exists(choice.binary) };
   }
-  const binary = managedOcuBinaryPath();
-  const appPath = process.platform === "darwin" ? dirname(dirname(dirname(binary))) : undefined;
-  return { source: "managed", version: OCU_VERSION, binary, ...(appPath ? { appPath } : {}), installed: await exists(binary) };
+  if ((deps.platform ?? process.platform) === "darwin") {
+    const home = deps.home ?? homedir();
+    const state = await inspectManagedApp(ocuManagedAppSpec({
+      ...(deps.receiptPath ? { receiptPath: deps.receiptPath } : {}),
+      ...(deps.binRoot ? { binRoot: deps.binRoot } : {}),
+    }), { home });
+    return {
+      source: "managed-applications", version: OCU_VERSION,
+      binary: applicationsOcuBinaryPath(home), appPath: applicationsOcuAppPath(home),
+      installed: state.kind === "installed",
+      ...(state.kind === "opted-out" ? { optedOut: true, recovery: "frely link computer on" } : {}),
+      ...(state.kind === "conflict" ? { conflict: true, recovery: "frely link computer runtime use external" } : {}),
+    };
+  }
+  const binary = managedOcuBinaryPath(OCU_VERSION, deps.platform, deps.binRoot);
+  return { source: "managed", version: OCU_VERSION, binary, installed: await exists(binary) };
 }
 
 const SHIM_MARKER = "# frely-managed-shim: open-computer-use";
@@ -177,4 +206,28 @@ export function shimSummary(results: ShimResult[]): string {
   for (const r of skipped) lines.push(`Left ${r.path} untouched: it already exists and was not written by Frely.`);
   for (const r of results.filter(r => r.action === "skipped-invalid")) lines.push(`Did not point ${r.path} at a temporary binary; the shim only targets the installed runtime.`);
   return lines.join("\n");
+}
+
+
+/** Uninstall: removes only shims Frely wrote (marker), never a user's own ocu command. */
+export async function removeOcuShims(deps: { home?: string } = {}): Promise<string[]> {
+  const dir = join(deps.home ?? homedir(), ".local", "bin");
+  const removed: string[] = [];
+  for (const name of ["ocu", "open-computer-use"]) {
+    const path = join(dir, name);
+    const current = await readFile(path, "utf8").catch(() => null);
+    if (current === null || !current.includes(SHIM_MARKER)) continue;
+    await rm(path, { force: true });
+    if (!await lstat(path).catch(() => null)) removed.push(path);
+  }
+  return removed;
+}
+
+/** After an automatic upgrade, point existing Frely shims at the new binary; never creates new ones. */
+export async function refreshOcuShims(binary: string, deps: { home?: string; platform?: NodeJS.Platform; allowTempTarget?: boolean } = {}): Promise<ShimResult[]> {
+  const dir = join(deps.home ?? homedir(), ".local", "bin");
+  const present = await Promise.all(["ocu", "open-computer-use"].map(async (name) =>
+    (await readFile(join(dir, name), "utf8").catch(() => "")).includes(SHIM_MARKER)));
+  if (!present.some(Boolean)) return [];
+  return installOcuShims(binary, deps);
 }

@@ -57,3 +57,6 @@ export function readRuntimeChoiceSync(path: string = runtimeChoicePath()): OcuRu
   } catch { /* missing or unreadable choice means the managed runtime */ }
   return { source: "managed" };
 }
+
+/** Receipt proving Frely installed ~/Applications/Open Computer Use.app (see applications.ts). */
+export const ocuApplicationsReceiptPath = (): string => join(computerDir(), "applications-ocu.json");

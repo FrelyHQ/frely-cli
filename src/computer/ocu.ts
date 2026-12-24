@@ -1,10 +1,13 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { access } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { promisify } from "node:util";
-import { computerDir, readRuntimeChoiceSync } from "./state.js";
+import { applicationsDir, type ManagedAppSpec } from "./applications.js";
+import { computerDir, ocuApplicationsReceiptPath, readRuntimeChoiceSync } from "./state.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -59,10 +62,60 @@ export interface OcuBackend {
   close(): Promise<void>;
 }
 
+export const OCU_APP_NAME = "Open Computer Use.app";
+export const OCU_BINARY_RELATIVE = join("Contents", "MacOS", "OpenComputerUse");
+
+/** The checksum-pinned cache copy: verified source and rollback, kept under Frely's config directory. */
 export function managedOcuBinaryPath(version = OCU_VERSION, platform = process.platform, binRoot = join(computerDir(), "bin")): string {
   const dir = join(binRoot, version);
-  if (platform === "darwin") return join(dir, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse");
+  if (platform === "darwin") return join(dir, OCU_APP_NAME, OCU_BINARY_RELATIVE);
   return join(dir, platform === "win32" ? "open-computer-use.exe" : "open-computer-use");
+}
+export function managedOcuAppPath(version = OCU_VERSION, binRoot = join(computerDir(), "bin")): string {
+  return join(binRoot, version, OCU_APP_NAME);
+}
+/** The real bundle Frely runs on macOS: ~/Applications, where the owner can see and delete it. */
+export function applicationsOcuAppPath(home: string = homedir()): string {
+  return join(applicationsDir(home), OCU_APP_NAME);
+}
+export function applicationsOcuBinaryPath(home: string = homedir()): string {
+  return join(applicationsOcuAppPath(home), OCU_BINARY_RELATIVE);
+}
+
+async function ocuBinaryHashMatches(appPath: string, version: string, arch: string): Promise<boolean> {
+  const expected = OCU_BINARY_SHA256[version]?.[`darwin-${arch}`];
+  if (!expected) return false;
+  const bytes = await readFile(join(appPath, OCU_BINARY_RELATIVE)).catch(() => null);
+  return Boolean(bytes && createHash("sha256").update(bytes).digest("hex") === expected);
+}
+
+/** How the pinned cache bundle is published into ~/Applications (see applications.ts). */
+export function ocuManagedAppSpec(options: { version?: string; binRoot?: string; cacheAppPath?: string; receiptPath?: string; arch?: string; verifySignature?: boolean; binarySha256?: string } = {}): ManagedAppSpec {
+  const version = options.version ?? OCU_VERSION;
+  const arch = options.arch ?? process.arch;
+  const hashMatches = (appPath: string) => options.binarySha256
+    ? readFile(join(appPath, OCU_BINARY_RELATIVE)).then((bytes) => createHash("sha256").update(bytes).digest("hex") === options.binarySha256, () => false)
+    : ocuBinaryHashMatches(appPath, version, arch);
+  return {
+    label: "Open Computer Use",
+    appName: OCU_APP_NAME,
+    binaryRelative: OCU_BINARY_RELATIVE,
+    version,
+    cacheAppPath: options.cacheAppPath ?? managedOcuAppPath(version, options.binRoot),
+    receiptPath: options.receiptPath ?? ocuApplicationsReceiptPath(),
+    recoveryCommand: "frely link computer on",
+    adoptable: hashMatches,
+    verifyInstalled: hashMatches,
+    verifyStaged: async (appPath) => {
+      if (!await hashMatches(appPath)) {
+        throw new Error("The staged Open Computer Use bundle does not match the pinned checksum; the installed copy was left in place.");
+      }
+      if (options.verifySignature ?? process.platform === "darwin") {
+        await execFile("/usr/bin/codesign", ["--verify", "--strict", appPath], { timeout: 30_000 })
+          .catch(() => { throw new Error("The staged Open Computer Use bundle failed signature verification; the installed copy was left in place."); });
+      }
+    },
+  };
 }
 
 /**
@@ -73,7 +126,8 @@ export function ocuBinaryPath(): string {
   if (process.env.FRELY_COMPUTER_BIN) return process.env.FRELY_COMPUTER_BIN;
   const choice = readRuntimeChoiceSync();
   if (choice.source === "external" && choice.binary) return choice.binary;
-  return managedOcuBinaryPath();
+  // macOS runs the real ~/Applications bundle; other platforms run the pinned cache copy directly.
+  return process.platform === "darwin" ? applicationsOcuBinaryPath() : managedOcuBinaryPath();
 }
 
 export class OcuNotInstalledError extends Error {
@@ -146,7 +200,7 @@ export function needsPermissionText(text: string): boolean {
 
 /**
  * Checks permissions with the upstream runtime. macOS uses a passive JSON probe; the explicit CLI owns the macOS guide.
- * The managed binary lives under the Frely data directory; `frely link computer on` also installs
+ * On macOS the managed app lives in ~/Applications; `frely link computer on` also installs
  * `ocu`/`open-computer-use` shims in ~/.local/bin so the bare command works in a terminal.
  */
 export async function runOcuDoctor(binary: string = ocuBinaryPath()): Promise<string> {

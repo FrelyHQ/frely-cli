@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { OCU_BINARY_SHA256, OCU_VERSION, ocuBinaryPath, pinnedOcuVersion } from "./ocu.js";
+import { installManagedApp, inspectManagedApp, ManagedAppConflictError, ManagedAppOptedOutError } from "./applications.js";
+import { OCU_BINARY_SHA256, OCU_VERSION, managedOcuBinaryPath, ocuBinaryPath, ocuManagedAppSpec, pinnedOcuVersion } from "./ocu.js";
 import { readRuntimeChoiceSync } from "./state.js";
 
 const execFile = promisify(execFileCallback);
@@ -34,8 +35,17 @@ export interface OcuRuntimeOptions {
   integrity?: string;
   platform?: NodeJS.Platform;
   arch?: string;
-  /** Install target; defaults to the directory the toolset launches the binary from. */
+  /** Cache install target; defaults to the pinned cache copy. A custom target alone stays cache-only (tests). */
   binaryPath?: string;
+  /** macOS: publish the verified cache bundle into this home's ~/Applications and return that binary. */
+  applicationsHome?: string;
+  /** Receipt path override for the ~/Applications install (tests). */
+  receiptPath?: string;
+  /** Explicit owner command: may reinstall ~/Applications after the owner deleted it. */
+  explicit?: boolean;
+  verifySignature?: boolean;
+  /** Pinned binary sha256 override (tests with fixture binaries). */
+  binarySha256?: string;
   signal?: AbortSignal;
 }
 
@@ -48,8 +58,36 @@ function layout(platform: NodeJS.Platform, arch: string): { member: string; kind
   throw new OcuRuntimeError("unsupported_platform", `Computer use is not available for ${platform}-${arch}.`);
 }
 
-/** Download the pinned tarball, verify its integrity, and install this platform's runtime. Idempotent. */
+/**
+ * Download the pinned tarball, verify its integrity, and install this platform's runtime. Idempotent.
+ * On macOS the verified cache bundle is then published as the real ~/Applications app Frely runs
+ * (atomic swap; a deleted app is an opt-out only an explicit command reinstalls).
+ */
 export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promise<string> {
+  const platform = options.platform ?? process.platform;
+  if (!options.binaryPath && process.env.FRELY_COMPUTER_BIN) throw new OcuRuntimeError("extract_failed", "The computer-use override is not managed by Frely.");
+  if (!options.binaryPath && readRuntimeChoiceSync().source === "external") throw new OcuRuntimeError("extract_failed", "A user-installed open-computer-use is selected; switch back with `frely link computer runtime use managed` to use the managed runtime.");
+  const publish = platform === "darwin" && (options.applicationsHome !== undefined || !options.binaryPath);
+  if (!publish) return installOcuCache(options);
+  const cacheTarget = options.binaryPath ?? managedOcuBinaryPath(pinnedOcuVersion(platform));
+  const spec = ocuManagedAppSpec({
+    version: pinnedOcuVersion(platform),
+    cacheAppPath: dirname(dirname(dirname(cacheTarget))),
+    ...(options.receiptPath ? { receiptPath: options.receiptPath } : {}),
+    ...(options.arch ? { arch: options.arch } : {}),
+    ...(options.verifySignature !== undefined ? { verifySignature: options.verifySignature } : {}),
+    ...(options.binarySha256 ? { binarySha256: options.binarySha256 } : {}),
+  });
+  const deps = { ...(options.applicationsHome ? { home: options.applicationsHome } : {}), explicit: options.explicit };
+  const before = await inspectManagedApp(spec, deps);
+  if (before.kind === "opted-out" && !options.explicit) throw new ManagedAppOptedOutError(spec, before.appPath);
+  if (before.kind === "conflict") throw new ManagedAppConflictError(spec, before.appPath);
+  await installOcuCache({ ...options, binaryPath: cacheTarget });
+  const installed = await installManagedApp(spec, deps);
+  return installed.binary;
+}
+
+async function installOcuCache(options: OcuRuntimeOptions = {}): Promise<string> {
   if (!options.binaryPath && process.env.FRELY_COMPUTER_BIN) throw new OcuRuntimeError("extract_failed", "The computer-use override is not managed by Frely.");
   if (!options.binaryPath && readRuntimeChoiceSync().source === "external") throw new OcuRuntimeError("extract_failed", "A user-installed open-computer-use is selected; switch back with `frely link computer runtime use managed` to use the managed runtime.");
   const target = options.binaryPath ?? ocuBinaryPath();
@@ -59,7 +97,7 @@ export async function installOcuRuntime(options: OcuRuntimeOptions = {}): Promis
   if (await lstat(target).then((entry) => entry.isFile(), () => false)) {
     // Re-verify the installed binary against the pinned hash before trusting it. A mismatch is
     // moved aside (never run, never silently deleted) and the pinned release is installed fresh.
-    const expected = OCU_BINARY_SHA256[release]?.[`${platform}-${options.arch ?? process.arch}`];
+    const expected = options.binarySha256 ?? OCU_BINARY_SHA256[release]?.[`${platform}-${options.arch ?? process.arch}`];
     if (!expected || options.integrity) return target;
     const bytes = await readFile(target).catch(() => null);
     if (bytes && createHash("sha256").update(bytes).digest("hex") === expected) return target;

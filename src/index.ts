@@ -4,6 +4,7 @@ import { formatApprovalCode } from "./approval-code.js";
 import { applyDataDir, activeDataDir } from "./data-dir.js";
 import { update } from "./update/update.js";
 import { upgradeManagedOcu } from "./computer/managed-upgrade.js";
+import { syncDesktopHelperIfInstalled } from "./desktop/install.js";
 import { isDefinitiveAuthorizationFailure, requireMcpAuthorization, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, revokeMcpAuthorization, lockLinkOnServer, generateMcpKey, parseMcpDays, MCP_DEFAULT_DAYS } from "./mcp-authorization.js";
 import { ensureDefaultWorkspace } from "./default-workspace.js";
 import { chmod, readFile, realpath, stat, writeFile } from "node:fs/promises";
@@ -210,7 +211,9 @@ async function main(): Promise<void> {
   await autoSyncAgentLinks(args);
   if (command === "self") {
     if (args[1] === "sync-computer-runtime" && args.length === 2) {
-      stdout.write((await upgradeManagedOcu().catch(() => "skipped")) + "\n");
+      const outcome = await upgradeManagedOcu().catch(() => "skipped");
+      await syncDesktopHelperIfInstalled().catch(() => "failed");
+      stdout.write(outcome + "\n");
       return;
     }
     if (args[1] === "update") {
@@ -1422,7 +1425,10 @@ async function main(): Promise<void> {
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
     // Covers managed services updated by an older CLI and the Windows pending-swap path.
-    if (serviceConfigHome) void upgradeManagedOcu({ oncePerCli: VERSION, signal: controller.signal }).catch(() => undefined);
+    if (serviceConfigHome) {
+      void upgradeManagedOcu({ oncePerCli: VERSION, signal: controller.signal }).catch(() => undefined);
+      void syncDesktopHelperIfInstalled().catch(() => undefined);
+    }
     // Device-local MCP servers are only served with device MCP, never for a provider-only relay.
     // The Frely App is paused: its headless Pi Node is NOT launched by default
     // (install/`link on` must not install or start the App). Opt in explicitly
@@ -1594,6 +1600,7 @@ async function main(): Promise<void> {
   if (command === "mcp" && args[1] === "service" && args[2] === "adopt") {
     // Official standalone installers invoke this command in the new executable.
     await upgradeManagedOcu({ oncePerCli: VERSION }).catch(() => undefined);
+    await syncDesktopHelperIfInstalled().catch(() => undefined);
     stdout.write(`${await adoptMcpService()}\n`);
     return;
   }

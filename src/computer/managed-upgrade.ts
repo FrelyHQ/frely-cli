@@ -1,9 +1,12 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, lstat, open, readFile, readdir, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { managedOcuBinaryPath, OCU_BINARY_SHA256, pinnedOcuVersion } from "./ocu.js";
+import { inspectManagedApp, ManagedAppOptedOutError, type ManagedAppState } from "./applications.js";
+import { refreshOcuShims } from "./external.js";
+import { applicationsOcuBinaryPath, managedOcuBinaryPath, OCU_BINARY_SHA256, ocuManagedAppSpec, pinnedOcuVersion } from "./ocu.js";
 import { installOcuRuntime } from "./runtime.js";
 import { computerDir, readRuntimeChoiceSync, type OcuRuntimeChoice } from "./state.js";
 
@@ -34,6 +37,11 @@ interface ManagedUpgradeOptions {
   oncePerCli?: string;
   signal?: AbortSignal;
   choice?: OcuRuntimeChoice;
+  /** macOS ~/Applications home + receipt overrides (tests). */
+  home?: string;
+  receiptPath?: string;
+  verifySignature?: boolean;
+  allowTempShimTarget?: boolean;
   /** Reports whether a process is currently running from a version directory (prune guard). */
   isRunning?: (dir: string) => Promise<boolean>;
 }
@@ -47,6 +55,9 @@ function managedSettings(options: ManagedUpgradeOptions) {
     arch: options.arch ?? process.arch,
     override: options.override === undefined ? process.env.FRELY_COMPUTER_BIN : options.override,
     releases: options.releases ?? managedReleases,
+    home: options.home,
+    receiptPath: options.receiptPath,
+    verifySignature: options.verifySignature,
   };
 }
 
@@ -94,10 +105,49 @@ async function verifiedPinned(settings: ReturnType<typeof managedSettings>): Pro
   return await hashMatches(settings, settings.pinned, target) ? target : null;
 }
 
+function appSpec(settings: ReturnType<typeof managedSettings>) {
+  return ocuManagedAppSpec({
+    version: settings.pinned, binRoot: settings.root, arch: settings.arch,
+    ...(settings.receiptPath ? { receiptPath: settings.receiptPath } : {}),
+    ...(settings.verifySignature !== undefined ? { verifySignature: settings.verifySignature } : {}),
+    ...(settings.releases[settings.pinned]?.[`darwin-${settings.arch}`] ? { binarySha256: settings.releases[settings.pinned]![`darwin-${settings.arch}`] } : {}),
+  });
+}
+/** ~/Applications state for the managed macOS runtime; null on other platforms. */
+async function applicationsState(settings: ReturnType<typeof managedSettings>): Promise<ManagedAppState | null> {
+  if (settings.platform !== "darwin") return null;
+  return inspectManagedApp(appSpec(settings), { ...(settings.home ? { home: settings.home } : {}) });
+}
+
 export async function upgradeManagedOcu(options: ManagedUpgradeOptions = {}): Promise<OcuUpgradeOutcome> {
   const settings = managedSettings(options);
   if (settings.override || options.signal?.aborted || !safeTag.test(settings.pinned)) return "skipped";
-  if (await verifiedPinned(settings)) { await pruneManagedOcuVersions(options).catch(() => []); return "current"; }
+  const choice = options.choice ?? readRuntimeChoiceSync();
+  if (choice.source === "external") return "skipped";
+  const app = await applicationsState(settings);
+  // A deleted ~/Applications app is the owner's opt-out, and a foreign bundle is never overwritten:
+  // automatic sync touches neither. Only an explicit command reinstalls or resolves them.
+  if (app && (app.kind === "opted-out" || app.kind === "conflict")) return "skipped";
+  const install = options.install ?? ((binary, signal) => installOcuRuntime({
+    binaryPath: binary, platform: settings.platform, arch: settings.arch,
+    ...(settings.platform === "darwin" ? { applicationsHome: settings.home ?? homedir() } : {}),
+    ...(settings.receiptPath ? { receiptPath: settings.receiptPath } : {}),
+    ...(settings.verifySignature !== undefined ? { verifySignature: settings.verifySignature } : {}),
+    ...(settings.releases[settings.pinned]?.[`darwin-${settings.arch}`] ? { binarySha256: settings.releases[settings.pinned]![`darwin-${settings.arch}`] } : {}),
+    ...(signal ? { signal } : {}),
+  }));
+  if (await verifiedPinned(settings)) {
+    if (!app || app.kind === "installed") { await pruneManagedOcuVersions(options).catch(() => []); return "current"; }
+    // Migration / stale ~/Applications bundle: publish the verified cache copy (local, no download).
+    try {
+      await install(managedOcuBinaryPath(settings.pinned, settings.platform, settings.root), options.signal);
+      const after = await applicationsState(settings);
+      if (after?.kind !== "installed") return "kept_previous";
+      await refreshOcuShims(applicationsOcuBinaryPath(settings.home), { ...(settings.home ? { home: settings.home } : {}), platform: settings.platform, ...(options.allowTempShimTarget ? { allowTempTarget: true } : {}) }).catch(() => []);
+      await pruneManagedOcuVersions(options).catch(() => []);
+      return "updated";
+    } catch { return "kept_previous"; }
+  }
   if (!await previousRuntime(settings)) return "skipped";
   if (options.oncePerCli) {
     if (!safeTag.test(options.oncePerCli)) return "skipped";
@@ -106,9 +156,13 @@ export async function upgradeManagedOcu(options: ManagedUpgradeOptions = {}): Pr
     await attempt.close();
   }
   try {
-    const install = options.install ?? ((binary, signal) => installOcuRuntime({ binaryPath: binary, platform: settings.platform, arch: settings.arch, ...(signal ? { signal } : {}) }));
     await install(managedOcuBinaryPath(settings.pinned, settings.platform, settings.root), options.signal);
     if (!await verifiedPinned(settings)) return "kept_previous";
+    if (app) {
+      const after = await applicationsState(settings);
+      if (after?.kind !== "installed") return "kept_previous";
+      await refreshOcuShims(applicationsOcuBinaryPath(settings.home), { ...(settings.home ? { home: settings.home } : {}), platform: settings.platform, ...(options.allowTempShimTarget ? { allowTempTarget: true } : {}) }).catch(() => []);
+    }
     await pruneManagedOcuVersions(options).catch(() => []);
     return "updated";
   } catch {
@@ -156,6 +210,13 @@ export async function reachableOcuBinary(options: ManagedUpgradeOptions = {}): P
   if (choice.source === "external" && choice.binary) {
     return await access(choice.binary).then(() => choice.binary!, () => null);
   }
+  const app = await applicationsState(settings);
+  if (app) {
+    if (app.kind === "opted-out") return null;
+    if (app.kind === "installed") return app.binary;
+    // Symlink/stale/conflict/missing: the verified cache copy remains reachable until sync publishes
+    // (or the owner resolves) the ~/Applications bundle; a foreign bundle is never run un-opted.
+  }
   return await verifiedPinned(settings) ?? previousRuntime(settings);
 }
 
@@ -167,6 +228,16 @@ export async function ensureReachableOcuRuntime(): Promise<string> {
     const reachable = await reachableOcuBinary();
     if (reachable) return reachable;
     throw new Error(`The user-installed open-computer-use you opted into (${choice.binary}) is missing. Reinstall it, or switch back with \`frely link computer runtime use managed\`.`);
+  }
+  if (process.platform === "darwin") {
+    const settings = managedSettings({});
+    const app = await applicationsState(settings);
+    if (app?.kind === "opted-out") throw new ManagedAppOptedOutError(appSpec(settings), app.appPath);
+    if (app && app.kind !== "installed" && app.kind !== "conflict") {
+      // First use / migration: publish the verified cache bundle into ~/Applications.
+      try { return await installOcuRuntime(); }
+      catch (error) { const fallback = await reachableOcuBinary(); if (fallback) return fallback; throw error; }
+    }
   }
   return await reachableOcuBinary() ?? await installOcuRuntime();
 }

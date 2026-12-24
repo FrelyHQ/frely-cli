@@ -18,8 +18,13 @@ const MAX_JSON_BYTES = 64 * 1024;
 const MAX_VIDEO_BYTES = 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 15_000;
 
+/** The real bundle Frely runs: ~/Applications, where the owner can see, grant permissions to, and delete it. */
 export function desktopHelperPath(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   if (env.FRELY_DESKTOP_HELPER_APP) return env.FRELY_DESKTOP_HELPER_APP;
+  return join(home, "Applications", DESKTOP_HELPER_APP_NAME);
+}
+/** The checksum-verified, locally signed cache copy the ~/Applications bundle is published from (rollback source). */
+export function desktopHelperCachePath(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   return join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frely", "desktop-helper", DESKTOP_HELPER_APP_NAME);
 }
 
