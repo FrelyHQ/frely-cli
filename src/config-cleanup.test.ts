@@ -45,7 +45,7 @@ test("sweep removes stale tmp, dead sockets and gone install records, keeps live
       await writeFile(join(installs, name), JSON.stringify({ version: 1, path: record.path }));
       await aged(join(installs, name), record.age, now);
     }
-    const removed = await sweepConfigResidue({ dir, now, isAlive: (pid) => pid === 424243 });
+    const removed = await sweepConfigResidue({ dir, now, socketLive: async (path) => path === liveSock });
     assert.equal(removed, servers.length > 0 ? 4 : 3);
     assert.deepEqual((await readdir(dir)).sort(), ["config.json", "fresh.tmp", "installs", "kept-skill", ...(servers.length > 0 ? ["upgrade-424243.sock"] : [])]);
     assert.deepEqual((await readdir(installs)).sort(), ["gone-recent.json", "kept.json"]);

@@ -1,4 +1,5 @@
 import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
@@ -25,13 +26,25 @@ export interface SweepOptions {
   /** Config directory to sweep; defaults to `$XDG_CONFIG_HOME/frely` or `~/.config/frely`. */
   readonly dir?: string;
   readonly now?: number;
-  /** Liveness probe for socket owner pids; injectable for tests. */
-  readonly isAlive?: (pid: number) => boolean;
+  /** Socket liveness probe; injectable for tests. Defaults to a connect attempt. */
+  readonly socketLive?: (path: string) => Promise<boolean>;
 }
 
-function pidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+/**
+ * A leftover socket file refuses connections; a live maintenance endpoint
+ * accepts. Probing the socket itself (not the pid in its name) also handles
+ * pid reuse, where an unrelated process now owns the dead service's pid.
+ * Connecting without sending "drain" is harmless: the endpoint drops the
+ * connection after its idle timeout.
+ */
+function socketAccepts(path: string): Promise<boolean> {
+  return new Promise((resolveProbe) => {
+    const socket = createConnection(path);
+    const done = (live: boolean) => { socket.destroy(); resolveProbe(live); };
+    socket.setTimeout(500, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
 }
 
 function isTempPath(path: string): boolean {
@@ -44,7 +57,7 @@ function isTempPath(path: string): boolean {
 export async function sweepConfigResidue(options: SweepOptions = {}): Promise<number> {
   const dir = options.dir ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "frely");
   const now = options.now ?? Date.now();
-  const isAlive = options.isAlive ?? pidAlive;
+  const socketLive = options.socketLive ?? socketAccepts;
   let removed = 0;
   const names = await readdir(dir).catch(() => [] as string[]);
   for (const name of names.slice(0, MAX_ENTRIES)) {
@@ -55,7 +68,7 @@ export async function sweepConfigResidue(options: SweepOptions = {}): Promise<nu
       const socket = /^upgrade-(\d+)\.sock$/u.exec(name);
       if (socket && info.isSocket()) {
         const pid = Number(socket[1]);
-        if (pid !== process.pid && age > DEAD_SOCKET_MIN_AGE_MS && !isAlive(pid)) { await rm(path, { force: true }); removed++; }
+        if (pid !== process.pid && age > DEAD_SOCKET_MIN_AGE_MS && !await socketLive(path)) { await rm(path, { force: true }); removed++; }
       } else if (name.endsWith(".tmp") && info.isFile() && age > TMP_MAX_AGE_MS) {
         await rm(path, { force: true }); removed++;
       }
