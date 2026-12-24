@@ -37,7 +37,7 @@ test("doctor summary is concise and performs no account, keyring or write probes
   assert.equal(report.ok, true);
   assert.deepEqual(f.calls, { session: 0, mcp: 0, storage: 0 });
   assert.equal(report.details, undefined);
-  assert.match(report.summary.connection, /recent heartbeat/);
+  assert.match(report.summary.connection, /last heartbeat/);
   const output = formatDoctor(report);
   assert.equal(output.trim().split("\n").length, 8);
   assert.doesNotMatch(output, /Desktop takeover|Desktop Helper/u);
@@ -65,7 +65,9 @@ test("doctor never treats a running service or stale/future heartbeat as a live 
     assert.equal(report.ok, false);
     assert.equal(report.details?.service?.active, true);
     assert.equal(report.details?.connection.live, false);
-    assert.equal(report.details?.connection.state, "unknown");
+    assert.equal(report.details?.connection.state, "stale");
+    assert.match(report.summary.connection, /Stale — not verified online/);
+    assert.doesNotMatch(report.summary.connection, /^Connected/);
   }
 });
 

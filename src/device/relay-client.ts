@@ -565,6 +565,10 @@ export const RELAY_STABLE_CONNECTION_MS = 30_000;
 const BACKOFF_JITTER = 0.2;
 /** The relay pings every 15 s and so do we. Nothing at all from it (no ping, pong or frame) for this long means the socket is dead even if it still looks open. */
 export const RELAY_SILENCE_LIMIT_MS = 35_000;
+/** True when the connection is dead: total inbound silence, or pong starvation despite inbound traffic. */
+export function heartbeatTimedOutAt(now: number, lastInboundAt: number, lastPongAt: number, limitMs = RELAY_SILENCE_LIMIT_MS): boolean {
+  return now - lastInboundAt > limitMs || now - lastPongAt > limitMs;
+}
 const RELAY_PING_MS = 15_000;
 const RELAY_SILENCE_CHECK_MS = 5_000;
 /**
@@ -672,9 +676,11 @@ export async function serveConnection(
     };
     const heartbeat = setInterval(ping, RELAY_PING_MS);
     heartbeat.unref?.();
-    // Detects a dead connection (no ping, pong or frame from the relay) instead of waiting for the OS to notice.
+    // Detects a dead connection instead of waiting for the OS to notice: either nothing at
+    // all arrives, or our pings go unanswered while relay pings/frames still arrive (an
+    // asymmetric path — the relay heartbeat-times-out this device while it looks connected).
     const silenceWatch = setInterval(() => {
-      if (Date.now() - lastInboundAt <= RELAY_SILENCE_LIMIT_MS) return;
+      if (!heartbeatTimedOutAt(Date.now(), lastInboundAt, lastPongAt)) return;
       diagnostic(log, "relay.heartbeat_timeout", { ageMs: Date.now() - connectedAt, sinceLastPongMs: Date.now() - lastPongAt, sinceLastFrameMs: Date.now() - lastFrameAt, inflight: inflight.size });
       heartbeatTimedOut = true;
       finish(new DeviceTransportConnectionError("Device transport heartbeat timed out.", true));
