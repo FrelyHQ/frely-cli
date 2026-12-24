@@ -41,7 +41,7 @@ test("installs a Skill with its paid part into the host Skill folder without exe
 test("installs the free part of a Prompt and reports a missing pass", async () => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "frely-item-")));
   try {
-    const result = await installCloudItem({ skillId, call: caller({ kind: "prompt", premium: "pass" }), cwd });
+    const result = await installCloudItem({ skillId, call: caller({ kind: "prompt", premium: "pass" }), cwd, home: cwd });
     assert.equal(result.premium, "pass_required");
     assert.equal(await readFile(join(cwd, "review", "PROMPT.md"), "utf8"), "content of PROMPT.md");
   } finally { await rm(cwd, { recursive: true, force: true }); }

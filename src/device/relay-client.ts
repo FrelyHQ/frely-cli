@@ -12,6 +12,7 @@ import { createDeviceAdminHub, isDeviceAdminToolCall } from "./device-admin.js";
 import { applyPendingUpdate } from "../update/windows-pending.js";
 import { inspectInstallation } from "../update/installation.js";
 import { MaintenanceGate, serveMaintenance } from "../update/maintenance.js";
+import { sweepConfigResidue } from "../config-cleanup.js";
 import { isDefinitiveAuthorizationFailure, isLoginFailure, isLoginRefusedByServer, requireLocalMcpAuthorization, requireMcpAuthorization } from "../mcp-authorization.js";
 import { storedLoginFingerprint } from "../auth.js";
 import { McpLease } from "../runtime/mcp-lease.js";
@@ -240,6 +241,11 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
   // The socket lets `frely self update` drain the service; Windows has no unix sockets, so there the gate is only used in-process.
   const closeMaintenance = maintenance && process.platform !== "win32" ? await serveMaintenance(maintenance) : undefined;
   void removeLegacyAutoUpdate();
+  // Dead maintenance sockets, stale atomic-write tmp files and install records whose
+  // folder is gone accumulate when a process is killed; sweep at startup and daily.
+  void sweepConfigResidue().catch(() => undefined);
+  const sweepTimer = setInterval(() => { void sweepConfigResidue().catch(() => undefined); }, 24 * 60 * 60_000);
+  sweepTimer.unref?.();
   // Windows: a swap that was blocked earlier is finished now, before this process holds anything. This process keeps the old code, so restart into the new one.
   if (process.platform === "win32" && options.managedService && options.restartForUpdate) {
     const installation = await inspectInstallation().catch(() => null);
