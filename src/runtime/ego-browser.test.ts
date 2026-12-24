@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { EGO_IDENTIFIER, EGO_MACH_SERVICES, EGO_TEAM_ID, egoAuditLine, egoExecCommand, egoSandboxEnabled, parseEgoCommand, verifyEgoBinary } from "./ego-browser.js";
 
 const HOME = "/Users/tester";
@@ -8,7 +9,7 @@ test("allowlisted ego-browser invocations parse to exact argv", () => {
   assert.deepEqual(parseEgoCommand("ego-browser skill", HOME)?.argv, ["skill"]);
   assert.deepEqual(parseEgoCommand("  ~/.local/bin/ego-browser --version  ", HOME)?.argv, ["--version"]);
   assert.deepEqual(parseEgoCommand("$HOME/.local/bin/ego-browser -h", HOME)?.argv, ["--help"]);
-  assert.deepEqual(parseEgoCommand("/Users/tester/.local/bin/ego-browser help nodejs", HOME)?.argv, ["help", "nodejs"]);
+  assert.deepEqual(parseEgoCommand(`${join(HOME, ".local/bin/ego-browser")} help nodejs`, HOME)?.argv, ["help", "nodejs"]);
   assert.deepEqual(parseEgoCommand("ego-browser nodejs", HOME)?.argv, ["nodejs"]);
   const evaled = parseEgoCommand("ego-browser nodejs -e 'console.log(1)'", HOME);
   assert.deepEqual(evaled?.argv, ["nodejs", "-e", "console.log(1)"]);
