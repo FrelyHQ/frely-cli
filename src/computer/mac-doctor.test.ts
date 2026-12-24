@@ -14,10 +14,10 @@ const screen = "x-apple.systempreferences:com.apple.preference.security?Privacy_
 
 function fixture(options: { terminal?: boolean; states?: string[]; answers?: string[]; openRawError?: boolean } = {}) {
   const optionsStatus = options.states ?? [missing, granted];
-  const stdout: string[] = [], opened: string[] = [], prompts: string[] = [];
+  const stdout: string[] = [], opened: string[] = [], prompts: string[] = [], revealed: string[] = [];
   let checks = 0;
   return {
-    stdout, opened, prompts,
+    stdout, opened, prompts, revealed,
     probes: () => checks,
     run: (args: string[]) => runMacComputerDoctor(args, {
       isTerminal: options.terminal ?? true,
@@ -27,6 +27,7 @@ function fixture(options: { terminal?: boolean; states?: string[]; answers?: str
       runtime: async () => "/verified/Open Computer Use.app/Contents/MacOS/OpenComputerUse",
       status: async () => optionsStatus[Math.min(checks++, optionsStatus.length - 1)]!,
       openPane: async path => { opened.push(path); if (options.openRawError) throw new Error("test cannot open"); },
+      revealApp: async path => { revealed.push(path); },
     }),
   };
 }
@@ -62,6 +63,7 @@ test("--open-settings jumps to missing panes even headless and prints copyable c
   await headless.run(["--open-settings"]);
   assert.deepEqual(headless.opened, [accessibility, screen]);
   assert.deepEqual(headless.prompts, []);
+  assert.deepEqual(headless.revealed, ["/verified/Open Computer Use.app"]);
   const grantedRun = fixture({ terminal: false, states: [granted] });
   await grantedRun.run(["--open-settings"]);
   assert.deepEqual(grantedRun.opened, []);

@@ -21,6 +21,10 @@ import { removeSkillAdapter } from "./skill/access.js";
 import { createNativeCredentialStore } from "./credential-native.js";
 import { readAppInstall } from "./agent/app-install.js";
 import { inspectInstallation, type Installation } from "./update/installation.js";
+import { inspectManagedApp, removeManagedApp } from "./computer/applications.js";
+import { removeOcuShims } from "./computer/external.js";
+import { ocuManagedAppSpec } from "./computer/ocu.js";
+import { desktopHelperManagedAppSpec } from "./desktop/install.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -175,6 +179,36 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     if (await managedNetworkSkill(folder)) steps.push({ id: `network-skill:${folder}`, group: "agents", label: "Remove the Frely Network Skill", paths: [folder], run: () => removeNetworkSkill(folder) });
   }
 
+  // Managed ~/Applications apps and terminal shims (macOS): only bundles Frely installed
+  // (receipt or cache symlink) are removed; a user's own copy at the same path stays.
+  if (deps.platform === "darwin") {
+    const helperRoot = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frely", "desktop-helper");
+    const specs = [
+      ocuManagedAppSpec({ binRoot: join(configDir, "computer", "bin"), receiptPath: join(configDir, "computer", "applications-ocu.json"), verifySignature: false }),
+      desktopHelperManagedAppSpec(helperRoot),
+    ];
+    const appPaths: string[] = [];
+    for (const spec of specs) {
+      const state = await inspectManagedApp(spec, { home }).catch(() => null);
+      if (state?.owned && state.kind !== "opted-out" && state.kind !== "missing") appPaths.push(state.appPath);
+    }
+    const shimPaths: string[] = [];
+    for (const name of ["ocu", "open-computer-use"]) {
+      const path = join(home, ".local", "bin", name);
+      if ((await readFile(path, "utf8").catch(() => "")).includes("# frely-managed-shim: open-computer-use")) shimPaths.push(path);
+    }
+    if (appPaths.length > 0 || shimPaths.length > 0) {
+      steps.push({ id: "remove-applications", group: "data",
+        label: "Remove the Frely-managed ~/Applications apps (Open Computer Use, Frely Desktop Helper) and ocu terminal shims",
+        paths: [...appPaths, ...shimPaths],
+        run: async () => {
+          for (const spec of specs) await removeManagedApp(spec, { home });
+          await removeOcuShims({ home });
+        } });
+    }
+    if (await exists(helperRoot)) notes.push("Frely Desktop Helper's signing keychain and cache under ~/.local/share/frely/desktop-helper are removed with the data below.");
+  }
+
   // C/D. Local data, credentials, state and cache.
   const providers = await deps.localProviderNames();
   if (providers.length > 0) notes.push(`${providers.length} local Provider(s) (${providers.join(", ")}) stay in your Frely account but go offline; delete them in the web console if you no longer need them.`);
@@ -186,6 +220,8 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
   for (const path of [configDir, stateDir, cacheDir, ...(legacySkills.startsWith(configDir + "/") || legacySkills.startsWith(configDir + "\\") ? [] : [legacySkills])]) if (await exists(path)) dataPaths.push(path);
   // The run work area (buyer session copies, task worktrees) holds nothing worth keeping once Frely is gone.
   if (await exists(workRoot())) dataPaths.push(workRoot());
+  const helperDataRoot = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frely", "desktop-helper");
+  if (await exists(helperDataRoot)) dataPaths.push(helperDataRoot);
   if (dataPaths.length > 0) {
     const vaultRoot = resolve(join(configDir, "system-credentials-v1"));
     const hasVault = await exists(vaultRoot);
@@ -210,7 +246,7 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     const path = join(home, profile);
     if ((await readFile(path, "utf8").catch(() => "")).includes(PROFILE_MARKER)) notes.push(`${path} still has the "${PROFILE_MARKER}" PATH lines added by install.sh; they are harmless, remove them by hand if you want.`);
   }
-  if (deps.platform === "darwin") notes.push("macOS may still list Open Computer Use under Accessibility / Screen Recording; remove it in System Settings if you enabled computer use.");
+  if (deps.platform === "darwin") notes.push("macOS permission entries (TCC) for Open Computer Use and Frely Desktop Helper cannot be deleted by Frely; they may still list under Accessibility / Screen Recording in System Settings — remove them there if you enabled computer use or desktop takeover.");
   notes.push("The Device MCP URL you added to MCP clients (Claude, ChatGPT, ...) stops working for this device; delete that connection in the client.");
   notes.push("Marketplace items installed with `frely item install` are not removed.");
   return { steps, keeps, notes };
@@ -463,3 +499,4 @@ export async function runUninstall(args: string[], io: UninstallIo, deps: Uninst
 }
 
 const planView = (plan: UninstallPlan) => ({ steps: plan.steps.map((step) => ({ id: step.id, group: step.group, label: step.label, ...(step.paths ? { paths: step.paths } : {}) })), keeps: plan.keeps, notes: plan.notes });
+

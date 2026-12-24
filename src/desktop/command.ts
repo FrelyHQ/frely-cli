@@ -1,8 +1,9 @@
 import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { desktopHelperPath, type DesktopReady } from "../device/desktop-helper.js";
-import { addonSummary, addonWarning, desktopAddonState, installDesktopAddon, readHelperPermissions, walkDesktopPermissions } from "./addon.js";
-import { DESKTOP_HELPER_VERSION, desktopHelperRoot } from "./install.js";
+import { addonSummary, addonWarning, desktopAddonState, helperInstalled, installDesktopAddon, readHelperPermissions, walkDesktopPermissions } from "./addon.js";
+import { inspectManagedApp } from "../computer/applications.js";
+import { DESKTOP_HELPER_VERSION, desktopHelperManagedAppSpec, desktopHelperRoot } from "./install.js";
 
 const USAGE = "Usage: frely link desktop on|off|status [--json]\n";
 const exists = (path: string): Promise<boolean> => access(path).then(() => true, () => false);
@@ -11,15 +12,27 @@ const exists = (path: string): Promise<boolean> => access(path).then(() => true,
 export function desktopOptOutPath(): string { return join(desktopHelperRoot(), "off"); }
 export async function desktopLocallyVetoed(): Promise<boolean> { return exists(desktopOptOutPath()); }
 
-export interface DesktopState { supported: boolean; installed: boolean; enabled: boolean; screenCapture?: boolean; accessibility?: boolean }
+export interface DesktopState {
+  supported: boolean; installed: boolean; enabled: boolean; screenCapture?: boolean; accessibility?: boolean;
+  helperPath?: string; helperSource?: "managed-applications" | "missing" | "opted-out" | "conflict"; helperRecovery?: string;
+}
 
 export async function desktopState(checkPermissions = true): Promise<DesktopState> {
   if (process.platform !== "darwin") return { supported: false, installed: false, enabled: false };
-  const installed = await exists(join(desktopHelperPath(), "Contents", "MacOS", "frely-desktop-helper"));
+  const installed = await helperInstalled();
   const enabled = installed && !(await desktopLocallyVetoed());
-  if (!installed || !checkPermissions) return { supported: true, installed, enabled };
+  const managed = process.env.FRELY_DESKTOP_HELPER_APP ? null
+    : await inspectManagedApp(desktopHelperManagedAppSpec(desktopHelperRoot())).catch(() => null);
+  const extra = {
+    helperPath: desktopHelperPath(),
+    ...(managed ? { helperSource: managed.kind === "installed" ? "managed-applications" as const
+      : managed.kind === "opted-out" ? "opted-out" as const
+      : managed.kind === "conflict" ? "conflict" as const : "missing" as const } : {}),
+    ...(managed?.kind === "opted-out" || managed?.kind === "conflict" ? { helperRecovery: "frely link desktop on" } : {}),
+  };
+  if (!installed || !checkPermissions) return { supported: true, installed, enabled, ...extra };
   const ready = await readHelperPermissions();
-  return { supported: true, installed, enabled, ...(ready ? { screenCapture: ready.screenCapture, accessibility: ready.accessibility } : {}) };
+  return { supported: true, installed, enabled, ...extra, ...(ready ? { screenCapture: ready.screenCapture, accessibility: ready.accessibility } : {}) };
 }
 
 const yesNo = (value: boolean | undefined) => value === undefined ? "unknown" : value ? "on" : "off";
@@ -56,10 +69,10 @@ export async function runDesktopCommand(args: string[]): Promise<string> {
     const state = await desktopState();
     const addon = await desktopAddonState();
     if (json) return `${JSON.stringify({ ...state, helperVersion: DESKTOP_HELPER_VERSION, addon })}\n`;
-    if (!state.installed) return `Desktop takeover: off (Frely Desktop Helper is not installed). Run \`frely link desktop on\` to set it up.\n${addonSummary(addon)}\n`;
+    if (!state.installed) return `Desktop takeover: off (Frely Desktop Helper is not installed${state.helperSource === "opted-out" ? "; it was removed from ~/Applications and Frely will not reinstall it silently" : ""}). Run \`frely link desktop on\` to set it up.\n${addonSummary(addon)}\n`;
     return [
       `Desktop takeover: ${state.enabled ? "allowed here (each takeover asks for your passkey on the Frely web page)" : "blocked on this Mac (run `frely link desktop on` to allow it)"}`,
-      `Helper: Frely Desktop Helper ${DESKTOP_HELPER_VERSION}, installed`,
+      `Helper: Frely Desktop Helper ${DESKTOP_HELPER_VERSION}, installed at ${state.helperPath ?? desktopHelperPath()}`,
       `Screen Recording: ${yesNo(state.screenCapture)}`,
       `Accessibility: ${yesNo(state.accessibility)}`,
       addonSummary(addon),
@@ -70,7 +83,7 @@ export async function runDesktopCommand(args: string[]): Promise<string> {
   await rm(desktopOptOutPath(), { force: true });
   const walk = await walkDesktopPermissions();
   return [
-    addon.helper === "installed" ? `Installed Frely Desktop Helper ${DESKTOP_HELPER_VERSION} (checksum verified, signed on this Mac).` : `Frely Desktop Helper ${DESKTOP_HELPER_VERSION} is installed.`,
+    addon.helper === "installed" ? `Installed Frely Desktop Helper ${DESKTOP_HELPER_VERSION} in ~/Applications (checksum verified, signed on this Mac).` : `Frely Desktop Helper ${DESKTOP_HELPER_VERSION} is installed in ~/Applications.`,
     addon.ocu === "installed" ? "Installed the computer-use runtime too (it stays off until you turn it on for this device on the Frely connections page)." : "",
     warning,
     "Desktop takeover is allowed on this Mac. Each takeover starts from the Frely web page and asks for your passkey; it shows a red Frely item in the menu bar with a Stop.",

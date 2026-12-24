@@ -6,7 +6,8 @@ import {
   clearRuntimeChoice, describeOcuRuntime, detectExternalOcu, installOcuShims, saveRuntimeChoice,
   shimSummary, verifyExternalOcu, type ExternalCandidate,
 } from "./external.js";
-import { OCU_VERSION, ocuBinaryPath, runOcuDoctor } from "./ocu.js";
+import { OCU_VERSION, runOcuDoctor } from "./ocu.js";
+import { installOcuRuntime } from "./runtime.js";
 import { pruneManagedOcuVersions, reachableOcuBinary } from "./managed-upgrade.js";
 import { fetchLockedUseStatus, formatLockedUse, lockedUseBlocker, runLockedUseCommand } from "./locked-use.js";
 
@@ -18,13 +19,22 @@ async function removeLegacyEntry(): Promise<boolean> {
 }
 
 const sourceLabel = (source: string) =>
-  source === "external" ? "user-installed, opted in" : source === "override" ? "FRELY_COMPUTER_BIN override" : "Frely-managed";
+  source === "external" ? "user-installed, opted in" : source === "override" ? "FRELY_COMPUTER_BIN override"
+  : source === "managed-applications" ? "Frely-managed, ~/Applications" : "Frely-managed";
+const recoveryLine = (runtime: { optedOut?: boolean; conflict?: boolean; recovery?: string; appPath?: string }) =>
+  runtime.optedOut ? `Open Computer Use was removed from ${runtime.appPath ?? "~/Applications"}. Frely will not reinstall it silently; run \`${runtime.recovery ?? "frely link computer on"}\` to install it again.`
+  : runtime.conflict ? `${runtime.appPath ?? "~/Applications/Open Computer Use.app"} was not installed by Frely and is left untouched. Opt into it with \`frely link computer runtime use external\`, or remove it and run \`frely link computer on\`.`
+  : "";
 
 /** `frely link computer runtime [use external [--path <binary>] | use managed]` */
 async function runRuntimeCommand(args: string[]): Promise<string> {
   const json = args.includes("--json");
   if (args[0] === "use" && args[1] === "managed") {
     await clearRuntimeChoice();
+    // Explicit switch back: installs/publishes the managed app now (also the opt-out recovery path).
+    if (!process.env.FRELY_COMPUTER_BIN) await installOcuRuntime({ explicit: true }).catch((error: unknown) => {
+      throw error instanceof Error ? error : new Error("Could not install the Frely-managed runtime.");
+    });
     const runtime = await describeOcuRuntime();
     const shims = runtime.installed ? shimSummary(await installOcuShims(runtime.binary)) : "";
     return [`Computer use now uses the Frely-managed runtime (open-computer-use ${OCU_VERSION}).`,
@@ -61,8 +71,9 @@ async function runRuntimeCommand(args: string[]): Promise<string> {
     if (json) return `${JSON.stringify({ runtime, externalCandidates: candidates })}\n`;
     return [`Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.installed ? "installed" : "not installed yet"}`,
       `Path: ${runtime.appPath ?? runtime.binary}`,
+      recoveryLine(runtime),
       candidates.length ? `User-installed copies detected (not used until you opt in):\n${candidates.map(c => `  ${c.appPath ?? c.binary}`).join("\n")}\nOpt in with \`frely link computer runtime use external\`; switch back with \`frely link computer runtime use managed\`.` : "No user-installed open-computer-use detected.",
-    ].join("\n") + "\n";
+    ].filter(Boolean).join("\n") + "\n";
   }
   throw new Error(`Unknown runtime command.\n${subcommandUsage("computer")}`);
 }
@@ -91,9 +102,9 @@ export async function runComputerCommand(args: string[]): Promise<string> {
     return [
       "Computer use is allowed on this device. It stays off until you turn it on for this device on the Frely connections page.",
       "While it is on, a connected client can see this screen and operate apps as you, except terminals, password managers, OS security prompts, system settings and Frely itself.",
-      addon.ocu === "installed" ? `Installed the computer-use runtime (open-computer-use ${OCU_VERSION}, checksum verified).` : "",
+      addon.ocu === "installed" ? `Installed the computer-use runtime (open-computer-use ${OCU_VERSION}, checksum verified${process.platform === "darwin" ? ", in ~/Applications" : ""}).` : "",
       `Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.appPath ?? runtime.binary}`,
-      addon.helper === "installed" ? "Installed Frely Desktop Helper too (desktop takeover stays blocked until you run `frely link desktop on`)." : "",
+      addon.helper === "installed" ? "Installed Frely Desktop Helper too, in ~/Applications (desktop takeover stays blocked until you run `frely link desktop on`)." : "",
       warning,
       shims,
       walk.text,
@@ -103,9 +114,11 @@ export async function runComputerCommand(args: string[]): Promise<string> {
   }
   if (action === "doctor") {
     const runtime = await describeOcuRuntime();
-    const output = await runOcuDoctor(await reachableOcuBinary() ?? undefined);
+    const recovery = recoveryLine(runtime);
+    const output = runtime.optedOut ? recovery : await runOcuDoctor(await reachableOcuBinary() ?? undefined);
     const notes = [
       `Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.appPath ?? runtime.binary}`,
+      ...(runtime.optedOut ? [] : recovery ? [recovery] : []),
       ...(args.includes("--open-settings") && process.platform !== "darwin"
         ? ["--open-settings jumps to macOS System Settings panes; on this platform grant the permissions the check above names in your OS settings."]
         : []),
@@ -122,11 +135,13 @@ export async function runComputerCommand(args: string[]): Promise<string> {
     const enabled = !(await computerLocallyVetoed());
     const runtime = await describeOcuRuntime();
     const addon = await desktopAddonState();
-    const fallback = !runtime.installed && runtime.source === "managed" ? await reachableOcuBinary() : null;
+    const fallback = !runtime.installed && !runtime.optedOut && runtime.source.startsWith("managed") ? await reachableOcuBinary() : null;
     const lockedUse = process.platform === "darwin"
       ? await fetchLockedUseStatus(fallback ?? runtime.binary).catch(() => null) : null;
     const value = { enabled, runtimeVersion: runtime.version, runtimeSource: runtime.source, runtimePath: runtime.appPath ?? runtime.binary,
-      runtimeInstalled: runtime.installed || Boolean(fallback), ...(fallback ? { runtimeFallback: true } : {}), addon,
+      runtimeInstalled: runtime.installed || Boolean(fallback), ...(fallback ? { runtimeFallback: true } : {}),
+      ...(runtime.optedOut ? { runtimeOptedOut: true, runtimeRecovery: runtime.recovery } : {}),
+      ...(runtime.conflict ? { runtimeConflict: true, runtimeRecovery: runtime.recovery } : {}), addon,
       ...(process.platform === "darwin" ? { lockedUse, ...(lockedUseBlocker(lockedUse) ? { lockedUseBlocker: lockedUseBlocker(lockedUse) } : {}) } : {}) };
     if (args.includes("--json")) return `${JSON.stringify(value)}\n`;
     return `Computer use: ${enabled ? "allowed here (turn it on for this device on the Frely connections page)" : "blocked on this device (run `frely link computer on` to allow it)"}\nRuntime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)}), ${runtime.installed ? "installed" : fallback ? "previous verified runtime remains available" : `not installed yet; it installs on first use`}\nPath: ${runtime.appPath ?? runtime.binary}\n${process.platform === "darwin" ? formatLockedUse(lockedUse) : ""}`;
