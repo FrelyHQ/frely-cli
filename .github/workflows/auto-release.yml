@@ -29,7 +29,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       vars.AUTO_RELEASE_ENABLED == 'true' &&
       vars.AUTO_RELEASE_DISABLED != 'true'
-    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
+    runs-on: ${{ fromJSON(vars.CLI_LANE_LINUX_RUNNER || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v5
         with:

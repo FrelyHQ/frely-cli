@@ -1,6 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { runTaskDispatch, TASK_DISPATCH_TOOL } from "../task/task-dispatch.js";
 import { controlLocalTask, LOCAL_TASK_CONTROL_TOOL } from "../task/report.js";
+import { applyLocalTaskApproval, LOCAL_TASK_APPROVE_APPLY_TOOL, LOCAL_TASK_APPROVE_PREPARE_TOOL, LOCAL_TASK_TOOL, prepareLocalTaskApproval, runLocalTask } from "../task/local-task-mcp.js";
 import { applySecretDrop, prepareSecretDrop, SECRET_DROP_APPLY_TOOL, SECRET_DROP_PREPARE_TOOL } from "../secret-drop.js";
 import { siteLogin, siteLoginAvailable, SITE_LOGIN_TOOL } from "../vault/site-login.js";
 import { hideSecrets, vaultEnvFor, type VaultEnv } from "../vault/note-env.js";
@@ -143,6 +144,30 @@ export const PORT_SHARE_TOOL_DEF = tool(PORT_SHARE_TOOL, "Share something on thi
 }, { readOnly: false, destructive: true, openWorld: true, idempotent: false });
 
 /** Logs in to a site with the user's Bitwarden vault; listed only where ego lite can run (macOS with ego-browser installed). */
+/**
+ * Device-local tasks (`frely task local`) for agents. Listed always, like read/process: the definitions live on this
+ * computer, not in a workspace. Approval is not this tool's to give on the device: approve/revoke are handled by the
+ * Frely relay approval flow (owner passkey on the web, plus the administrator dialog on macOS for root), which calls
+ * the hidden prepare/apply tools; a direct approve/revoke reaching this device is refused with that explanation.
+ */
+export const LOCAL_TASK_TOOL_DEF = tool(LOCAL_TASK_TOOL, "Manage this computer's local tasks (the same tasks as `frely task local`): commands that run here on a cron schedule, once on request, or as keep-alive services. action=list shows every task with runner, mode, root/localUser, cron/timezone/enabled, nextRunAt, hash, approved and recent runs; show one by name. add creates or (replace=true) replaces a script task: name, command (shell text) or commandFile, absolute cwd, optional cron+timezone+catchUp (once|skip), timeoutSec, description, root=true (runs as root, outside the sandbox) or localUser=true (runs as the owner outside the sandbox, from its cron schedule only; needs cron, and cwd/command files must not be in a folder sandboxed commands can write). Adding a root/localUser task only writes the definition: it is NOT approved and will not run that way until the owner approves. schedule changes cron/timezone/catchUp (enabled may ride along) or pauses/resumes with enabled=false/true and no cron. start runs a task now (keep-alive: starts the service); it refuses an unapproved root task and any localUser task. stop stops a keep-alive service or cancels the run in progress. remove deletes the definition (a root pin may remain; the answer says so). approve/revoke (name, mode=root|local-user) go through the Frely relay approval flow: the owner signs with a passkey on the web and, for root on macOS, confirms the administrator dialog on this computer; on Linux root approval needs the owner's terminal. After asking for approval, read the task back with action=show and check approved=true before starting it or relying on its schedule.", {
+  action: { type: "string", enum: ["list", "show", "add", "schedule", "start", "stop", "remove", "approve", "revoke"] },
+  name: stringSchema("Task name: lower-case letters, digits and dashes. Required except for list."),
+  mode: { type: "string", enum: ["root", "local-user"], description: "approve/revoke only: which approval to ask the owner for." },
+  command: stringSchema("add: the shell command text (at most 16 KiB). Exactly one of command/commandFile."),
+  commandFile: stringSchema("add: file holding the command text, absolute or relative to cwd (at most 16 KiB)."),
+  cwd: stringSchema("add: absolute folder the task runs in; for a sandboxed task it is the only place it can write besides the temp folder."),
+  cron: stringSchema("add/schedule: five-field cron, for example \"30 9 * * *\"."),
+  timezone: stringSchema("IANA time zone for cron, for example Asia/Shanghai. Defaults to this computer's zone."),
+  catchUp: { type: "string", enum: ["once", "skip"], description: "Missed cron slots: run once when back (default) or skip them." },
+  enabled: { type: "boolean", description: "schedule: false pauses, true resumes (without cron), or sets the new cron schedule on/off (with cron)." },
+  timeoutSec: { type: "integer", minimum: 1, maximum: 86400, description: "add: run timeout in seconds (default 3600)." },
+  root: boolSchema(false),
+  localUser: boolSchema(false),
+  replace: boolSchema(false),
+  description: stringSchema("add: one line shown on the web Tasks page."),
+}, { readOnly: false, destructive: true, openWorld: false, idempotent: false });
+
 export const SITE_LOGIN = tool(SITE_LOGIN_TOOL, "Log in to a website in ego lite with the login the user saved in their Frely Bitwarden vault. You never see the password; you get only whether it was submitted. If the vault is locked, call secret_drop with target {\"kind\":\"vault_unlock\"} on this device and give the user the link. If there is no saved login for the site, save one with secret_drop target {\"kind\":\"vault_item\",\"url\":\"<https login page>\"}; the user enters the username and password on the approval page.", { url: stringSchema("The https URL of the login page") }, { readOnly: false, destructive: false, openWorld: true, idempotent: false });
 
 export async function createMcpServer(workspaceInput: string, options: McpRuntimeOptions = {}): Promise<Server> {
@@ -208,6 +233,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
     ...(options.localModels ? [LOCAL_MODELS_TOOL] : []),
     ...(options.portShare ? [PORT_SHARE_TOOL_DEF] : []),
     ...(siteLoginAvailable() ? [SITE_LOGIN] : []),
+    LOCAL_TASK_TOOL_DEF,
     tool("read", "Read the workspace. action=list lists a directory, or returns type/size/mtime for a file; read returns a UTF-8 file (max 1 MiB), or lines startLine..endLine; encoding=base64 returns any file as base64 with its sha256, encoding=image returns a png/jpeg/gif/webp the model can see (both max 1 MiB); search finds `query` in file contents; find matches file names (*, **, ?); roots lists workspace roots. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { action: { type: "string", enum: ["list", "read", "search", "find", "roots"] }, path: stringSchema("Relative path", "."), encoding: { type: "string", enum: ["utf8", "base64", "image"], default: "utf8" }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, query: { type: "string" }, regex: boolSchema(false), caseSensitive: boolSchema(false), maxResults: intSchema(100, 1, 1000), contextLines: intSchema(0, 0, 10) }, { readOnly: true, destructive: false, openWorld: false }),
     tool("edit_file", "Change a UTF-8 workspace file: `content` atomically writes the whole file, creating parent directories (overwrite=true to replace one); `contentBase64` does the same for binary data (max 1 MiB decoded); `edits` replaces line ranges. Delete, move and mkdir with process. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { path: stringSchema("Relative path"), content: { type: "string" }, contentBase64: { type: "string" }, overwrite: boolSchema(false), edits: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", additionalProperties: false, required: ["startLine", "endLine", "replacement"], properties: { startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, replacement: { type: "string" } } } } }, { readOnly: false, destructive: true, openWorld: false, idempotent: false }),
     tool("web_fetch", "Read a public http(s) URL (GET or HEAD, ports 80, 443) from this device's network; private addresses are refused. Read-only: it cannot send a request body. Returns status, content type and body text up to maxBytes. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { url: { type: "string" }, method: { type: "string", enum: ["GET", "HEAD"], default: "GET" }, headers: { type: "object", additionalProperties: { type: "string" } }, maxBytes: intSchema(262144, 1, 1048576), timeoutMs: intSchema(30000, 100, 120000) }, { readOnly: true, destructive: false, openWorld: true }),
@@ -291,6 +317,14 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
       if (name === LOCAL_TASK_CONTROL_TOOL) {
         // Relay-made, never listed: the owner's pause, resume, run now or cron change from the web Tasks page.
         return { content: [{ type: "text" as const, text: JSON.stringify(await controlLocalTask(args)) }] };
+      }
+      if (name === LOCAL_TASK_TOOL) {
+        return { content: [{ type: "text" as const, text: JSON.stringify(await runLocalTask(args)) }] };
+      }
+      if (name === LOCAL_TASK_APPROVE_PREPARE_TOOL || name === LOCAL_TASK_APPROVE_APPLY_TOOL) {
+        // Relay-made, never listed. Prepare is read-only; apply verifies the owner's passkey approval itself before
+        // anything privileged runs, so an agent naming these directly gets nothing without that signature.
+        return { content: [{ type: "text" as const, text: JSON.stringify(name === LOCAL_TASK_APPROVE_PREPARE_TOOL ? await prepareLocalTaskApproval(args) : await applyLocalTaskApproval(args)) }] };
       }
       if (name === SECRET_DROP_PREPARE_TOOL || name === SECRET_DROP_APPLY_TOOL) {
         // Relay-made, never listed. The receipt carries no part of the value; `apply` verifies the owner's passkey approval itself.

@@ -73,7 +73,7 @@ jobs:
             node: 24
           # macOS runs on the maintainer's Mac (runner frely-cli-macos). A fork's pull request never reaches it: it keeps the GitHub-hosted runner.
           - os: macos-latest
-            runner: ${{ github.event.pull_request.head.repo.fork && '"macos-latest"' || '["self-hosted","frely-cli-macos"]' }}
+            runner: ${{ github.event.pull_request.head.repo.fork && '"macos-latest"' || (vars.CLI_LANE_MAC_RUNNER || '"macos-latest"') }}
 
     steps:
       - name: Check out source
