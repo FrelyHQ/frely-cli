@@ -21,23 +21,29 @@ test("a path grant reopens only its own group and never the Frely credential dir
   const withSsh = sensitiveReadPaths(["ssh"]);
   assert.ok(!withSsh.includes("~/.ssh"));
   assert.ok(withSsh.includes("~/.aws"));
-  assert.ok(sensitiveReadPaths(["ssh", "aws", "gcloud", "kube", "gh", "gnupg", "git-credentials", "npm-tokens", "frely"]).includes("~/.config/frely"));
+  assert.ok(sensitiveReadPaths(["ssh", "aws", "gcloud", "kube", "gnupg", "git-credentials", "npm-tokens", "frely"]).includes("~/.config/frely"));
   assert.equal(buildSandboxConfig("/work", ["ssh"]).filesystem?.denyRead?.includes("~/.ssh"), false);
 });
 
 test("a home grant still leaves user services, autostart, global git config and ~/.local/bin unwritable", () => {
   const denied = protectedWriteDenials(["path:~/"]);
-  for (const path of ["~/.config/systemd", "~/.config/environment.d", "~/.config/autostart", "~/.gitconfig", "~/.config/git", "~/.local/bin"]) assert.ok(denied.includes(path), path);
+  for (const path of ["~/.config/systemd", "~/.config/environment.d", "~/.config/autostart", "~/.gitconfig", "~/.local/bin"]) assert.ok(denied.includes(path), path);
 });
 
-test("the Admin session directory is closed to commands until friday-admin is approved, then readable and writable", () => {
-  assert.ok(sensitiveReadPaths().includes("~/.config/friday-relay"));
-  assert.ok(protectedWriteDenials([]).includes("~/.config/friday-relay"));
-  assert.ok(!sensitiveReadPaths(["friday-admin"]).includes("~/.config/friday-relay"));
-  assert.ok(!protectedWriteDenials(["friday-admin"]).includes("~/.config/friday-relay"));
-  assert.ok(writablePaths(["friday-admin"]).includes("~/.config/friday-relay"));
-  assert.ok(sensitiveReadPaths(["friday-admin"]).includes("~/.config/frely"));
-  assert.deepEqual(pathGrantsFromMeta({ [PATH_GRANTS_META_KEY]: ["friday-admin"] }), ["friday-admin"]);
+test("~/.config is an ordinary path: only Frely's own credentials and autostart locations under it stay closed", () => {
+  for (const path of ["~/.config/gh", "~/.config/gcloud", "~/.config/friday-relay", "~/.config/fish", "~/.config/git"]) {
+    assert.ok(!sensitiveReadPaths().includes(path), path);
+    assert.ok(!protectedWriteDenials([]).includes(path), path);
+  }
+  // The macOS gcloud folder outside ~/.config stays a credential store, and ~/.config/frely stays never-openable.
+  assert.ok(sensitiveReadPaths().includes("~/Library/Application Support/gcloud"));
+  assert.ok(sensitiveReadPaths().includes("~/.config/frely"));
+  assert.ok(protectedWriteDenials([]).includes("~/.config/frely"));
+  for (const path of ["~/.config/systemd", "~/.config/autostart", "~/.config/environment.d"]) assert.ok(protectedWriteDenials([]).includes(path), path);
+  assert.equal(deniedReadReference("ls ~/.config/gh"), undefined);
+  assert.deepEqual(deniedReadReference("ls ~/.ssh"), { path: "~/.ssh", group: "ssh" });
+  // Retired grant names are unknown now and dropped.
+  assert.deepEqual(pathGrantsFromMeta({ [PATH_GRANTS_META_KEY]: ["retired-group"] }), []);
 });
 
 test("path grants are read from the relay's _meta key and unknown names are dropped", () => {
@@ -68,7 +74,7 @@ test("custom writable paths: any absolute directory, protected paths only when n
     // Autostart locations are never writable, even when named exactly.
     "path:~/Library/LaunchAgents", "path:/Library/LaunchAgents", "path:/Library/LaunchDaemons", "path:~/.config/systemd", "path:~/.config/autostart", "path:~/.config/environment.d",
     // Places run outside the sandbox later: user services and their environment, autostart, global git config, ~/.local/bin.
-    "path:~/.config/systemd/user", "path:~/.config/environment.d/frely", "path:~/.config/autostart/x", "path:~/.config/git/hooks", "path:~/.local/bin/tools",
+    "path:~/.config/systemd/user", "path:~/.config/environment.d/frely", "path:~/.config/autostart/x", "path:~/.local/bin/tools",
   ];
   for (const name of refused) assert.equal(customWritePath(name), undefined, name);
   // A parent of a protected path is a normal grant (the protection is applied by protectedWriteDenials); so is the home directory.

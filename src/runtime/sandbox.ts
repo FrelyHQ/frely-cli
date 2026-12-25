@@ -50,19 +50,12 @@ import { EGO_MACH_SERVICES, egoAuditLine, egoExecCommand, egoOptInPath, egoSandb
 export const SENSITIVE_PATH_GROUPS: Readonly<Record<string, readonly string[]>> = {
   ssh: ["~/.ssh"],
   aws: ["~/.aws"],
-  gcloud: ["~/.config/gcloud", "~/Library/Application Support/gcloud"],
+  gcloud: ["~/Library/Application Support/gcloud"],
   kube: ["~/.kube"],
-  gh: ["~/.config/gh"],
   gnupg: ["~/.gnupg"],
   "git-credentials": ["~/.git-credentials", "~/.netrc"],
   "npm-tokens": ["~/.npmrc", "~/.pypirc", "~/.cargo/credentials.toml"],
 };
-
-/**
- * Saved Admin API sessions and the Owner email profile (friday-relay scripts). Unlike the cache groups this is also unreadable until
- * the owner approves `friday-admin`, which opens it for reading and writing: the saved session works as a login for its lifetime.
- */
-const ADMIN_SESSION_PATHS: readonly string[] = ["~/.config/friday-relay"];
 
 /**
  * Build-tool cache directories a remote client may be allowed to write after the owner approves them on the web.
@@ -76,7 +69,6 @@ export const WRITABLE_PATH_GROUPS: Readonly<Record<string, readonly string[]>> =
   "cargo-cache": ["~/.cargo/registry", "~/.cargo/git"],
   cocoapods: ["~/.cocoapods", "~/Library/Caches/CocoaPods"],
   "user-cache": ["~/.cache", "~/Library/Caches"],
-  "friday-admin": [...ADMIN_SESSION_PATHS],
 };
 
 /**
@@ -94,13 +86,13 @@ const CUSTOM_PATH_PREFIX = "path:";
  * (`path:~/.ssh`) lifts the denial for that path; a parent or a sub-path does not.
  */
 export const PROTECTED_PATHS: readonly string[] = [
-  "~/.ssh", "~/.gnupg", "~/.aws", "~/.kube", "~/.docker", "~/.config/gcloud", "~/.config/gh",
-  "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.zlogin", "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.profile", "~/.config/fish",
+  "~/.ssh", "~/.gnupg", "~/.aws", "~/.kube", "~/.docker",
+  "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.zlogin", "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.profile",
   "~/.git-credentials", "~/.netrc", "~/.npmrc", "~/.pypirc",
   "~/.cargo/credentials.toml", "~/Library/Application Support/gcloud",
   // Started by git outside the sandbox: global git config (fsmonitor, hooksPath), and a directory that is usually early on PATH.
   // (Autostart locations are in AUTOSTART_PATHS: never writable, not even by an exact grant.)
-  "~/.gitconfig", "~/.config/git", "~/.local/bin",
+  "~/.gitconfig", "~/.local/bin",
 ];
 /**
  * Autostart locations (launch agents/daemons, systemd user units and their environment, desktop autostart): anything written here
@@ -142,8 +134,7 @@ export function customWritePath(name: string): string | undefined {
 /** Paths a sandboxed command may never write: every protected path except those named exactly by an approved grant, plus Frely's own credentials. */
 export function protectedWriteDenials(allowedGroups: readonly string[]): string[] {
   const granted = new Set(allowedGroups.flatMap((name) => customWritePath(name) ?? []));
-  const adminOpen = allowedGroups.includes("friday-admin");
-  return [...PROTECTED_PATHS.filter((protectedPath) => !granted.has(expanded(protectedPath))), ...(adminOpen ? [] : ADMIN_SESSION_PATHS), ...neverWritablePaths()];
+  return [...PROTECTED_PATHS.filter((protectedPath) => !granted.has(expanded(protectedPath))), ...neverWritablePaths()];
 }
 
 /** Whether `name` is a grant name this CLI understands. */
@@ -168,7 +159,6 @@ export function sensitiveReadPaths(allowedGroups: readonly string[] = []): strin
   const allowed = new Set(allowedGroups);
   return [
     ...Object.entries(SENSITIVE_PATH_GROUPS).filter(([name]) => !allowed.has(name)).flatMap(([, paths]) => paths),
-    ...(allowed.has("friday-admin") ? [] : ADMIN_SESSION_PATHS),
     ...alwaysDeniedReadPaths(),
   ];
 }
@@ -607,7 +597,6 @@ export function deniedReadReference(command: string, allowedGroups: readonly str
   const allowed = new Set(allowedGroups);
   const candidates: DeniedRead[] = [
     ...Object.entries(SENSITIVE_PATH_GROUPS).filter(([name]) => !allowed.has(name)).flatMap(([group, paths]) => paths.map((path) => ({ path, group }))),
-    ...(allowed.has("friday-admin") ? [] : ADMIN_SESSION_PATHS.map((path) => ({ path, group: "friday-admin" }))),
     ...alwaysDeniedReadPaths().map((path) => ({ path, group: null })),
   ];
   return candidates.find(({ path }) => commandNamesPath(command, path));
@@ -701,7 +690,7 @@ export function sandboxDenialHint(stderr: string, command?: string, exitCode?: n
   if (/\.git[\\/]config\b/u.test(text) && DENIAL_TEXT.test(text)) {
     hints.push("Writing .git/config is allowed in run_command for a .git directory inside the workspace, and never in start_process (run it with run_command instead).");
   }
-  const groups = [...Object.entries(SENSITIVE_PATH_GROUPS), ["friday-admin", ADMIN_SESSION_PATHS] as const]
+  const groups = Object.entries(SENSITIVE_PATH_GROUPS)
     .filter(([, paths]) => paths.some((path) => commandNamesPath(text, path))).map(([group]) => group);
   if (groups.length > 0) {
     hints.push(`The Frely command sandbox hides these credential folders until the device owner approves them. Call request_permission with ${resourceArgument(groups)}, the reason and this exact command; the owner approves it on the web. Then run the same command again.`);
