@@ -16,6 +16,7 @@ import { ProcessManager, type ProcessExit } from "./process-manager.js";
 import { CommandFailedError, type CommandTiming } from "./process-tree.js";
 import { CommandRecordStore, commandFingerprint, type CommandRecord } from "./command-records.js";
 import { FairRwScheduler } from "./scheduler.js";
+import { parsePlanOnFailure, parsePlanSteps, PLAN_DEFAULT_BUDGET_MS, PLAN_MAX_STEPS, runPlan } from "./execution-plan.js";
 import { safeEnv, Workspace } from "./workspace.js";
 
 /** A read that should reach the model as an MCP image block next to its text metadata. */
@@ -237,7 +238,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
     tool("read", "Read the workspace. action=list lists a directory, or returns type/size/mtime for a file; read returns a UTF-8 file (max 1 MiB), or lines startLine..endLine; encoding=base64 returns any file as base64 with its sha256, encoding=image returns a png/jpeg/gif/webp the model can see (both max 1 MiB); search finds `query` in file contents; find matches file names (*, **, ?); roots lists workspace roots. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { action: { type: "string", enum: ["list", "read", "search", "find", "roots"] }, path: stringSchema("Relative path", "."), encoding: { type: "string", enum: ["utf8", "base64", "image"], default: "utf8" }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, query: { type: "string" }, regex: boolSchema(false), caseSensitive: boolSchema(false), maxResults: intSchema(100, 1, 1000), contextLines: intSchema(0, 0, 10) }, { readOnly: true, destructive: false, openWorld: false }),
     tool("edit_file", "Change a UTF-8 workspace file: `content` atomically writes the whole file, creating parent directories (overwrite=true to replace one); `contentBase64` does the same for binary data (max 1 MiB decoded); `edits` replaces line ranges. Delete, move and mkdir with process. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { path: stringSchema("Relative path"), content: { type: "string" }, contentBase64: { type: "string" }, overwrite: boolSchema(false), edits: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", additionalProperties: false, required: ["startLine", "endLine", "replacement"], properties: { startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 }, replacement: { type: "string" } } } } }, { readOnly: false, destructive: true, openWorld: false, idempotent: false }),
     tool("web_fetch", "Read a public http(s) URL (GET or HEAD, ports 80, 443) from this device's network; private addresses are refused. Read-only: it cannot send a request body. Returns status, content type and body text up to maxBytes. Docs: https://github.com/FrelyHQ/frely-cli#local-execution-boundaries", { url: { type: "string" }, method: { type: "string", enum: ["GET", "HEAD"], default: "GET" }, headers: { type: "object", additionalProperties: { type: "string" } }, maxBytes: intSchema(262144, 1, 1048576), timeoutMs: intSchema(30000, 100, 120000) }, { readOnly: true, destructive: false, openWorld: true }),
-    tool("process", "Run shell commands as the current OS user, inside the OS sandbox, and refused when this device cannot sandbox them unless the owner turned the sandbox off: credential folders blocked (ask with request_permission), writes limited to workspace and temp, network to HTTP(S) and ssh (the connection needs no approval, but reading ~/.ssh config and keys does: request_permission resource=ssh). action=run waits up to timeoutMs and returns output; start returns an id for longer tasks; read returns output after stdoutCursor/stderrCursor; write sends `input` to stdin; list; stop; status returns the record of an earlier run or start (state, exit code, output tail) by idempotencyKey or processId, or the recent ones. Give run or start an idempotencyKey to retry safely: the same key with the same command never runs twice, a repeat returns the stored result (a command stopped before it finished may run again). concurrency=exclusive for commands that change shared repo, dependency or build state.", { action: { type: "string", enum: ["run", "start", "read", "write", "list", "stop", "status"] }, command: { type: "string" }, cwd: stringSchema("Relative path", "."), timeoutMs: intSchema(30000, 100, 120000), concurrency: { type: "string", enum: ["parallel", "exclusive"], default: "parallel" }, idempotencyKey: stringSchema("run/start: a key you choose (1-128 of letters, digits, . _ : -) so a retried call never runs the command twice; status: look the record up by it."), processId: { type: "string" }, stdoutCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), stderrCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), input: { type: "string" }, vaultItem: stringSchema("run/start only: name of a Bitwarden secure note on this device; its fields become environment variables of the command (values never shown; replaced with *** in output). Save one with secret_drop target vault_item name+fields.") }, { readOnly: false, destructive: true, openWorld: true, idempotent: false }),
+    tool("process", "Run shell commands as the current OS user, inside the OS sandbox, and refused when this device cannot sandbox them unless the owner turned the sandbox off: credential folders blocked (ask with request_permission), writes limited to workspace and temp, network to HTTP(S) and ssh (the connection needs no approval, but reading ~/.ssh config and keys does: request_permission resource=ssh). action=run waits up to timeoutMs and returns output; start returns an id for longer tasks; read returns output after stdoutCursor/stderrCursor; write sends `input` to stdin; list; stop; status returns the record of an earlier run or start (state, exit code, output tail) by idempotencyKey or processId, or the recent ones. Give run or start an idempotencyKey to retry safely: the same key with the same command never runs twice, a repeat returns the stored result (a command stopped before it finished may run again). action=plan runs `steps` (1-20 commands, each with its own timeoutMs and maxOutputBytes, optionally a name) one after the other in a single call and returns every step's status, exit code and output; onFailure=stop (default) skips the rest after a step that did not finish ok, continue runs them all; planTimeoutMs bounds the whole plan; plan takes no vaultItem or idempotencyKey. concurrency=exclusive for commands that change shared repo, dependency or build state.", { action: { type: "string", enum: ["run", "start", "plan", "read", "write", "list", "stop", "status"] }, command: { type: "string" }, cwd: stringSchema("Relative path", "."), timeoutMs: intSchema(30000, 100, 120000), concurrency: { type: "string", enum: ["parallel", "exclusive"], default: "parallel" }, idempotencyKey: stringSchema("run/start: a key you choose (1-128 of letters, digits, . _ : -) so a retried call never runs the command twice; status: look the record up by it."), steps: { type: "array", minItems: 1, maxItems: PLAN_MAX_STEPS, description: "plan only: the commands to run in order.", items: { type: "object", additionalProperties: false, required: ["command"], properties: { command: { type: "string" }, name: { type: "string", maxLength: 80, description: "A label for the step in the result." }, timeoutMs: intSchema(30000, 100, 120000), maxOutputBytes: intSchema(65536, 1024, 1048576) } } }, onFailure: { type: "string", enum: ["stop", "continue"], default: "stop", description: "plan only: what to do after a step that did not finish ok." }, planTimeoutMs: intSchema(PLAN_DEFAULT_BUDGET_MS, 1000, 120000), processId: { type: "string" }, stdoutCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), stderrCursor: intSchema(0, 0, Number.MAX_SAFE_INTEGER), input: { type: "string" }, vaultItem: stringSchema("run/start only: name of a Bitwarden secure note on this device; its fields become environment variables of the command (values never shown; replaced with *** in output). Save one with secret_drop target vault_item name+fields.") }, { readOnly: false, destructive: true, openWorld: true, idempotent: false }),
   ] }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -446,7 +447,8 @@ async function dispatch(
     }
   };
   const read = <T>(work: () => Promise<T>) => workspaceScheduler.read(guarded(work), signal);
-  const write = <T>(work: () => Promise<T>) => workspaceScheduler.write(guarded(work), signal);
+  // A file write waits for an exclusive command, and an exclusive command waits for it, without taking one of the command places.
+  const write = <T>(work: () => Promise<T>) => commandScheduler.shared(() => workspaceScheduler.write(guarded(work), signal), signal);
   const processRead = <T>(work: () => Promise<T>) => processScheduler.read(guarded(work), signal);
 
   // Special case: workspace_info returns {root, workspaces} for all workspaces
@@ -461,7 +463,7 @@ async function dispatch(
   // Merged tools route to the former per-action tools, which still answer under their old names.
   const merged = ({
     read: { list: "list_directory", read: "read_file", search: "search_files", find: "find_files", roots: "workspace_info" },
-    process: { run: "run_command", start: "start_process", list: "list_processes", read: "read_process", write: "write_process", stop: "stop_process", status: "process_status" },
+    process: { run: "run_command", start: "start_process", list: "list_processes", read: "read_process", write: "write_process", stop: "stop_process", status: "process_status", plan: "run_plan" },
   } as Record<string, Record<string, string>>)[name];
   if (merged) {
     const action = textArg(args, "action");
@@ -516,7 +518,7 @@ async function dispatch(
   // For all other tools, resolve the workspace based on the input path/cwd
   const resolved = await routed(() => resolveWorkspace(
     workspaces as Map<string, Workspace>,
-    name === "run_command" || name === "start_process" ? textArg(args, "cwd", ".") : (name === "move_path" ? textArg(args, "from", ".") : textArg(args, "path", ".")),
+    name === "run_command" || name === "start_process" || name === "run_plan" ? textArg(args, "cwd", ".") : (name === "move_path" ? textArg(args, "from", ".") : textArg(args, "path", ".")),
     granted,
   ));
   const workspace = resolved.workspace.withGrants(pathGrants), relativeInput = resolved.relativeInput;
@@ -589,11 +591,35 @@ async function dispatch(
     const cwdArg = textArg(args, "cwd", ".");
     return runOnce(records, { key, fingerprint: commandFingerprint(["run", command, cwdArg, optionalTextArg(args, "vaultItem") ?? null]), command, cwd: cwdArg }, execute, signal, vault?.secrets);
   }
+  if (name === "run_plan") {
+    if (args.vaultItem !== undefined) throw new Error("plan does not take vaultItem: run the step with action=run.");
+    if (args.idempotencyKey !== undefined) throw new Error("plan does not take idempotencyKey: use run or start for a command that must not run twice.");
+    const steps = parsePlanSteps(args.steps);
+    const onFailure = parsePlanOnFailure(args.onFailure);
+    const budgetMs = intArg(args, "planTimeoutMs", PLAN_DEFAULT_BUDGET_MS, 1000, 120000);
+    let started = false;
+    const entered = performance.now();
+    const work = () => {
+      started = true;
+      timing.queueMs = Math.round(performance.now() - entered);
+      return runPlan(steps, { onFailure, budgetMs: budgetMs - timing.queueMs, signal, runStep: (command, timeoutMs) => workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env) });
+    };
+    // Waiting for a place counts against the plan's own time, as it does for a single command.
+    const queueLimit = AbortSignal.timeout(budgetMs);
+    const queued = AbortSignal.any([signal, queueLimit]);
+    const run = concurrencyArg(args) === "exclusive" ? commandScheduler.write(guarded(work), queued) : commandScheduler.read(guarded(work), queued);
+    return run.catch((error: unknown) => {
+      if (!started) timing.queueMs = Math.round(performance.now() - entered);
+      if (!started && queueLimit.aborted && !signal.aborted) throw new Error(`The device is busy: the plan waited ${budgetMs} ms for other commands to finish and did not start. Try again, or use process start for long commands.`);
+      throw error;
+    });
+  }
   if (name === "start_process") {
     const command = textArg(args, "command");
     const key = idempotencyKeyArg(args);
     const cwdArg = textArg(args, "cwd", ".");
-    return processRead(async () => {
+    // Starting a process waits for an exclusive command like any other command does, without taking one of the command places.
+    return commandScheduler.shared(() => processRead(async () => {
       const begun = records ? await records.begin({ kind: "start", ...(key === undefined ? {} : { key }), fingerprint: commandFingerprint(["start", command, cwdArg, optionalTextArg(args, "vaultItem") ?? null]), command, cwd: cwdArg }) : undefined;
       if (begun?.outcome === "conflict") throw new Error(KEY_CONFLICT);
       if (begun?.outcome === "existing") return replayStart(begun.record, processes);
@@ -607,7 +633,7 @@ async function dispatch(
         if (begun) records!.finish(begun.record.id, { state: "aborted", reason: errorText(error, vault?.secrets) });
         throw error;
       }
-    });
+    }), signal);
   }
   throw new Error(`Unknown tool: ${name}`);
 }

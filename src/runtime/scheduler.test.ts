@@ -62,3 +62,42 @@ test("an aborted signal does not affect a job that already started", async () =>
   controller.abort();
   assert.equal(await started, "done");
 });
+
+test("shared work does not take a command place, so slow commands filling the places do not hold it up", async () => {
+  const scheduler = new FairRwScheduler(1);
+  let release!: () => void;
+  const slow = scheduler.read(() => new Promise<void>((resolve) => { release = resolve; }));
+  const queuedBehind = scheduler.read(async () => "second command");
+  const shared = await scheduler.shared(async () => "file write");
+  assert.equal(shared, "file write");
+  release();
+  await slow;
+  assert.equal(await queuedBehind, "second command");
+});
+
+test("an exclusive job waits for shared work, and shared work that arrives after it waits for the exclusive job", async () => {
+  const scheduler = new FairRwScheduler(4);
+  const events: string[] = [];
+  let finishShared!: () => void;
+  const first = scheduler.shared(() => new Promise<void>((resolve) => { finishShared = () => { events.push("shared 1 done"); resolve(); }; }));
+  const exclusive = scheduler.write(async () => { events.push("exclusive ran"); });
+  const later = scheduler.shared(async () => { events.push("shared 2 ran"); });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(events, []);
+  finishShared();
+  await Promise.all([first, exclusive, later]);
+  assert.deepEqual(events, ["shared 1 done", "exclusive ran", "shared 2 ran"]);
+});
+
+test("shared work that is still waiting leaves when its signal aborts", async () => {
+  const scheduler = new FairRwScheduler(4);
+  let release!: () => void;
+  const running = scheduler.read(() => new Promise<void>((resolve) => { release = resolve; }));
+  const exclusive = scheduler.write(async () => undefined);
+  const controller = new AbortController();
+  const waiting = scheduler.shared(async () => "never", controller.signal);
+  controller.abort(new Error("gone"));
+  await assert.rejects(waiting, /gone/u);
+  release();
+  await Promise.all([running, exclusive]);
+});
