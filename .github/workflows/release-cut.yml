@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   cut:
-    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
+    runs-on: ${{ fromJSON(vars.CLI_LANE_LINUX_RUNNER || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v5
         with:

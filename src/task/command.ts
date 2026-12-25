@@ -11,7 +11,7 @@ import { cancelTaskRun, defaultManagerDeps, describeRun, startTask, TaskError, w
 import { effectiveTaskStatus, listTaskRuns, resolveTaskRun, taskLogPath } from "./run-store.js";
 import { nextCronTime, parseCron } from "./cron.js";
 import { startKeepAlive, stopKeepAlive } from "./keep-alive.js";
-import { localUserApprovalKey, localUserPins, localUserWritableRefusal } from "./local-user.js";
+import { localUserApprovalKey, localUserPins, localUserWritableRefusal, writeLocalUserApproval } from "./local-user.js";
 import { approveCommand, approveShell, isRootApproved, privilegedStep, revokeCommand, revokeShell, rootPlatform, rootScriptText, type RootApprovalDeps } from "./root.js";
 import { createInterface } from "node:readline/promises";
 import { homedir } from "node:os";
@@ -433,12 +433,7 @@ async function approveLocalUser(args: string[], io: TaskIo): Promise<number> {
     const answer = await askTerminal('Type "yes" to approve this command and schedule: ');
     if (answer.trim().toLowerCase() !== "yes") return fail("Not approved.");
   }
-  await updateDefinitions((current) => current.map((item) => {
-    if (item.name !== definition.name) return item;
-    if (!revoke && localUserApprovalKey(item) !== key) throw new Error("This task or a file it runs changed while you were reviewing it; approve again.");
-    const { localUserApproval: _prior, localUserPins: _priorPins, ...rest } = item;
-    return { ...rest, ...(revoke || key === undefined ? {} : { localUserApproval: key, localUserPins: pins }) };
-  }));
+  await writeLocalUserApproval(definition.name, revoke || key === undefined ? null : { key, pins });
   io.out(revoke ? "Local-user approval revoked.\n" : "Approved for the local schedule only.\n");
   return EXIT.ok;
 }

@@ -3,6 +3,7 @@ import { nextCronTime, parseCron } from "./cron.js";
 import { buildSchedule, getDefinition, listDefinitions, updateDefinitions, type TaskDefinition } from "./definition.js";
 import { defaultManagerDeps, startTask, type ManagerDeps } from "./manager.js";
 import { keepAliveFacts, readKeepAliveState, restartKeepAlive, startKeepAlive, stopKeepAlive } from "./keep-alive.js";
+import { localUserApprovalKey } from "./local-user.js";
 import { effectiveTaskStatus, listTaskRuns } from "./run-store.js";
 
 /**
@@ -61,12 +62,16 @@ export async function localTasksReport(now = Date.now()): Promise<LocalTaskRepor
 /** Relay-made hidden tool: the owner's web actions on a local task. Only the schedule changes; the definition (command, sites, folder) never does, so no new approval is needed. */
 export const LOCAL_TASK_CONTROL_TOOL = "task_local_control";
 
-export async function controlLocalTask(args: Record<string, unknown>, deps: ManagerDeps = defaultManagerDeps): Promise<Record<string, unknown>> {
+export async function controlLocalTask(args: Record<string, unknown>, deps: ManagerDeps = defaultManagerDeps, options: { allowLocalUser?: boolean } = {}): Promise<Record<string, unknown>> {
   const action = args.action;
   const name = typeof args.name === "string" ? args.name : "";
   const definition: TaskDefinition | undefined = name ? await getDefinition(name) : undefined;
   if (!definition) throw new Error("No task with that name on this computer.");
-  if (definition.localUser === true) throw new Error("This task uses the device owner’s local-user schedule. Manage it at a terminal on this computer.");
+  // The web Tasks page never touches a local-user task. The agent-facing local_task tool may pause/resume/reschedule
+  // one (allowLocalUser, schedule actions only): the approval covers the schedule, so a change un-approves it below.
+  if (definition.localUser === true && !(options.allowLocalUser && (action === "pause" || action === "resume" || action === "schedule"))) {
+    throw new Error("This task uses the device owner’s local-user schedule. Manage it at a terminal on this computer.");
+  }
   if (action === "stop" || action === "start" || action === "restart" || (action === "run" && definition.keepAlive)) {
     if (!definition.keepAlive) throw new Error(`${name} is not a keep-alive service.`);
     if (action === "stop") { await stopKeepAlive(name); return { status: "stopped" }; }
@@ -83,16 +88,21 @@ export async function controlLocalTask(args: Record<string, unknown>, deps: Mana
   let next: TaskDefinition;
   if (action === "schedule") {
     if (typeof args.cron !== "string") throw new Error("cron is required.");
-    next = { ...definition, schedule: buildSchedule(args.cron, typeof args.timezone === "string" && args.timezone ? args.timezone : undefined, now, definition.schedule?.catchUp) };
+    const built = buildSchedule(args.cron, typeof args.timezone === "string" && args.timezone ? args.timezone : undefined, now,
+      typeof args.catchUp === "string" && args.catchUp ? args.catchUp : definition.schedule?.catchUp);
+    next = { ...definition, schedule: typeof args.enabled === "boolean" ? { ...built, enabled: args.enabled } : built };
   } else {
     if (!definition.schedule) throw new Error(`${name} has no schedule.`);
     next = { ...definition, schedule: { ...definition.schedule, enabled: action === "resume", ...(action === "resume" ? { since: now.toISOString() } : {}) } };
   }
   await updateDefinitions((current) => current.map((item) => {
     if (item.name !== name) return item;
-    if (item.localUser || item.hash !== definition.hash || JSON.stringify(item.schedule) !== JSON.stringify(definition.schedule)) throw new Error("The task changed; retry with its current definition.");
-    const { schedule: _prior, ...rest } = item;
-    return { ...rest, ...(next.schedule ? { schedule: next.schedule } : {}), updatedAt: now.toISOString() };
+    if ((item.localUser && !options.allowLocalUser) || item.hash !== definition.hash || JSON.stringify(item.schedule) !== JSON.stringify(definition.schedule)) throw new Error("The task changed; retry with its current definition.");
+    const { schedule: _prior, localUserApproval, localUserPins: pins, ...rest } = item;
+    const revised = { ...rest, ...(next.schedule ? { schedule: next.schedule } : {}), updatedAt: now.toISOString() };
+    // Pausing keeps a local-user approval; a schedule it does not cover drops it, exactly as the terminal schedule command does.
+    return localUserApproval !== undefined && localUserApproval === localUserApprovalKey(revised)
+      ? { ...revised, localUserApproval, ...(pins === undefined ? {} : { localUserPins: pins }) } : revised;
   }));
   return { status: "updated" };
 }

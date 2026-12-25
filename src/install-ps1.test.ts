@@ -30,6 +30,16 @@ test("install.ps1 stops the service before replacing and keeps the verified down
   assert.ok(installer.includes("mcp service start"));
 });
 
+test("installers carry an install intent through sign-in into the Skill install", () => {
+  const sh = readFileSync("install.sh", "utf8");
+  for (const text of [installer, sh]) {
+    assert.ok(text.includes("FRELY_INSTALL_INTENT"));
+    assert.ok(text.includes("item install --intent"));
+  }
+  assert.ok(sh.includes("--intent"));
+  assert.ok(installer.includes("$Intent"));
+});
+
 test("installers warn when an older frely earlier on PATH wins", () => {
   assert.ok(installer.includes("not the one just installed"));
   assert.ok(readFileSync("install.sh", "utf8").includes("not the one just installed"));
