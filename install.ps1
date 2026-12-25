@@ -1,10 +1,13 @@
-param([switch]$Quiet, [string]$Email, [switch]$InstallOnly)
+param([switch]$Quiet, [string]$Email, [switch]$InstallOnly, [string]$Intent)
 $ErrorActionPreference = 'Stop'
 # -Quiet (agents): print only the one-line result, warnings and errors. -Email: after installing, send the sign-in code mail.
+# -Intent CODE (or FRELY_INSTALL_INTENT): an install link's code; after installing and signing in, claim it and continue that Skill's install.
 function Say([string]$text) { if (-not $Quiet) { Write-Output $text } }
 if ($Email) {
   if ($Email.Length -gt 254 -or $Email -notmatch '^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$') { throw '-Email must be a plain address like name@example.com.' }
 }
+if (-not $Intent) { $Intent = $env:FRELY_INSTALL_INTENT }
+if ($Intent -and $Intent -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$') { throw '-Intent must be the install code from the product page (letters, digits, - and _); copy the whole install command from the page and run it again. Nothing was claimed.' }
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 if ($architecture -notin @('x64', 'arm64')) { throw 'This Windows CPU architecture has no Frely release artifact.' }
 $asset = "frely-windows-$architecture.exe"
@@ -267,12 +270,32 @@ try {
   }
   Say 'Basic commands require no keyring setup. MCP authorization begins with frely link on.'
   # Sign-in step 1: the mail goes out now so the user only has to read the 6 digits back (finish with: frely login --code <code> --host <host>).
+  # With an install intent the sign-in is waited for here, so the same pasted command continues into the Skill install. An existing sign-in is reused.
   if ($Email) {
-    $loginArgs = @('login', '--email', $Email, '--no-wait'); if ($Quiet) { $loginArgs += '--quiet' }
+    $loginArgs = @('login', '--email', $Email); if (-not $Intent -or $InstallOnly) { $loginArgs += '--no-wait' }; if ($Quiet) { $loginArgs += '--quiet' }
     & $target @loginArgs
-    if ($LASTEXITCODE -ne 0) { throw "Frely was installed, but the sign-in code could not be sent. Run: `"$target`" login --email $Email --no-wait" }
+    if ($LASTEXITCODE -ne 0) {
+      if ($Intent -and -not $InstallOnly) { throw "Frely was installed, but sign-in did not finish, so the install link was not claimed. Finish with: `"$target`" login --code <code>, then: `"$target`" item install --intent $Intent" }
+      throw "Frely was installed, but the sign-in code could not be sent. Run: `"$target`" login --email $Email --no-wait"
+    }
   } elseif (-not $InstallOnly -and $env:FRELY_SKIP_INSTALL_LOGIN -ne "1" -and -not $Quiet -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected) {
     & $target login --if-needed
     if ($LASTEXITCODE -ne 0) { throw "Frely was installed. Run: `"$target`" login" }
+  }
+  # Install link: claim the intent for the signed-in account and this device, then continue the Skill install
+  # (waiting for the web payment first when unpaid). A refusal prints its concrete reason, including an
+  # account mismatch, which is never silently rebound.
+  if ($Intent) {
+    if ($InstallOnly) {
+      Write-Warning "Install link not claimed (-InstallOnly). Continue with: `"$target`" item install --intent $Intent"
+    } else {
+      & $target item install --intent $Intent
+      if ($LASTEXITCODE -eq 3) {
+        Write-Warning "Frely is installed; the Skill install is waiting on payment or sign-in above. Finish that step, then run: `"$target`" item install --intent $Intent"
+        exit 3
+      } elseif ($LASTEXITCODE -ne 0) {
+        throw "Frely was installed, but the install link did not finish (see the reason above). Fix that, then run: `"$target`" item install --intent $Intent"
+      }
+    }
   }
 } finally { Remove-Item -LiteralPath $stage -Recurse -Force }
