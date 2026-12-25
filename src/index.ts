@@ -112,6 +112,11 @@ import { runSealedScript } from "./skill/sealed-run.js";
 import { installEntrySkill, ensureEntrySkill } from "./skill/entry.js";
 import { isLinkAgent, LINK_AGENTS, linkLines } from "./skill/agent-links.js";
 import { redeemGift } from "./skill/gift.js";
+import {
+  claimInstallIntent, formatIntentClaim, formatIntentError, formatVersionNotOwned, intentAction,
+  intentFailureReason, reportInstallIntent, resolveIntentCode, versionLineOf, waitForIntentPayment,
+  type IntentClaim,
+} from "./skill/install-intent.js";
 import { callRemoteTool, connectRemoteMcp, installRemoteMcpSkill, isNotASkill, listRemoteTools, mcpClientConfig, parseMcpName, RemoteMcpError } from "./skill/remote-mcp.js";
 import { callCloudTool, callCloudToolAwaiting } from "./cloud.js";
 import { runCloudTaskCommand } from "./cloud-task-command.js";
@@ -127,8 +132,11 @@ import { runUninstall } from "./uninstall.js";
 
 
 
+/** An install intent whose device-side install is running; the top-level catch reports its failure to the server. */
+let pendingIntent: { readonly code: string } | null = null;
+
 const ITEM_PUBLISH_USAGE = "Usage: frely item publish <folder> [--slug <slug>] [--premium <path>]... [--manifest <file>] [--json]";
-const ITEM_INSTALL_USAGE = "Usage: frely item install <username/name[@version]|github:<owner>/<repo>[/<path>][@<ref>]|github.com/<owner>/<repo>|frely.cloud/@<username>/<name>> [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
+const ITEM_INSTALL_USAGE = "Usage: frely item install [<username/name[@version]|github:<owner>/<repo>[/<path>][@<ref>]|github.com/<owner>/<repo>|frely.cloud/@<username>/<name>>] [--host chatgpt|pi|codex|claude-code|workbuddy|codebuddy|generic] [--scope global|project] [--dir <path>] [--gift <code>] [--intent <code>] [--email <address>] [--code <digits>] [--no-wait] [--no-browser] [--replace] [--confirm-requirements] [--config-scope global|project|skip] [--api-key-stdin] [--json]";
 
 /**
  * Where to ask for the current entry Skill text. A relay that cannot be read from the local config, or a configured address that is not
@@ -437,11 +445,11 @@ async function main(): Promise<void> {
       if (folders !== null) {
         const required = await requiredStatusOf(target, folders.map((record) => record.itemId));
         const preflights = await Promise.all(folders.map(async (record) => record.capabilityManifest === undefined ? null : runSkillPreflight(record.capabilityManifest)));
-        const value = { kind: "item", installed: folders.length > 0, folders: folders.map((record, index) => ({ path: record.path, kind: record.kind, version: record.itemVersion ?? null, ...(preflights[index] ? { preflight: preflights[index] } : {}) })), ...(required ? { requiredBy: required } : {}) };
+        const value = { kind: "item", installed: folders.length > 0, folders: folders.map((record, index) => ({ path: record.path, kind: record.kind, version: record.itemVersion ?? null, ...(record.itemSemver ? { semver: record.itemSemver, line: versionLineOf(record.itemSemver) } : {}), ...(preflights[index] ? { preflight: preflights[index] } : {}) })), ...(required ? { requiredBy: required } : {}) };
         const requiredLine = required ? `Required by team ${required.teams.join(", ")} (v${required.version}${required.pinned ? ", locked" : ""}). ${required.reason}\n` : "";
         const preflightLines = preflights.flatMap((preflight) => preflight && preflight.state !== "ready" ? [`${formatPreflight(preflight)}\n`] : []).join("");
         if (json) stdout.write(`${JSON.stringify(value)}\n`);
-        else stdout.write((folders.length === 0 ? "Not installed.\n" : folders.map((record) => `${record.kind}  v${record.itemVersion ?? "?"}  ${record.path}\n`).join("")) + requiredLine + preflightLines);
+        else stdout.write((folders.length === 0 ? "Not installed.\n" : folders.map((record) => `${record.kind}  v${record.itemVersion ?? "?"}${record.itemSemver ? ` (${record.itemSemver}, line ${versionLineOf(record.itemSemver) ?? "?"})` : ""}  ${record.path}\n`).join("")) + requiredLine + preflightLines);
         return;
       }
       const distributionId = await resolveAgentTarget(target, normalizeRelayUrl((await inspectAuth().catch(() => null))?.relayUrl));
@@ -564,8 +572,13 @@ async function main(): Promise<void> {
         if (args.includes("--json")) { stdout.write(`${JSON.stringify(statuses)}\n`); return; }
         if (statuses.length === 0) { stdout.write("No marketplace items installed.\n"); return; }
         for (const status of statuses) {
-          const line = status.state === "available" ? `v${status.installed} installed, v${status.latest} available. To update: frely item update ${status.path}`
-            : status.state === "unknown" ? `installed version unknown, v${status.latest} is current. To refresh: frely item update ${status.path}` : `up to date (v${status.latest})`;
+          const semverNote = status.installedSemver && status.latestSemver
+            ? versionLineOf(status.installedSemver) === versionLineOf(status.latestSemver)
+              ? ` (${status.installedSemver} -> ${status.latestSemver}, a patch inside line ${versionLineOf(status.latestSemver)}, free with your line)`
+              : ` (${status.installedSemver} -> ${status.latestSemver}, a new version line ${versionLineOf(status.latestSemver)}; updating needs that line, a paid upgrade if you do not own it)`
+            : status.latestSemver ? ` (${status.latestSemver})` : "";
+          const line = status.state === "available" ? `v${status.installed} installed, v${status.latest} available${semverNote}. To update: frely item update ${status.path}`
+            : status.state === "unknown" ? `installed version unknown, v${status.latest} is current${semverNote}. To refresh: frely item update ${status.path}` : `up to date (v${status.latest}${status.latestSemver ? `, ${status.latestSemver}` : ""})`;
           stdout.write(`${status.path}: ${line}\n`);
         }
         return;
@@ -636,7 +649,9 @@ async function main(): Promise<void> {
       if (rows.length === 0) { stdout.write("No Skill subscriptions. Subscribe with: frely item subscribe <username/name> [--channel stable|beta]\n"); return; }
       for (const row of rows) {
         const state = row.state === null ? "" : ` — ${SUBSCRIPTION_REASONS[row.state]}${row.state === "pending_confirmation" ? ` ${row.pendingNotices.join("; ")}. Confirm with: frely item subscriptions confirm ${row.installName}` : ""}`;
-        stdout.write(`${row.installName}  ${row.channel}  v${row.version}${row.available ? "" : "  (unavailable)"}${row.needsPass ? "  (needs a pass)" : ""}${state}\n`);
+        const upgrade = row.upgrade && row.ownedLines && !row.ownedLines.includes(row.upgrade.line)
+          ? `  (line ${row.upgrade.line}${row.upgrade.semver ? ` ${row.upgrade.semver}` : ""} available as a paid upgrade${row.upgrade.upgradePriceUsd !== undefined ? ` for $${row.upgrade.upgradePriceUsd}` : ""}; patches in your owned line stay free${row.upgrade.buyUrl ? `; buy: ${row.upgrade.buyUrl}` : ""})` : "";
+        stdout.write(`${row.installName}  ${row.channel}  v${row.version}${row.semver ? ` (${row.semver})` : ""}${row.available ? "" : "  (unavailable)"}${row.needsPass ? "  (needs a pass)" : ""}${upgrade}${state}\n`);
       }
       return;
     }
@@ -835,24 +850,28 @@ async function main(): Promise<void> {
       }
     }
     if (args.includes("--help") || args.includes("-h")) { stdout.write(resolveMenu(["item", "install", "-h"])!.text); return; }
-    let itemRef = args[2];
-    if (!itemRef || itemRef.startsWith("-")) throw new Error(ITEM_INSTALL_USAGE);
+    // With --intent the name may be left out: the claimed intent names the product (the installer's one command).
+    const hasRef = args[2] !== undefined && !args[2].startsWith("-");
+    let itemRef = hasRef ? args[2]! : "";
     // An option this command does not know is an error, not a silent no-op (a host that adds --wait would otherwise think it waited).
-    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--email", "--code", "--config-scope"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait", "--confirm-requirements"]);
-    for (let i = 3; i < args.length; i++) {
+    const valueFlags = new Set(["--host", "--scope", "--dir", "--gift", "--intent", "--email", "--code", "--config-scope"]), plainFlags = new Set(["--api-key-stdin", "--json", "--replace", "--no-browser", "--no-wait", "--confirm-requirements"]);
+    for (let i = hasRef ? 3 : 2; i < args.length; i++) {
       const arg = args[i]!;
       if (valueFlags.has(arg)) { i++; continue; }
       if (!plainFlags.has(arg)) throw new Error(`Unknown option ${arg} for frely item install.\n${ITEM_INSTALL_USAGE}`);
     }
     const gift = option(args, "--gift");
     if (gift !== undefined && !/^fsl_[A-Za-z0-9_-]{32}$/u.test(gift)) throw new Error("--gift takes the share code from the prompt (it starts with fsl_).");
+    const intentCode = resolveIntentCode(option(args, "--intent"));
+    if (!hasRef && intentCode === undefined) throw new Error(ITEM_INSTALL_USAGE);
+    if (intentCode !== undefined && gift !== undefined) throw new Error("--intent and --gift are two different links; run the command from one of them, not both. Nothing was claimed. (reason: intent_gift_conflict)");
     const json = args.includes("--json");
     const host = skillHost(option(args, "--host") ?? "generic");
     const scope = skillScope(option(args, "--scope") ?? "global");
     const dir = option(args, "--dir");
     // A full URL names its source outright: github.com/... is GitHub, frely.cloud/@owner/name is Frely (https:// optional).
     // A plain owner/name resolves Frely first and falls back to GitHub only when Frely has no such item (below).
-    const installSource = parseInstallSource(itemRef);
+    const installSource = hasRef ? parseInstallSource(itemRef) : null;
     if (installSource?.source === "frely") itemRef = installSource.name;
     const plainSource = installSource?.source === "plain" ? installSource : null;
     // A direct GitHub reference installs straight from GitHub: no Frely login, no listing, no gift. Same folder, links and trust flow as a marketplace Skill.
@@ -866,12 +885,14 @@ async function main(): Promise<void> {
     const githubRef = installSource?.source === "github" ? installSource.ref : null;
     if (githubRef !== null) {
       if (gift !== undefined) throw new Error("--gift does not apply to a GitHub Skill.");
+      if (intentCode !== undefined) throw new Error("--intent does not apply to a GitHub Skill; the install link is for a Frely marketplace item. Nothing was claimed. (reason: intent_github_ref)");
       await installGithubAndReport(githubRef, await resolveGithubCommit(githubRef));
       return;
     }
     // Every install path below ends by writing the entry Skill beside the item; ask Frely once for the text this CLI is new enough for.
     const entrySkill = { ...(await entrySkillRelayUrl().then((url) => (url === undefined ? {} : { relayUrl: url }))) };
     const byId = /^creator_distribution_/u.test(itemRef) || /^cloud_skill_|^skill_/u.test(itemRef) || args.includes("--api-key-stdin");
+    if (intentCode !== undefined && byId) throw new Error("--intent needs the item name (username/name), not an id or an API key. Run: frely item install --intent <code>. Nothing was claimed. (reason: intent_id_ref)");
     const noBrowser = args.includes("--no-browser") || process.env.FRELY_NO_BROWSER === "1";
     // Not signed in and given an address: the sign-in code mail names this install, so entering the code is also the owner's approval of it
     // (one verification, no second page). The mail also has a link that enters the same code; this command waits for either way,
@@ -882,7 +903,7 @@ async function main(): Promise<void> {
     if (!byId && installEmail !== undefined && !(await readConfig().then(() => true, () => false))) {
       const relayUrl = normalizeRelayUrl(undefined);
       const wait = !args.includes("--no-wait");
-      const { challenge, resumed } = await startOrResumeEmailLogin(relayUrl, installEmail, undefined, { name: itemRef, ...(gift === undefined ? {} : { gift }) });
+      const { challenge, resumed } = await startOrResumeEmailLogin(relayUrl, installEmail, undefined, { name: itemRef || "the Skill from your install link", ...(gift === undefined ? {} : { gift }) });
       const next = wait
         ? "The user can click the link in the email or give you the 6-digit code. This command keeps waiting (up to 10 minutes) and finishes the install by itself after a click. If it was stopped, run the same command again: it resumes without a new email. With a code: run `frely login --code <code>`, then this command again."
         : "Ask the user for the 6-digit code from the email, run `frely login --code <code>`, then run this same install command again (without --email).";
@@ -925,6 +946,80 @@ async function main(): Promise<void> {
         if (!json) stdout.write(`Email registered: ${step.email}.\n`);
       }
     }
+    // An install link (--intent, or FRELY_INSTALL_INTENT from the installer): claim it for this account and
+    // device first, show the bound account so a wrong-account claim is visible before any charge, then
+    // continue by its state — wait for the web payment, install, or report what is already installed.
+    let intentClaim: IntentClaim | null = null;
+    if (intentCode !== undefined) {
+      const auth = await inspectAuth().catch(() => null);
+      if (!(await readConfig().then(() => true, () => false))) {
+        throw new Error(`This install link needs a Frely sign-in on this computer first, so the purchase binds to the right account. Run frely login --email <your email>, finish the code, then run this command again${hasRef ? "" : " (frely item install --intent <code>)"}. Nothing was claimed or charged. (reason: intent_login_required)`);
+      }
+      const device = await storedDevice().catch(() => null);
+      const claimOnce = () => claimInstallIntent(callCloudTool, { code: intentCode, deviceId: device?.deviceId ?? null, deviceName: hostname() });
+      try {
+        intentClaim = await claimOnce();
+      } catch (error) {
+        throw new Error(formatIntentError(error, itemRef || "this item", auth?.user?.email ?? null));
+      }
+      // The intent names its product; a different name on the command line is a mistake, not an override.
+      if (intentClaim.productRef) {
+        const wanted = itemRef.split("@")[0]!.toLowerCase();
+        if (hasRef && wanted !== intentClaim.productRef.toLowerCase()) {
+          throw new Error(`This install link is for ${intentClaim.productRef}, not ${itemRef}. Nothing was claimed for ${itemRef} or charged. Run: frely item install ${intentClaim.productRef} --intent <code>. (reason: intent_product_mismatch)`);
+        }
+        itemRef = intentClaim.productRef;
+      } else if (!hasRef) {
+        throw new Error("Frely claimed this install link but did not name its product, so there is nothing safe to install. Run the command from the product page, which names it: frely item install <username/name> --intent <code>. (reason: intent_product_unknown)");
+      }
+      if (json) stdout.write(`${JSON.stringify({ state: "intent_claimed", intent: intentClaim, item: itemRef })}\n`);
+      else stdout.write(formatIntentClaim(intentClaim, itemRef));
+      let action = intentAction(intentClaim);
+      if (action === "done") {
+        const folders = intentClaim.productId ? await installsOfItem(intentClaim.productId).catch(() => []) : [];
+        const folder = folders[0];
+        if (json) stdout.write(`${JSON.stringify({ state: "installed", item: itemRef, intent: intentClaim, ...(folder ? { path: folder.path, version: folder.itemVersion ?? null, ...(folder.itemSemver ? { semver: folder.itemSemver } : {}) } : {}) })}\n`);
+        else stdout.write(folder
+          ? `Already installed: ${itemRef} v${folder.itemVersion ?? "?"}${folder.itemSemver ? ` (${folder.itemSemver}, line ${versionLineOf(folder.itemSemver) ?? "?"})` : ""} at ${folder.path}. Patches inside your line update free; nothing was charged or reinstalled.\n`
+          : `This install link is already complete for ${itemRef}; nothing was charged or reinstalled. If the Skill is missing on this computer, run: frely item install ${itemRef}\n`);
+        return;
+      }
+      if (action === "pay" || action === "login") {
+        const payUrl = intentClaim.payUrl ?? `https://frely.cloud/@${itemRef}/install`;
+        const waiting = action === "login"
+          ? `Finish signing in on the web to continue this install: ${payUrl}`
+          : `Payment is not complete yet. Pay on the web${intentClaim.line ? ` for version line ${intentClaim.line}` : ""}: ${payUrl}`;
+        if (json) stdout.write(`${JSON.stringify({ state: "payment_pending", item: itemRef, intent: intentClaim, payUrl, next: args.includes("--no-wait") ? "Pay on the web, then run the same command again; it continues the install." : "Pay on the web; this command keeps waiting and installs by itself after payment." })}\n`);
+        else stdout.write(`${waiting}\n${args.includes("--no-wait") ? "After paying, run the same command again; it continues the install." : "Waiting for payment (up to 30 minutes); the install continues here by itself. Press Ctrl+C to stop and run the same command again later."}\n`);
+        if (!noBrowser && !json) openVerificationUrl(payUrl);
+        if (args.includes("--no-wait")) { process.exitCode = 3; return; }
+        let waited: IntentClaim | null;
+        try {
+          waited = await waitForIntentPayment(claimOnce);
+        } catch (error) {
+          throw new Error(formatIntentError(error, itemRef, auth?.user?.email ?? null));
+        }
+        if (waited === null) {
+          stdout.write(`Still waiting for payment for ${itemRef}; nothing was installed. Finish paying at ${payUrl}, then run the same command again and it continues. (reason: payment_pending)\n`);
+          process.exitCode = 3;
+          return;
+        }
+        intentClaim = waited;
+        action = intentAction(intentClaim);
+        if (!json) stdout.write(`Payment confirmed for ${itemRef}${intentClaim.line ? ` (line ${intentClaim.line})` : ""}. Continuing the install.\n`);
+        if (action === "done") {
+          if (json) stdout.write(`${JSON.stringify({ state: "installed", item: itemRef, intent: intentClaim })}\n`);
+          else stdout.write(`Already installed: ${itemRef}. Nothing more to do.\n`);
+          return;
+        }
+      }
+      if (action === "retry_install" && !json) {
+        stdout.write(`The previous install attempt for ${itemRef} failed${intentClaim.reason ? ` (${intentClaim.reason})` : ""}; retrying now. Fix the cause below if it fails again, then run the same command.\n`);
+      }
+      // From here the device-side install runs; its outcome is reported back so the product page advances.
+      pendingIntent = { code: intentCode };
+      await reportInstallIntent(callCloudTool, { code: intentCode, status: "installing" });
+    }
     // One command does the whole install. The server says what the name is for this account; when a gift is present or an MCP needs its key,
     // the owner confirms once on the web (account, item and gift shown) and this command waits for it, then claims and installs. No fallback on failure.
     let resolved: ResolvedItem | null = null;
@@ -934,7 +1029,7 @@ async function main(): Promise<void> {
       // Without a login there is no account to ask: a public Agent still installs from its public manifest (the older lookup below).
       const signedIn = await readConfig().then(() => true, () => false);
       // A plain owner/name: Frely first, GitHub only when Frely has no such item. A gift or an explicit frely.cloud URL is Frely-only.
-      if (plainSource !== null && gift === undefined && !args.includes("--api-key-stdin")) {
+      if (plainSource !== null && gift === undefined && intentCode === undefined && !args.includes("--api-key-stdin")) {
         const probeRepo = async (ref: GithubRef) => resolveGithubCommit(ref).then((sha) => sha, () => null);
         if (signedIn) {
           const decision = await resolveInstallNamespace(plainSource.owner, plainSource.name, plainSource.version, {
@@ -977,7 +1072,7 @@ async function main(): Promise<void> {
         }
       }
     }
-    const extra: Record<string, unknown> = { ...(resolved?.claimedBy ? { claimedBy: resolved.claimedBy } : {}), ...(resolved?.gift ? { gift: resolved.gift } : {}),
+    const extra: Record<string, unknown> = { ...(intentClaim ? { intent: intentClaim } : {}), ...(resolved?.claimedBy ? { claimedBy: resolved.claimedBy } : {}), ...(resolved?.gift ? { gift: resolved.gift } : {}),
       ...(namespaceWarning ? { namespaceWarning } : {}), ...(namespaceNote ? { namespaceNote } : {}),
       ...(anonymousClaimed && !resolved?.gift ? { gift: { claimed: true, anonymous: true } } : {}) };
     const accountLine = `${namespaceWarning ? `${namespaceWarning}\n` : ""}${namespaceNote ? `${namespaceNote}\n` : ""}` + (resolved?.claimedBy ? `Account: ${resolved.claimedBy.email ?? resolved.claimedBy.id}\n${resolved.gift?.claimed === true ? "Gift: claimed\n" : resolved.gift ? "Gift: already claimed by this account\n" : ""}`
@@ -1014,6 +1109,15 @@ async function main(): Promise<void> {
     }
     const configScopeArg = option(args, "--config-scope");
     if (configScopeArg !== undefined && !["global", "project", "skip"].includes(configScopeArg)) throw new Error(`--config-scope must be global, project or skip.\n${ITEM_INSTALL_USAGE}`);
+    if (pendingIntent !== null) {
+      const code = pendingIntent.code;
+      pendingIntent = null;
+      if ("premium" in value && value.premium === "pass_required") {
+        await reportInstallIntent(callCloudTool, { code, status: "failed", reason: value.versionNotOwned ? "version_not_owned" : "payment_required" });
+      } else {
+        await reportInstallIntent(callCloudTool, { code, status: "installed" });
+      }
+    }
     const wizard = value.kind === "skill" ? await runConfigWizard({
       skill: value.slug, manifest: value.capabilityManifest,
       interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) && !args.includes("--json"),
@@ -1022,14 +1126,16 @@ async function main(): Promise<void> {
       write: (text) => { stdout.write(text); },
     }).catch(() => null) : null;
     if (args.includes("--json")) { stdout.write(`${JSON.stringify({ ...value, ...extra, ...(entry ? { entrySkill: entry.path } : {}), ...(wizard ? { configSetup: configSetupJson(wizard) } : {}) })}\n`); return; }
-    stdout.write(`${accountLine}${value.kind === "prompt" ? "Prompt" : "Skill"}: ${value.name} (v${value.version})\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
+    stdout.write(`${accountLine}${value.kind === "prompt" ? "Prompt" : "Skill"}: ${value.name} (v${value.version}${value.semver ? `, ${value.semver}` : ""})\nPath: ${value.path}\n${linkLines(value.links)}Files: ${value.files}\n${entry ? `Frely Skill: ${entry.path}\n` : ""}`);
     if (wizard && !wizard.plan.complete && wizard.writtenScope === null) {
       stdout.write(formatConfigSetup(wizard.plan));
       stdout.write(`Fill them without telling an agent the values: run frely item config-setup ${itemRef} in a terminal, or have the agent use secret_drop with the targets frely item config-setup ${itemRef} --json prints.\n`);
     } else if (wizard?.plan.complete && wizard.writtenScope === null) stdout.write(formatConfigSetup(wizard.plan));
     if (value.preflight.checks.length > 0 || value.preflight.unsandboxed) stdout.write(`${formatPreflight(value.preflight)}\n`);
     if (value.premium === "installed") stdout.write("Paid part: installed\n");
-    if (value.premium === "pass_required") stdout.write(`Paid part: not installed. Buy a pass in the marketplace or with frely api call passes.buy --json '{"productKind":"cloud_skill","productId":"${value.id}","duration":"monthly"}', then run this command again.\n`);
+    if (value.premium === "pass_required") stdout.write(value.versionNotOwned
+      ? `Paid part: not installed. ${formatVersionNotOwned(value.versionNotOwned, itemRef)}\n`
+      : `Paid part: not installed. Buy a pass in the marketplace or with frely api call passes.buy --json '{"productKind":"cloud_skill","productId":"${value.id}","duration":"monthly"}', then run this command again. (reason: creator_pass_required)\n`);
     if (value.sealedScripts > 0) stdout.write(`${value.sealedScripts} paid script${value.sealedScripts === 1 ? " is" : "s are"} encrypted on this device. They run through frely item run (the placeholder files do that for you) inside the Frely command sandbox, and stop working when your pass ends. Frely cannot show you their source.\n`);
     if (value.hasScripts && value.sealedScripts === 0) stdout.write("This item contains scripts. Read them before you let an agent run them; they were saved without execute permission.\n");
     if (value.scanned) stdout.write("Passed Frely automated scan for this version. This is an automated check, not a guarantee.\n");
@@ -1716,7 +1822,14 @@ function usage(): void {
   stdout.write(cliUsage());
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
+  // A device-side install that failed after claiming its intent says so on the server too,
+  // with the concrete reason, so the product page shows the same next step (DESIGN §12).
+  if (pendingIntent !== null) {
+    const code = pendingIntent.code;
+    pendingIntent = null;
+    await reportInstallIntent(callCloudTool, { code, status: "failed", reason: intentFailureReason(error) }).catch(() => false);
+  }
   const message = error instanceof Error ? error.message : String(error);
   const jsonMode = process.argv.includes("--json");
   const command = process.argv[2];

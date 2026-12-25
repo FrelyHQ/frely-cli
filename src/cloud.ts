@@ -367,12 +367,17 @@ function cloudToolResult(result: DirectResult, hintShown = false): Record<string
       if (approval) throw new ApprovalRequiredError(refusal.code, approval);
     }
     let code = "operation_failed", detail: string | undefined;
+    let fields: Record<string, unknown> | undefined;
     try {
-      const error = (JSON.parse(String(text)) as { error?: { code?: unknown; retryAt?: unknown } }).error;
+      const error = (JSON.parse(String(text)) as { error?: { code?: unknown; retryAt?: unknown; message?: unknown; detail?: unknown } }).error;
+      if (error && typeof error === "object") fields = error as Record<string, unknown>;
       if (typeof error?.code === "string") code = error.code;
       if (code === "confirmation_limited") detail = retryDetail(error?.retryAt);
+      // The server's own sentence, when it gave one, beats a bare code (DESIGN §12).
+      else if (typeof error?.message === "string" && error.message.trim() !== "" && error.message !== code) detail = error.message;
+      else if (typeof error?.detail === "string" && error.detail.trim() !== "") detail = error.detail;
     } catch { /* Keep the generic code. */ }
-    throw new CloudToolError(code, detail);
+    throw new CloudToolError(code, detail, fields);
   }
   const value: unknown = result.structuredContent ?? (typeof text === "string" ? JSON.parse(text) : null);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new CloudToolError("invalid_operation_output");

@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { CLOUD_SKILL_ID, CloudItemError, installCloudItem, latestItemVersion, type CloudItemInstallResult, type CloudToolCaller } from "./cloud-item.js";
+import { CLOUD_SKILL_ID, CloudItemError, installCloudItem, latestItemVersionInfo, type CloudItemInstallResult, type CloudToolCaller } from "./cloud-item.js";
 import { listInstalls, readInstall } from "./registry.js";
 import { installGithubItem, resolveGithubCommit, type GithubFetch, type GithubItemInstallResult } from "./github-item.js";
 
@@ -11,6 +11,9 @@ export interface ItemUpdateStatus {
   /** The installed version, or null for a folder installed by an older CLI that did not record it. */
   readonly installed: number | null;
   readonly latest: number;
+  /** Public semvers, when the item uses version lines: the installed one and the one Frely serves now. */
+  readonly installedSemver?: string;
+  readonly latestSemver?: string;
   readonly state: "current" | "available" | "unknown";
 }
 
@@ -22,9 +25,12 @@ export async function checkItemUpdates(input: { readonly call: CloudToolCaller; 
   const records = (await listInstalls(input.home ?? homedir())).filter((record) => record.kind !== "entry" && CLOUD_SKILL_ID.test(record.itemId));
   const statuses: ItemUpdateStatus[] = [];
   for (const record of records) {
-    const latest = await latestItemVersion(input.call, record.itemId);
+    const info = await latestItemVersionInfo(input.call, record.itemId);
     const installed = record.itemVersion ?? null;
-    statuses.push({ path: record.path, itemId: record.itemId, installed, latest, state: installed === null ? "unknown" : installed < latest ? "available" : "current" });
+    statuses.push({ path: record.path, itemId: record.itemId, installed, latest: info.version,
+      ...(record.itemSemver ? { installedSemver: record.itemSemver } : {}),
+      ...(info.semver ? { latestSemver: info.semver } : {}),
+      state: installed === null ? "unknown" : installed < info.version ? "available" : "current" });
   }
   return statuses;
 }

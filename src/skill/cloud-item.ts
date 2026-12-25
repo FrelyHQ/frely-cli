@@ -47,8 +47,13 @@ export const SKILL_SYNC_MAX_BYTES = 256 * 1024 * 1024;
 export type CloudToolCaller = (name: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 export class CloudToolError extends Error {
-  /** `detail` is the server's own explanation when it gave one (a refusal that says when to ask again). */
-  constructor(readonly code: string, readonly detail?: string) {
+  /**
+   * `detail` is the server's own explanation when it gave one (a refusal that says when to ask again).
+   * `fields` is the server's whole error object, so a refusal that carries more than a code — a
+   * version_not_owned upgrade offer, an install-intent account mismatch — can be shown in full
+   * instead of collapsing to the code (DESIGN §12).
+   */
+  constructor(readonly code: string, readonly detail?: string, readonly fields?: Readonly<Record<string, unknown>>) {
     super(`Frely Cloud call failed: ${code}${detail ? `. ${detail}` : ""}`);
     this.name = "CloudToolError";
   }
@@ -88,13 +93,17 @@ export class PreflightNotReadyError extends CloudItemError {
 }
 
 export interface ItemFile { readonly path: string; readonly contentBase64: string; readonly isScript: boolean; readonly sealed?: true }
-interface ItemManifest { readonly id: string; readonly kind: "prompt" | "skill"; readonly slug: string; readonly displayName: string; readonly version: number; readonly hasScripts: boolean; readonly premiumFileCount: number; readonly scanned: boolean; readonly capabilityManifest: SkillCapabilityManifest }
+interface ItemManifest { readonly id: string; readonly kind: "prompt" | "skill"; readonly slug: string; readonly displayName: string; readonly version: number; readonly semver?: string; readonly hasScripts: boolean; readonly premiumFileCount: number; readonly scanned: boolean; readonly capabilityManifest: SkillCapabilityManifest }
 
 export interface CloudItemInstallResult {
   readonly id: string;
   readonly kind: "prompt" | "skill";
   readonly name: string;
   readonly version: number;
+  /** The public semver of this version, when the item uses version lines (e.g. "1.0.3"). */
+  readonly semver?: string;
+  /** When the paid part needs a version line the account does not own: what is owned, what is needed, the upgrade price and where to buy. */
+  readonly versionNotOwned?: { readonly ownedLines: readonly string[]; readonly requiredLine?: string; readonly upgradePriceUsd?: number; readonly buyUrl?: string };
   readonly path: string;
   readonly files: number;
   readonly premium: "installed" | "pass_required" | "none";
@@ -171,6 +180,7 @@ export async function installCloudItem(input: {
   let files = free.files;
   let lease: SealedLease | null = null;
   let premium: CloudItemInstallResult["premium"] = "none";
+  let versionNotOwned: CloudItemInstallResult["versionNotOwned"];
   if (free.manifest.premiumFileCount > 0) {
     try {
       const device = await loadOrCreateDeviceSealKey(input.env, input.home);
@@ -181,6 +191,16 @@ export async function installCloudItem(input: {
     } catch (error) {
       if (!(error instanceof CloudToolError) || error.code !== "creator_pass_required") throw error;
       premium = "pass_required";
+      // A version-buyout refusal says which line is missing and what the upgrade costs; keep it for the report.
+      const fields = error.fields ?? {};
+      if (fields.reason === "version_not_owned" || fields.requiredLine !== undefined || fields.ownedLines !== undefined) {
+        versionNotOwned = {
+          ownedLines: Array.isArray(fields.ownedLines) ? fields.ownedLines.filter((line): line is string => typeof line === "string") : [],
+          ...(typeof fields.requiredLine === "string" ? { requiredLine: fields.requiredLine } : {}),
+          ...(typeof fields.upgradePriceUsd === "number" ? { upgradePriceUsd: fields.upgradePriceUsd } : {}),
+          ...(typeof fields.buyUrl === "string" ? { buyUrl: fields.buyUrl } : {}),
+        };
+      }
     }
   }
   const totalBytes = files.reduce((sum, file) => sum + Math.floor(file.contentBase64.length * 3 / 4), 0);
@@ -189,7 +209,7 @@ export async function installCloudItem(input: {
   }
   const placed = placeSealedScripts(files);
   const { linkOutcomes, ...written } = await writeItemFolder(target, manifest.id, manifest.kind, placed.files, home, manifest.version,
-    { ...(input.host ? { host: input.host } : {}), capabilityManifest: manifest.capabilityManifest });
+    { ...(input.host ? { host: input.host } : {}), capabilityManifest: manifest.capabilityManifest, ...(manifest.semver ? { itemSemver: manifest.semver } : {}) });
   if (lease !== null && placed.sealed > 0) {
     await writeLease(target, { skillId: manifest.id, version: manifest.version, lease });
     await copyIntoCopies(written.links ?? [], target, SEALED_LEASE_FILE);
@@ -201,6 +221,7 @@ export async function installCloudItem(input: {
   await undismissRequiredItem(manifest.id, home).catch(() => undefined);
   return Object.freeze({
     id: manifest.id, kind: manifest.kind, name: manifest.displayName, version: manifest.version,
+    ...(manifest.semver ? { semver: manifest.semver } : {}), ...(versionNotOwned ? { versionNotOwned } : {}),
     path: target, files: files.length, premium, hasScripts: manifest.hasScripts, sealedScripts: placed.sealed, needsReview: manifest.kind === "skill" && !scanned, scanned, links: linkOutcomes, preflight,
     slug: manifest.slug, capabilityManifest: manifest.capabilityManifest,
   });
@@ -267,6 +288,7 @@ function parseContent(value: Record<string, unknown>, skillId: string | null): {
   return {
     manifest: {
       id: manifest.id, kind: manifest.kind, slug: manifest.slug, displayName: manifest.displayName, version: manifest.version as number,
+      ...(typeof manifest.semver === "string" && /^\d+\.\d+\.\d+/u.test(manifest.semver) ? { semver: manifest.semver } : {}),
       hasScripts: manifest.hasScripts === true, premiumFileCount: typeof premium?.fileCount === "number" ? premium.fileCount : 0, scanned,
       capabilityManifest: record(manifest.capabilityManifest),
     },
@@ -289,7 +311,7 @@ export function safeRelativePath(path: string): string {
  * exists is replaced only when Frely wrote it for this same item and nothing in
  * it was edited since.
  */
-export async function writeItemFolder(target: string, itemId: string, kind: InstallRecord["kind"], files: readonly ItemFile[], home: string, itemVersion?: number, options: { readonly host?: SkillHost; readonly capabilityManifest?: SkillCapabilityManifest; readonly source?: InstallRecord["source"] } = {}): Promise<InstallRecord & { readonly linkOutcomes: readonly LinkOutcome[] }> {
+export async function writeItemFolder(target: string, itemId: string, kind: InstallRecord["kind"], files: readonly ItemFile[], home: string, itemVersion?: number, options: { readonly host?: SkillHost; readonly capabilityManifest?: SkillCapabilityManifest; readonly source?: InstallRecord["source"]; readonly itemSemver?: string } = {}): Promise<InstallRecord & { readonly linkOutcomes: readonly LinkOutcome[] }> {
   await assertManagedSkillPath(join(target, "SKILL.md"));
   const exists = await lstat(target).then(() => true, (error: unknown) => { if (isAbsent(error)) return false; throw error; });
   const previous = exists ? await readInstall(target, home) : null;
@@ -321,7 +343,7 @@ export async function writeItemFolder(target: string, itemId: string, kind: Inst
       return true;
     },
   });
-  const record: InstallRecord = { version: 1, kind, itemId, ...(itemVersion === undefined ? {} : { itemVersion }), path: resolve(target), files: written, ...(linked.links.length > 0 ? { links: linked.links } : {}), ...(options.capabilityManifest === undefined ? {} : { capabilityManifest: options.capabilityManifest }), ...(options.source === undefined ? {} : { source: options.source }) };
+  const record: InstallRecord = { version: 1, kind, itemId, ...(itemVersion === undefined ? {} : { itemVersion }), ...(options.itemSemver ? { itemSemver: options.itemSemver } : {}), path: resolve(target), files: written, ...(linked.links.length > 0 ? { links: linked.links } : {}), ...(options.capabilityManifest === undefined ? {} : { capabilityManifest: options.capabilityManifest }), ...(options.source === undefined ? {} : { source: options.source }) };
   await writeInstall(record, home);
   return Object.freeze({ ...record, linkOutcomes: linked.outcomes });
 }
@@ -345,5 +367,11 @@ function isAbsent(error: unknown): boolean { return (error as NodeJS.ErrnoExcept
 
 /** The version of an item Frely serves now, as the account sees it. */
 export async function latestItemVersion(call: CloudToolCaller, skillId: string): Promise<number> {
-  return parseContent(await call("skills.install", { skillId, part: "free" }), skillId).manifest.version;
+  return (await latestItemVersionInfo(call, skillId)).version;
+}
+
+/** The current version and its public semver (when the item uses version lines). */
+export async function latestItemVersionInfo(call: CloudToolCaller, skillId: string): Promise<{ readonly version: number; readonly semver?: string }> {
+  const { manifest } = parseContent(await call("skills.install", { skillId, part: "free" }), skillId);
+  return { version: manifest.version, ...(manifest.semver ? { semver: manifest.semver } : {}) };
 }

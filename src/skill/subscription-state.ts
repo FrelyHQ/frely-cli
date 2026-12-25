@@ -17,10 +17,14 @@ export interface SkillSubscriptionRecord {
   readonly available: boolean;
   readonly needsPass: boolean;
   readonly capabilityManifest: SkillCapabilityManifest;
+  /** Version-buyout items: the public semver the channel points at, the lines this account owns, and a newer unowned line on offer. */
+  readonly semver?: string;
+  readonly ownedLines?: readonly string[];
+  readonly upgrade?: { readonly line: string; readonly semver?: string; readonly upgradePriceUsd?: number; readonly buyUrl?: string };
 }
 
 export type SkillSubscriptionState =
-  | "installed" | "updated" | "current" | "needs_pass" | "unavailable" | "modified" | "failed" | "pending_confirmation" | "preflight_not_ready" | "paused";
+  | "installed" | "updated" | "current" | "needs_pass" | "unavailable" | "modified" | "failed" | "pending_confirmation" | "preflight_not_ready" | "paused" | "version_not_owned";
 
 /** What this device last did (or is waiting on) for one subscription. */
 export interface SkillSubscriptionOutcome {
@@ -103,4 +107,5 @@ export const SUBSCRIPTION_REASONS: Readonly<Record<SkillSubscriptionState, strin
   pending_confirmation: "subscribed, but the new version asks for more than the installed one, so it waits for your confirmation.",
   preflight_not_ready: "subscribed, but this computer is missing something the Skill declares it needs (or cannot run it), so it was not installed. See what is missing with frely item recheck <username/name>, fix it, then install by hand once.",
   paused: "subscribed, but skill sync pull is off or paused on this device, so it was not updated here. Other devices still follow it; turn pull back on with frely item sync enable <name> --pull.",
+  version_not_owned: "subscribed, but the newest version is in a version line this account does not own, so it was not installed automatically; automatic updates stay inside owned lines. The installed version keeps working.",
 });

@@ -3,7 +3,8 @@ set -eu
 umask 077
 
 # --quiet (agents): progress goes to a log that is shown only when the install fails. --email ADDRESS: after installing, send the sign-in code mail.
-quiet=0 email= install_only="${FRELY_SKIP_INSTALL_LOGIN:-0}"
+# --intent CODE (or FRELY_INSTALL_INTENT): an install link's code; after installing and signing in, claim it and continue that Skill's install.
+quiet=0 email= intent="${FRELY_INSTALL_INTENT:-}" install_only="${FRELY_SKIP_INSTALL_LOGIN:-0}"
 log="$(mktemp "${TMPDIR:-/tmp}/frely-install-log.XXXXXX")"
 fail() {
   if [ "${quiet:-0}" = 1 ] && [ -s "${log:-}" ]; then tail -n 40 "$log" >&2; fi
@@ -16,13 +17,19 @@ while [ $# -gt 0 ]; do
     --install-only) install_only=1 ;;
     --email) [ $# -ge 2 ] || fail "--email needs an address."; email="$2"; shift ;;
     --email=*) email="${1#--email=}" ;;
-    *) fail "Unknown option: $1 (use --quiet, --install-only, --email <address>)." ;;
+    --intent) [ $# -ge 2 ] || fail "--intent needs the install code from the product page."; intent="$2"; shift ;;
+    --intent=*) intent="${1#--intent=}" ;;
+    *) fail "Unknown option: $1 (use --quiet, --install-only, --email <address>, --intent <code>)." ;;
   esac
   shift
 done
 if [ -n "$email" ]; then
   case "$email" in *[!A-Za-z0-9.@_+-]*|*@*@*|@*|*@|*@*[!.]@*) fail "--email must be a plain address like name@example.com." ;; esac
   case "$email" in *@*.*) [ "${#email}" -le 254 ] || fail "--email is too long." ;; *) fail "--email must be a plain address like name@example.com." ;; esac
+fi
+if [ -n "$intent" ]; then
+  case "$intent" in *[!A-Za-z0-9_-]*|'') fail "--intent must be the install code from the product page (letters, digits, - and _); copy the whole install command from the page and run it again. Nothing was claimed." ;; esac
+  [ "${#intent}" -ge 8 ] && [ "${#intent}" -le 128 ] || fail "--intent must be the install code from the product page; copy the whole install command from the page and run it again. Nothing was claimed."
 fi
 case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) fail "Use install.ps1 on Windows." ;; esac
 case "$(uname -m)" in x86_64|amd64) arch=x64 ;; arm64|aarch64) arch=arm64 ;; *) fail "This CPU architecture has no Frely release artifact." ;; esac
@@ -245,9 +252,33 @@ fi
 note '%s\n' 'Basic commands require no keyring setup. MCP authorization begins with frely link on.'
 case ":${PATH:-}:" in *":$install_dir:"*) ;; *) note 'This terminal can use %s; new shells use frely.\n' "$install_dir/frely" ;; esac
 # Sign-in step 1: the mail goes out now so the user only has to read the 6 digits back (finish with: frely login --code <code> --host <host>).
+# With an install intent the sign-in is waited for here (click the mail link or enter the code), so the same
+# pasted command continues into claiming the intent and installing the Skill. An existing sign-in is reused.
 if [ -n "$email" ]; then
-  if [ "$quiet" = 1 ]; then "$install_dir/frely" login --email "$email" --no-wait --quiet
+  if [ -n "$intent" ] && [ "$install_only" != 1 ]; then
+    if [ "$quiet" = 1 ]; then "$install_dir/frely" login --email "$email" --quiet
+    else "$install_dir/frely" login --email "$email"; fi || fail "Frely was installed, but sign-in did not finish, so the install link was not claimed. Finish with: $install_dir/frely login --code <code>, then: $install_dir/frely item install --intent $intent"
+  elif [ "$quiet" = 1 ]; then "$install_dir/frely" login --email "$email" --no-wait --quiet
   else "$install_dir/frely" login --email "$email" --no-wait; fi || fail "Frely was installed, but the sign-in code could not be sent. Run: $install_dir/frely login --email $email --no-wait"
 elif [ "$install_only" != 1 ] && [ "$quiet" != 1 ] && { [ -t 1 ] || [ -t 2 ]; }; then
   "$install_dir/frely" login --if-needed </dev/null || fail "Frely was installed. Run: $install_dir/frely login"
+fi
+# Install link: claim the intent for the signed-in account and this device, then continue the Skill install
+# (waiting for the web payment first when unpaid). The CLI prints the bound account and the concrete reason
+# for any refusal — including an account mismatch, which is never silently rebound.
+if [ -n "$intent" ]; then
+  if [ "$install_only" = 1 ]; then
+    printf 'Install link not claimed (--install-only). Continue with: %s item install --intent %s\n' "$install_dir/frely" "$intent" >&2
+  else
+    set +e
+    "$install_dir/frely" item install --intent "$intent"
+    intent_rc=$?
+    set -e
+    if [ "$intent_rc" = 3 ]; then
+      printf 'Frely is installed; the Skill install is waiting on payment or sign-in above. Finish that step, then run: %s item install --intent %s\n' "$install_dir/frely" "$intent" >&2
+      exit 3
+    elif [ "$intent_rc" != 0 ]; then
+      fail "Frely was installed, but the install link did not finish (see the reason above). Fix that, then run: $install_dir/frely item install --intent $intent"
+    fi
+  fi
 fi
