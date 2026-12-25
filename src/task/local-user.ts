@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, normalize, parse, resolve, sep } from "node:
 import { WRITABLE_PATH_GROUPS } from "../runtime/sandbox.js";
 import { workRoot } from "../runtime/work-root.js";
 import { listWorkspaces } from "../runtime/workspace-registry.js";
-import { getDefinition, listDefinitions, taskHash, type TaskDefinition } from "./definition.js";
+import { getDefinition, listDefinitions, taskHash, updateDefinitions, type TaskDefinition } from "./definition.js";
 import { nextCronTime, parseCron } from "./cron.js";
 import type { TaskRunRecord, TaskTrigger } from "./run-store.js";
 import { defaultTasksRoot } from "./scaffold.js";
@@ -54,6 +54,20 @@ export function localUserRefusal(definition: TaskDefinition, trigger: TaskTrigge
   }
   if (key === undefined || key !== definition.localUserApproval) return `The current task and schedule need local approval: frely task local approve ${definition.name} --local-user`;
   return undefined;
+}
+
+/**
+ * Records (or clears, with null) the local-user approval on the definition, compare-and-swap: an approval is only
+ * written while the definition and the files it pins still produce exactly its key, so a change during review
+ * cannot slip in. The terminal approval and the relay's signed approval share this write.
+ */
+export async function writeLocalUserApproval(name: string, next: { key: string; pins: Record<string, string> } | null): Promise<void> {
+  await updateDefinitions((current) => current.map((item) => {
+    if (item.name !== name) return item;
+    if (next && localUserApprovalKey(item) !== next.key) throw new Error("This task or a file it runs changed while you were reviewing it; approve again.");
+    const { localUserApproval: _prior, localUserPins: _priorPins, ...rest } = item;
+    return { ...rest, ...(next ? { localUserApproval: next.key, localUserPins: next.pins } : {}) };
+  }));
 }
 
 let rootsForTests: readonly string[] | undefined;

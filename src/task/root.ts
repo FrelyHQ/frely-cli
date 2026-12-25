@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { terminateProcessTree } from "../runtime/process-tree.js";
 import { TASK_NAME, type TaskDefinition } from "./definition.js";
@@ -103,6 +103,13 @@ export interface RootApprovalDeps { privileged?: PrivilegedStep; platform?: Root
 /** Whether the pin for the definition as it is now exists (so it is the exact command that was approved). `dir` is for tests only. */
 export async function isRootApproved(definition: Pick<TaskDefinition, "name" | "hash">, platform: RootPlatform = rootPlatform(), dir?: string): Promise<boolean> {
   return stat(rootScriptPath(definition.name, definition.hash, platform, dir)).then((info) => info.isFile(), () => false);
+}
+
+/** Whether any pinned copy of this task exists (any version), for revoking after the definition is gone. `dir` is for tests only. */
+export async function hasRootPin(name: string, platform: RootPlatform = rootPlatform(), dir: string = ROOT_SCRIPT_DIRS[platform]): Promise<boolean> {
+  checked(name);
+  const pattern = new RegExp(`^${name}-[0-9a-f]{64}\\.sh$`, "u");
+  return readdir(dir).then((entries) => entries.some((entry) => pattern.test(entry)), () => false);
 }
 
 export const approveCommand = (name: string): string => `frely task local approve ${name} --root`;
