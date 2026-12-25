@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   identity:
-    runs-on: ["self-hosted", "macOS", "ARM64", "wyatt-mbp"]
+    runs-on: ${{ fromJSON(vars.CLI_LANE_LINUX_RUNNER || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -49,9 +49,12 @@ jobs:
     needs: [verify, standalone, systemd-upgrade]
     name: Release asset (${{ matrix.target }})
     # darwin binaries are re-signed by scripts/build-standalone.mjs, which needs codesign (bun's embedded signature is invalid and macOS kills the binary).
-    # darwin targets build and codesign on the self-hosted MBP pool; linux/windows targets
-    # stay on GitHub-hosted runners (native verification matrix, free for this public repo).
-    runs-on: ${{ startsWith(matrix.target, 'darwin') && fromJSON('["self-hosted", "macOS", "ARM64", "wyatt-mbp"]') || fromJSON('"ubuntu-24.04"') }}
+    # Build lane is a manual switch via repo variables (no auto failover):
+    #   CLI_LANE_LINUX_RUNNER  default ctb-eu: '["self-hosted","frely-cli-ctb-eu"]' (unset = ubuntu-24.04)
+    #   CLI_LANE_MAC_RUNNER    darwin codesign needs macOS, ctb-eu is Linux: default macos-latest hosted;
+    #                          MBP labels only as manual fallback, MBP normally just runs e2e and reports back.
+    # Query current lane: gh variable list -R FrelyHQ/frely-cli
+    runs-on: ${{ startsWith(matrix.target, 'darwin') && fromJSON(vars.CLI_LANE_MAC_RUNNER || '"macos-latest"') || fromJSON(vars.CLI_LANE_LINUX_RUNNER || '"ubuntu-24.04"') }}
     permissions:
       contents: read
     strategy:
