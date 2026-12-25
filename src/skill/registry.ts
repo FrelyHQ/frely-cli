@@ -31,6 +31,8 @@ export interface InstallRecord {
   readonly itemId: string;
   /** The version of the item that was installed, when known (folders installed by older versions of the CLI lack it). */
   readonly itemVersion?: number;
+  /** The public semver installed, when the item uses version lines (e.g. "1.0.3"); the line is its major.minor. */
+  readonly itemSemver?: string;
   readonly path: string;
   /** Relative path to SHA-256 of every file Frely wrote. */
   readonly files: Readonly<Record<string, string>>;
@@ -103,7 +105,7 @@ function parse(text: string, expectedPath: string | null): InstallRecord | null 
   if (!item || !files || item.version !== 1 || !["skill", "prompt", "entry", "mcp"].includes(String(item.kind)) || typeof item.itemId !== "string" || typeof item.path !== "string") return null;
   if (expectedPath !== null && item.path !== expectedPath) return null;
   if (!Object.values(files).every((entry) => typeof entry === "string")) return null;
-  return Object.freeze({ version: 1, kind: item.kind as InstallRecord["kind"], itemId: item.itemId, path: item.path, files: files as Record<string, string>, ...(Number.isSafeInteger(item.itemVersion) ? { itemVersion: item.itemVersion as number } : {}), ...(typeof item.trustedDigest === "string" ? { trustedDigest: item.trustedDigest } : {}), ...(parseLinks(item.links).length > 0 ? { links: parseLinks(item.links) } : {}), ...(parseDismissed(item.dismissedLinks).length > 0 ? { dismissedLinks: parseDismissed(item.dismissedLinks) } : {}), ...(item.capabilityManifest === null || (typeof item.capabilityManifest === "object" && !Array.isArray(item.capabilityManifest)) ? { capabilityManifest: item.capabilityManifest as SkillCapabilityManifest } : {}), ...(parseSource(item.source) ? { source: parseSource(item.source)! } : {}) });
+  return Object.freeze({ version: 1, kind: item.kind as InstallRecord["kind"], itemId: item.itemId, path: item.path, files: files as Record<string, string>, ...(Number.isSafeInteger(item.itemVersion) ? { itemVersion: item.itemVersion as number } : {}), ...(typeof item.itemSemver === "string" && item.itemSemver ? { itemSemver: item.itemSemver } : {}), ...(typeof item.trustedDigest === "string" ? { trustedDigest: item.trustedDigest } : {}), ...(parseLinks(item.links).length > 0 ? { links: parseLinks(item.links) } : {}), ...(parseDismissed(item.dismissedLinks).length > 0 ? { dismissedLinks: parseDismissed(item.dismissedLinks) } : {}), ...(item.capabilityManifest === null || (typeof item.capabilityManifest === "object" && !Array.isArray(item.capabilityManifest)) ? { capabilityManifest: item.capabilityManifest as SkillCapabilityManifest } : {}), ...(parseSource(item.source) ? { source: parseSource(item.source)! } : {}) });
 }
 
 function parseSource(value: unknown): InstallSource | null {

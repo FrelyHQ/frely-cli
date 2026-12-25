@@ -13,6 +13,7 @@ import {
   noteSkillSyncPulled, readSkillSyncGlobal, readSkillSyncStates, skillFolderHash, skillFolderPath,
   skillSyncStateFor, type SkillSyncState,
 } from "./skill-sync.js";
+import { versionLineOf } from "./install-intent.js";
 
 /**
  * Skills this account subscribed its own devices to (`skills.subscriptions.list`), the personal counterpart of the
@@ -38,6 +39,8 @@ export interface SubscriptionSyncResult {
   readonly updated: readonly string[];
   readonly skipped: ReadonlyArray<{ readonly name: string; readonly reason: SkillSubscriptionState }>;
   readonly pendingConfirmation: ReadonlyArray<{ readonly name: string; readonly version: number; readonly notices: readonly string[] }>;
+  /** A newer version line on offer for an item that stays on its owned line: shown, never auto-installed or auto-charged. */
+  readonly upgrades?: ReadonlyArray<{ readonly name: string; readonly line: string; readonly semver?: string; readonly upgradePriceUsd?: number; readonly buyUrl?: string }>;
 }
 const NOT_SYNCED: SubscriptionSyncResult = Object.freeze({ synced: false, installed: [], updated: [], skipped: [], pendingConfirmation: [] });
 
@@ -58,6 +61,8 @@ export function parseSkillSubscriptions(value: unknown): SkillSubscriptionRecord
     const item = raw as Record<string, unknown>;
     if (typeof item.skillId !== "string" || !CLOUD_SKILL_ID.test(item.skillId)
       || typeof item.installName !== "string" || typeof item.version !== "number") continue;
+    const upgrade = item.upgrade !== null && typeof item.upgrade === "object" && !Array.isArray(item.upgrade)
+      ? item.upgrade as Record<string, unknown> : null;
     records.push({
       skillId: item.skillId,
       installName: item.installName,
@@ -67,6 +72,14 @@ export function parseSkillSubscriptions(value: unknown): SkillSubscriptionRecord
       available: item.available !== false,
       needsPass: item.needsPass === true,
       capabilityManifest: manifestOf(item.capabilityManifest),
+      ...(typeof item.semver === "string" && versionLineOf(item.semver) ? { semver: item.semver } : {}),
+      ...(Array.isArray(item.ownedLines) ? { ownedLines: item.ownedLines.filter((line): line is string => typeof line === "string") } : {}),
+      ...(upgrade && typeof upgrade.line === "string" ? { upgrade: {
+        line: upgrade.line,
+        ...(typeof upgrade.semver === "string" ? { semver: upgrade.semver } : {}),
+        ...(typeof upgrade.upgradePriceUsd === "number" ? { upgradePriceUsd: upgrade.upgradePriceUsd } : {}),
+        ...(typeof upgrade.buyUrl === "string" ? { buyUrl: upgrade.buyUrl } : {}),
+      } } : {}),
     });
   }
   return records;
@@ -93,6 +106,8 @@ export async function syncSkillSubscriptions(input: {
     const installed: string[] = [], updated: string[] = [];
     const skipped: Array<{ name: string; reason: SkillSubscriptionState }> = [];
     const pendingConfirmation: Array<{ name: string; version: number; notices: readonly string[] }> = [];
+    const upgrades = items.flatMap((item) => item.upgrade && item.ownedLines && !item.ownedLines.includes(item.upgrade.line)
+      ? [{ name: item.installName, ...item.upgrade }] : []);
     for (const item of items) {
       const outcome = await syncOne(item, previous.outcomes[item.skillId], input.call, home, input.env, install,
         skillSyncStateFor(syncStates, item.installName), syncGlobal.paused);
@@ -108,7 +123,7 @@ export async function syncSkillSubscriptions(input: {
       subscriptions: Object.fromEntries(items.map(item => [item.skillId, item])),
       outcomes,
     }, home).catch(() => undefined);
-    return { synced: true, installed, updated, skipped, pendingConfirmation };
+    return { synced: true, installed, updated, skipped, pendingConfirmation, ...(upgrades.length > 0 ? { upgrades } : {}) };
   } finally { running = false; }
 }
 
@@ -126,6 +141,14 @@ async function syncOne(
   if (syncState !== null && (syncPaused || !syncState.pull)) return keep("paused");
   if (!item.available) return keep("unavailable");
   if (item.needsPass) return keep("needs_pass");
+  // Automatic updates never cross a version line (DESIGN §2.5), whatever the channel points at:
+  // a target in an unowned line is an upgrade offer for the person, not an install for the service.
+  const targetLine = versionLineOf(item.semver);
+  if (targetLine !== null && item.ownedLines !== undefined && !item.ownedLines.includes(targetLine)) {
+    return keep("version_not_owned", {
+      lastError: `Version ${item.semver} is in line ${targetLine}, which this account does not own (owned: ${item.ownedLines.join(", ") || "none"}). Not installed automatically. (reason: version_not_owned)`,
+    });
+  }
   const folders = (await installsOfItem(item.skillId, home)).filter(record => record.kind === "skill");
   try {
     if (folders.length === 0) {
@@ -227,5 +250,8 @@ export function subscriptionSyncNotice(result: SubscriptionSyncResult): string {
     lines.push(`${pending.name} v${pending.version} ${SUBSCRIPTION_REASONS.pending_confirmation} ${pending.notices.join("; ")}. Confirm with: frely item subscriptions confirm ${pending.name}`);
   }
   for (const skip of result.skipped) lines.push(`${skip.name}: ${SUBSCRIPTION_REASONS[skip.reason]}`);
+  for (const upgrade of result.upgrades ?? []) {
+    lines.push(`${upgrade.name}: version line ${upgrade.line}${upgrade.semver ? ` (${upgrade.semver})` : ""} is available as a paid upgrade${upgrade.upgradePriceUsd !== undefined ? ` for $${upgrade.upgradePriceUsd}` : ""}; your owned line keeps getting its patches free.${upgrade.buyUrl ? ` Buy: ${upgrade.buyUrl}` : ""}`);
+  }
   return lines.length === 0 ? "" : `${lines.join("\n")}\n${result.installed.length + result.updated.length > 0 ? "Restart your agent so it rescans Skills.\n" : ""}`;
 }
