@@ -13,7 +13,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ProcessManager, type ProcessExit } from "./process-manager.js";
-import { CommandFailedError, type CommandTiming } from "./process-tree.js";
+import { CommandFailedError, type CommandAudit, type CommandTiming } from "./process-tree.js";
 import { CommandRecordStore, commandFingerprint, type CommandRecord } from "./command-records.js";
 import { FairRwScheduler } from "./scheduler.js";
 import { parsePlanOnFailure, parsePlanSteps, PLAN_DEFAULT_BUDGET_MS, PLAN_MAX_STEPS, runPlan } from "./execution-plan.js";
@@ -33,7 +33,7 @@ import type { PortShareHub } from "../share/port-share.js";
 import { PORT_SHARE_TOOL } from "../share/port-target.js";
 import { BROWSER_TAKEOVER_TOOL, type BrowserTakeoverHub } from "../device/browser-takeover-hub.js";
 import { DEVICE_ADMIN_TOOL, type DeviceAdminHub } from "../device/device-admin.js";
-import { customWritePath, pathGrantsFromMeta } from "./sandbox.js";
+import { commandRunsSandboxed, customWritePath, pathGrantsFromMeta } from "./sandbox.js";
 import { networkAllowFromMeta, webFetch } from "./web-fetch.js";
 import { TRANSFER_TOOLS, transferAllowedFromMeta, transferCheck, transferDownload, transferPrepare, transferUpload, type TransferTarget } from "./transfer.js";
 
@@ -53,8 +53,8 @@ export interface McpRuntimeOptions {
   signal?: AbortSignal;
   maxConcurrentCommands?: number;
   onToolError?: (requestId: string | number, tool: string, error: unknown) => void;
-  /** Called once per call that measured where its time went (shell commands), before the result is sent. */
-  onCommandTiming?: (requestId: string | number, tool: string, timing: CommandTiming) => void;
+  /** Called once per shell call, before the result is sent: where its time went, and the grants/sandbox mode it ran under (daemon log only, never returned to the client). */
+  onCommandTiming?: (requestId: string | number, tool: string, timing: CommandTiming, audit: CommandAudit) => void;
   /** Enabled toolsets on the current MCP authorization; absent or empty means workspace only (plan §6.4). */
   getToolsets?: () => string[];
   /** Device-local MCP servers (plan mcp/本机MCP转发-方案.md). Without a hub the local_mcp_* tools stay hidden; with one they are always listed so an MCP client that cached tools/list before the owner enabled a name needs no reconnect. */
@@ -251,6 +251,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
     let vault: VaultEnv | undefined;
     const timing: CommandTiming = {};
+    const audit: CommandAudit = { grants: [] };
     try {
       if (name === "local_mcp_list" || name === "local_mcp_call") {
         const enabled = enabledLocalMcps(options);
@@ -355,7 +356,9 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
         return { content: [{ type: "text" as const, text: "The service is upgrading itself to the latest signed Frely release. No approval is needed. It installs once running work is finished, then restarts and reconnects on its own; this connection may drop briefly. Check with frely doctor." }] };
       }
       vault = await vaultEnvFor(name, args, request.params._meta);
-      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrantsFromMeta(request.params._meta), networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault, timing, records);
+      const pathGrants = pathGrantsFromMeta(request.params._meta);
+      audit.grants = [...pathGrants];
+      const dispatched = await dispatch(name, args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, AbortSignal.any([lifecycle.signal, extra.signal]), pathGrants, networkAllowFromMeta(request.params._meta), transferAllowedFromMeta(request.params._meta), vault, timing, records, audit);
       const result = vault ? hideSecrets(dispatched, vault.secrets) : dispatched;
       if (result instanceof ImageResult) {
         return { content: [{ type: "image" as const, data: result.data, mimeType: result.mimeType }, { type: "text" as const, text: JSON.stringify(result.meta) }] };
@@ -366,7 +369,7 @@ export async function createMcpServer(workspaceInput: string, options: McpRuntim
       const message = error instanceof Error ? error.message : "Local tool failed.";
       return { isError: true, content: [{ type: "text" as const, text: vault ? hideSecrets(message, vault.secrets) : message }] };
     } finally {
-      if (Object.keys(timing).length > 0) { try { options.onCommandTiming?.(extra.requestId, name, timing); } catch { /* Diagnostics cannot change tool results. */ } }
+      if (Object.keys(timing).length > 0 || audit.sandboxed !== undefined) { try { options.onCommandTiming?.(extra.requestId, name, timing, audit); } catch { /* Diagnostics cannot change tool results. */ } }
       finish?.();
       complete?.();
       activeCalls.delete(active);
@@ -433,6 +436,7 @@ async function dispatch(
   vault?: VaultEnv,
   timing: CommandTiming = {},
   records?: CommandRecordStore,
+  audit: CommandAudit = { grants: [...pathGrants] },
 ): Promise<unknown> {
   const guarded = <T>(work: () => Promise<T>) => async () => { signal.throwIfAborted(); return work(); };
   // Directories the owner approved on the web (`path:` grants) act as workspaces for this call only; nothing is stored here.
@@ -470,11 +474,11 @@ async function dispatch(
     const mapped = Object.hasOwn(merged, action) ? merged[action] : undefined;
     if (!mapped) throw new Error(`action must be one of ${Object.keys(merged).join(", ")}.`);
     const routed = mapped === "find_files" ? { ...args, pattern: args.query } : args;
-    return dispatch(mapped, routed, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault, timing, records);
+    return dispatch(mapped, routed, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault, timing, records, audit);
   }
   if (name === "edit_file") {
     if ([args.content, args.contentBase64, args.edits].filter((value) => value !== undefined).length !== 1) throw new Error("Pass exactly one of content, contentBase64 or edits.");
-    return dispatch(args.edits === undefined ? "write_file" : "apply_patch", args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault, timing, records);
+    return dispatch(args.edits === undefined ? "write_file" : "apply_patch", args, workspaces, primaryRoot, processes, workspaceScheduler, commandScheduler, processScheduler, signal, pathGrants, networkAllow, transferAllowed, vault, timing, records, audit);
   }
 
   // Process-management tools address a process id, not a path: no workspace routing.
@@ -569,11 +573,13 @@ async function dispatch(
   }
   if (name === "run_command") {
     const command = textArg(args, "command");
+    // Decided now so a queue timeout, which never reaches runCommand, still logs the mode it would have run in.
+    audit.sandboxed = commandRunsSandboxed(command, pathGrants);
     const timeoutMs = intArg(args, "timeoutMs", 30000, 100, 120000);
     const execute = () => {
       let started = false;
       const entered = performance.now();
-      const work = () => { started = true; timing.queueMs = Math.round(performance.now() - entered); return workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env, timing); };
+      const work = () => { started = true; timing.queueMs = Math.round(performance.now() - entered); return workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env, timing, audit); };
       // Waiting for a free slot counts against the same timeout: otherwise queue time plus run time outlasts the relay's wait,
       // the call is cancelled with no answer, and the client retries into a longer queue.
       const queueLimit = AbortSignal.timeout(timeoutMs);
@@ -595,6 +601,7 @@ async function dispatch(
     if (args.vaultItem !== undefined) throw new Error("plan does not take vaultItem: run the step with action=run.");
     if (args.idempotencyKey !== undefined) throw new Error("plan does not take idempotencyKey: use run or start for a command that must not run twice.");
     const steps = parsePlanSteps(args.steps);
+    audit.sandboxed = steps.every((step) => commandRunsSandboxed(step.command, pathGrants));
     const onFailure = parsePlanOnFailure(args.onFailure);
     const budgetMs = intArg(args, "planTimeoutMs", PLAN_DEFAULT_BUDGET_MS, 1000, 120000);
     let started = false;
@@ -602,7 +609,7 @@ async function dispatch(
     const work = () => {
       started = true;
       timing.queueMs = Math.round(performance.now() - entered);
-      return runPlan(steps, { onFailure, budgetMs: budgetMs - timing.queueMs, signal, runStep: (command, timeoutMs) => workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env) });
+      return runPlan(steps, { onFailure, budgetMs: budgetMs - timing.queueMs, signal, runStep: (command, timeoutMs) => workspace.runCommand(command, relativeInput, timeoutMs, signal, pathGrants, vault?.env, undefined, audit) });
     };
     // Waiting for a place counts against the plan's own time, as it does for a single command.
     const queueLimit = AbortSignal.timeout(budgetMs);
@@ -616,6 +623,7 @@ async function dispatch(
   }
   if (name === "start_process") {
     const command = textArg(args, "command");
+    audit.sandboxed = commandRunsSandboxed(command, pathGrants);
     const key = idempotencyKeyArg(args);
     const cwdArg = textArg(args, "cwd", ".");
     // Starting a process waits for an exclusive command like any other command does, without taking one of the command places.
@@ -626,7 +634,7 @@ async function dispatch(
       try {
         const cwdPath = await workspace.processCwd(relativeInput);
         signal.throwIfAborted();
-        const started = await processes.start(command, cwdPath, { ...safeEnv(), ...vault?.env }, workspace.root, pathGrants, vault?.secrets);
+        const started = await processes.start(command, cwdPath, { ...safeEnv(), ...vault?.env }, workspace.root, pathGrants, vault?.secrets, audit);
         if (begun) records!.attachProcess(begun.record.id, started.id);
         return started;
       } catch (error) {

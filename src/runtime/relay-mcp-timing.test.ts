@@ -10,7 +10,7 @@ import { createMcpServer } from "./mcp.js";
 import { withFrelyMeta } from "./relay-mcp.js";
 import { diagnostic } from "./diagnostics.js";
 import { Workspace } from "./workspace.js";
-import type { CommandTiming } from "./process-tree.js";
+import type { CommandAudit, CommandTiming } from "./process-tree.js";
 
 const relayId = "11111111-2222-3333-4444-555555555555";
 
@@ -77,6 +77,43 @@ test("a command that times out waiting for a slot still reports its queue time",
     assert.equal(refused.isError, true);
     assert.ok(timings.some((timing) => timing.execMs === undefined && (timing.queueMs ?? 0) >= 150));
     await holder;
+  } finally {
+    await client.close();
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a shell call reports its grants and sandbox mode for the daemon log, also for start and plan", async () => {
+  const root = await mkdtemp(join(tmpdir(), "frely-audit-"));
+  const audits: CommandAudit[] = [];
+  const server = await createMcpServer(root, { onCommandTiming: (_id, _tool, _timing, audit) => { audits.push({ grants: [...audit.grants], ...(audit.sandboxed === undefined ? {} : { sandboxed: audit.sandboxed }) }); } });
+  const client = new Client({ name: "audit-test", version: "1" });
+  try {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    const previous = process.env.FRELY_SANDBOX;
+    delete process.env.FRELY_SANDBOX;
+    try {
+      // No grants injected: sandboxed, and the empty list is reported rather than omitted.
+      await client.callTool({ name: "run_command", arguments: { command: "node -e \"0\"", timeoutMs: 10_000 } });
+      // The unsandboxed grant the relay injected is named, and the mode follows it.
+      await client.callTool({ name: "run_command", arguments: { command: "node -e \"0\"", timeoutMs: 10_000 }, _meta: { "frely/pathGrants": ["ssh", "unsandboxed"] } });
+      // start and plan are shell calls too; a plan is unsandboxed only when a step is.
+      const started = await client.callTool({ name: "start_process", arguments: { command: "node -e \"setTimeout(() => {}, 50)\"" }, _meta: { "frely/pathGrants": ["unsandboxed"] } });
+      const startedId = (JSON.parse((started.content as Array<{ text: string }>)[0]!.text) as { id: string }).id;
+      await client.callTool({ name: "stop_process", arguments: { processId: startedId } });
+      await client.callTool({ name: "process", arguments: { action: "plan", steps: [{ command: "node -e \"0\"" }, { command: "node -e \"0\"" }] } });
+    } finally {
+      if (previous === undefined) delete process.env.FRELY_SANDBOX; else process.env.FRELY_SANDBOX = previous;
+    }
+    assert.deepEqual(audits, [
+      { grants: [], sandboxed: true },
+      { grants: ["ssh", "unsandboxed"], sandboxed: false },
+      { grants: ["unsandboxed"], sandboxed: false },
+      { grants: [], sandboxed: true },
+    ]);
   } finally {
     await client.close();
     await server.close();

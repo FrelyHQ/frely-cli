@@ -1,6 +1,6 @@
-import { terminateProcessTree } from "./process-tree.js";
+import { terminateProcessTree, type CommandAudit } from "./process-tree.js";
 import { checkRememberedGitConfigs } from "./git-config-guard.js";
-import { sandboxCommand } from "./sandbox.js";
+import { commandRunsSandboxed, sandboxCommandDetailed } from "./sandbox.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { hideSecrets } from "../vault/note-env.js";
@@ -73,14 +73,17 @@ export class ProcessManager {
 
   constructor(private readonly hooks: ProcessManagerOptions = {}) {}
 
-  async start(command: string, cwd: string, env: NodeJS.ProcessEnv, workspaceRoot: string, pathGrants: readonly string[] = [], secrets: readonly string[] = []): Promise<ProcessSnapshot> {
+  async start(command: string, cwd: string, env: NodeJS.ProcessEnv, workspaceRoot: string, pathGrants: readonly string[] = [], secrets: readonly string[] = [], audit?: CommandAudit): Promise<ProcessSnapshot> {
     if (this.closed) throw new Error("MCP process manager is closed.");
     if (!command.trim()) throw new Error("command is required.");
+    if (audit) audit.sandboxed = commandRunsSandboxed(command, pathGrants);
     this.pruneExited();
     if (this.processes.size >= MAX_PROCESSES) throw new Error(`At most ${MAX_PROCESSES} managed processes may exist in one MCP session.`);
     // Same late check as run_command (the note has no place in a start result; the next run_command in this workspace reports new findings).
     await checkRememberedGitConfigs(workspaceRoot).catch(() => undefined);
-    const sandboxed = await sandboxCommand(command, workspaceRoot, pathGrants);
+    const prepared = await sandboxCommandDetailed(command, workspaceRoot, pathGrants);
+    if (audit) audit.sandboxed = prepared.sandboxed;
+    const sandboxed = prepared.command;
     const id = randomUUID();
     const child = spawn(sandboxed, { cwd, env, shell: true, stdio: "pipe", detached: process.platform !== "win32", windowsHide: true });
     child.stdout.setEncoding("utf8");

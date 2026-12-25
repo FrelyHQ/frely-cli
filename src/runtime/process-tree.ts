@@ -31,6 +31,13 @@ const FAILURE_OUTPUT_BYTES = 4096;
 /** Where one command's time went on the device, in milliseconds. `queueMs` waiting for a free slot, `prepMs` sandbox wrap and git guard, `execMs` the command itself. */
 export interface CommandTiming { queueMs?: number; prepMs?: number; execMs?: number }
 
+/**
+ * What authorization one shell call ran under, for the daemon log only: the grant names the relay injected for the call
+ * and whether the command actually ran inside the OS sandbox. Kept apart from CommandTiming, which is returned to the
+ * client in `_meta`; this never is. A plan aggregates its steps: `sandboxed` is false when any step ran outside.
+ */
+export interface CommandAudit { grants: string[]; sandboxed?: boolean }
+
 /** A non-zero exit. The first message line is stable; stderr/stdout tails and an optional hint follow it. */
 export class CommandFailedError extends Error {
   constructor(readonly exitCode: number | null, readonly stdout: string, readonly stderr: string, hint?: string) {

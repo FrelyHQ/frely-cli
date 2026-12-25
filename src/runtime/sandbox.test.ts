@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildSandboxConfig, ownUpdateCommand, sandboxCommandDetailed, deniedReadReference, detectSandboxBackend, isSandboxDisabled, PATH_GRANTS_META_KEY, pathGrantsFromMeta, protectedWriteDenials, sandboxDenialHint, sensitiveReadPaths } from "./sandbox.js";
+import { buildSandboxConfig, commandRunsSandboxed, ownUpdateCommand, sandboxCommandDetailed, deniedReadReference, detectSandboxBackend, isSandboxDisabled, PATH_GRANTS_META_KEY, pathGrantsFromMeta, protectedWriteDenials, sandboxDenialHint, sensitiveReadPaths } from "./sandbox.js";
 
 test("sandbox backend detection reports off when disabled and never throws", () => {
   const previous = process.env.FRELY_SANDBOX;
@@ -385,7 +385,7 @@ test("a call that is exactly `frely self update` runs our own executable outside
   const previous = process.env.FRELY_SANDBOX;
   try {
     process.env.FRELY_SANDBOX = "";
-    assert.deepEqual(await sandboxCommandDetailed("frely self update", "/tmp/ws", []), { command: ownUpdateCommand("frely self update")!, gitConfig: false });
+    assert.deepEqual(await sandboxCommandDetailed("frely self update", "/tmp/ws", []), { command: ownUpdateCommand("frely self update")!, sandboxed: false, gitConfig: false });
   } finally {
     if (previous === undefined) delete process.env.FRELY_SANDBOX; else process.env.FRELY_SANDBOX = previous;
   }
@@ -447,5 +447,31 @@ test("an ego-browser XPC denial names the owner opt-in instead of only unsandbox
   } finally {
     if (previous === undefined) delete process.env.FRELY_EGO_BROWSER_SANDBOX; else process.env.FRELY_EGO_BROWSER_SANDBOX = previous;
     if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousConfig;
+  }
+});
+
+test("the recorded sandbox mode matches how the command actually runs", async () => {
+  const previous = process.env.FRELY_SANDBOX;
+  try {
+    delete process.env.FRELY_SANDBOX;
+    // No grant, a credential grant and a path grant all stay inside; only `unsandboxed` leaves.
+    assert.equal(commandRunsSandboxed("ls", []), true);
+    assert.equal(commandRunsSandboxed("git push", ["ssh", "path:~/dev/sdk"]), true);
+    assert.equal(commandRunsSandboxed("ssh host", ["unsandboxed"]), false);
+    // The sandboxed ego-browser variant is wrapped like any other command, never recorded as unsandboxed.
+    assert.equal(commandRunsSandboxed("ego-browser nodejs -e 'await listTaskSpaces()'", []), true);
+    assert.equal(commandRunsSandboxed("ego-browser skill", ["ssh"]), true);
+    // The own-update command runs this executable outside the sandbox (POSIX only).
+    if (process.platform !== "win32") assert.equal(commandRunsSandboxed("frely self update", []), false);
+    assert.equal((await sandboxCommandDetailed("ssh host", "/work", ["unsandboxed"])).sandboxed, false);
+    if (detectSandboxBackend() === "srt") {
+      assert.equal((await sandboxCommandDetailed("ls", "/work", [])).sandboxed, true);
+      assert.equal((await sandboxCommandDetailed("ls", "/work", ["ssh"])).sandboxed, true);
+    }
+    process.env.FRELY_SANDBOX = "off";
+    assert.equal(commandRunsSandboxed("ls", []), false);
+    assert.equal((await sandboxCommandDetailed("ls", "/work", [])).sandboxed, false);
+  } finally {
+    if (previous === undefined) delete process.env.FRELY_SANDBOX; else process.env.FRELY_SANDBOX = previous;
   }
 });
