@@ -133,8 +133,9 @@ export function mcpDiagnosticContext(payload: unknown): Pick<DiagnosticContext, 
 
 function shellReaches(params: Record<string, unknown>): { reaches?: string[] } {
   const args = params.arguments && typeof params.arguments === "object" ? params.arguments as Record<string, unknown> : {};
-  const shell = params.name === "run_command" || params.name === "start_process" || (params.name === "process" && (args.action === "run" || args.action === "start"));
-  if (!shell || typeof args.command !== "string") return {};
-  const reaches = commandReachLabels(args.command);
+  const shell = params.name === "run_command" || params.name === "start_process" || (params.name === "process" && (args.action === "run" || args.action === "start" || args.action === "plan"));
+  const text = args.action === "plan" && Array.isArray(args.steps) ? args.steps.map((step) => (step && typeof step === "object" && typeof (step as { command?: unknown }).command === "string" ? (step as { command: string }).command : "")).join("\n") : args.command;
+  if (!shell || typeof text !== "string") return {};
+  const reaches = commandReachLabels(text);
   return reaches.length ? { reaches } : {};
 }
