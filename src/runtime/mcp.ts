@@ -412,7 +412,8 @@ async function dispatch(
     }
   };
   const read = <T>(work: () => Promise<T>) => workspaceScheduler.read(guarded(work), signal);
-  const write = <T>(work: () => Promise<T>) => workspaceScheduler.write(guarded(work), signal);
+  // A file write waits for an exclusive command, and an exclusive command waits for it, without taking one of the command places.
+  const write = <T>(work: () => Promise<T>) => commandScheduler.shared(() => workspaceScheduler.write(guarded(work), signal), signal);
   const processRead = <T>(work: () => Promise<T>) => processScheduler.read(guarded(work), signal);
 
   // Special case: workspace_info returns {root, workspaces} for all workspaces
@@ -559,7 +560,8 @@ async function dispatch(
     const command = textArg(args, "command");
     const key = idempotencyKeyArg(args);
     const cwdArg = textArg(args, "cwd", ".");
-    return processRead(async () => {
+    // Starting a process waits for an exclusive command like any other command does, without taking one of the command places.
+    return commandScheduler.shared(() => processRead(async () => {
       const begun = records ? await records.begin({ kind: "start", ...(key === undefined ? {} : { key }), fingerprint: commandFingerprint(["start", command, cwdArg, optionalTextArg(args, "vaultItem") ?? null]), command, cwd: cwdArg }) : undefined;
       if (begun?.outcome === "conflict") throw new Error(KEY_CONFLICT);
       if (begun?.outcome === "existing") return replayStart(begun.record, processes);
@@ -573,7 +575,7 @@ async function dispatch(
         if (begun) records!.finish(begun.record.id, { state: "aborted", reason: errorText(error, vault?.secrets) });
         throw error;
       }
-    });
+    }), signal);
   }
   throw new Error(`Unknown tool: ${name}`);
 }
