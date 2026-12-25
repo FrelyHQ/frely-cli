@@ -72,11 +72,14 @@ function fakePrivileged(rootDir: string) {
   return { calls, privileged };
 }
 
+/** Root/local-user tasks and the sandbox are macOS/Linux only, like the tasks themselves. */
+const unsupported = process.platform === "win32" && "local tasks need the Unix sandbox; root/local-user are macOS/Linux only.";
+
 const deps = (root: string, extra: Partial<LocalTaskMcpDeps> = {}): LocalTaskMcpDeps => ({
   platform: "darwin", uid: 501, rootDir: join(root, "root-tasks"), ...extra,
 });
 
-test("list, show, add, schedule and start work through the agent tool; approve and revoke are refused there", async () => {
+test("list, show, add, schedule and start work through the agent tool; approve and revoke are refused there", { skip: unsupported }, async () => {
   await withHome(async (root) => {
     const spawned: string[] = [];
     const manager: ManagerDeps = { spawnWorker: (runId) => { spawned.push(runId); } };
@@ -114,7 +117,7 @@ test("list, show, add, schedule and start work through the agent tool; approve a
   });
 });
 
-test("an unapproved root task cannot be started; a signed approval pins it, and a replay is refused", async () => {
+test("an unapproved root task cannot be started; a signed approval pins it, and a replay is refused", { skip: unsupported }, async () => {
   await withHome(async (root) => {
     const fake = fakePrivileged(join(root, "root-tasks"));
     const d = deps(root, { privileged: fake.privileged });
@@ -146,7 +149,7 @@ test("an unapproved root task cannot be started; a signed approval pins it, and 
   });
 });
 
-test("apply without a signature, with the wrong grant, wrong binding or a changed hash never runs the privileged step", async () => {
+test("apply without a signature, with the wrong grant, wrong binding or a changed hash never runs the privileged step", { skip: unsupported }, async () => {
   await withHome(async (root) => {
     const fake = fakePrivileged(join(root, "root-tasks"));
     const d = deps(root, { privileged: fake.privileged });
@@ -173,7 +176,7 @@ test("apply without a signature, with the wrong grant, wrong binding or a change
   });
 });
 
-test("local-user approval records the key and pins; changing the schedule drops it; revoke clears it", async () => {
+test("local-user approval records the key and pins; changing the schedule drops it; revoke clears it", { skip: unsupported }, async () => {
   await withHome(async (root) => {
     const d = deps(root);
     await writeFile(join(root, "job.sh"), "echo job\n");
@@ -204,7 +207,7 @@ test("local-user approval records the key and pins; changing the schedule drops 
   });
 });
 
-test("root revoke works after the task is removed, and prepare reports the remaining pin", async () => {
+test("root revoke works after the task is removed, and prepare reports the remaining pin", { skip: unsupported }, async () => {
   await withHome(async (root) => {
     const rootDir = join(root, "root-tasks");
     const fake = fakePrivileged(rootDir);
@@ -227,7 +230,7 @@ test("root revoke works after the task is removed, and prepare reports the remai
   });
 });
 
-test("prepare refuses a local-user task in a sandbox-writable folder, like the terminal", async () => {
+test("prepare refuses a local-user task in a sandbox-writable folder, like the terminal", { skip: unsupported }, async () => {
   await withHome(async (root) => {
     setLocalUserWritableRootsForTests([root]);
     const definition = { ...buildDefinition({ name: "job", command: "echo job", cwd: root, localUser: true }), schedule: buildSchedule("15 7 * * *", "UTC") };
