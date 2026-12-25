@@ -22,7 +22,7 @@ import { rankSources } from "./source-probe.js";
 import { prepareAppUpdate, probeBundle } from "./app-update.js";
 import { pruneOverlay } from "../app-overlay.js";
 import { requireLogin } from "../auth.js";
-import { isLoginFailure } from "../mcp-authorization.js";
+import { inspectMcpMetadata, isLoginFailure } from "../mcp-authorization.js";
 
 const execFile = promisify(execFileCallback);
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -200,14 +200,19 @@ async function serviceWatchesInstallation(pid: number): Promise<boolean> {
 }
 
 /**
- * A restart with a dead login leaves the computer offline: the service starts, fails `Frely login expired` and retries forever. Refuse before any change
- * when the server has said the login is no longer valid; an outage or network error is not a reason to refuse.
+ * A restart into a dead login used to leave the computer offline. The daemon now serves on the device
+ * MCP authorization, a separate credential, so a still-valid grant makes the restart safe even when the
+ * account login can no longer be renewed (reauthorization_required). Refuse only with no valid grant to
+ * serve on; an outage or network error is not a reason to refuse.
  */
 async function assertLoginUsable(): Promise<void> {
   try { await requireLogin(); }
   catch (error) {
     if (!isLoginFailure(error)) return;
-    throw new Error("This computer's Frely login is no longer valid, so restarting the service into the new version would take it offline. Nothing was changed. Run frely login, then frely self update.");
+    const metadata = await inspectMcpMetadata().catch(() => null);
+    if (metadata && metadata.grant.status === "active" && metadata.grant.expiresAt
+      && Date.parse(metadata.grant.expiresAt) > Date.now()) return;
+    throw new Error("This computer's Frely login is no longer valid (reauthorization_required), so restarting the service into the new version would take it offline. Nothing was changed. Run frely login, then frely self update.");
   }
 }
 

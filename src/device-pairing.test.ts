@@ -65,3 +65,35 @@ test("when the server cannot attach the request, sign-in keeps the separate MCP 
   assert.deepEqual(result, {});
   assert.doesNotMatch(messages.join(""), /Approving also enables/);
 });
+
+test("link on proceeds on a valid device authorization when the account login cannot be renewed", async () => {
+  const now = Date.now();
+  const metadata = {
+    version: 1, relayUrl: "https://test.invalid", mcpResource: "https://mcp.test.invalid/mcp", userId: "user_test",
+    grant: { id: `mca_${"1".repeat(32)}`, deviceId: `drd_${"1".repeat(32)}`, keyThumbprint: "A".repeat(43),
+      workspace: tmpdir(), days: 90, approvalDeadline: new Date(now).toISOString(),
+      approvedAt: new Date(now).toISOString(), expiresAt: new Date(now + 90 * 86_400_000).toISOString(), status: "active" },
+  } as never;
+  for (const failure of [
+    new Error("Frely login expired (reauthorization_required). Run `frely login`."),
+    new Error("Frely login refresh is temporarily unavailable; retrying later."),
+  ]) {
+    const messages: string[] = [];
+    const result = await mcpStartLogin({ notify: (message) => { messages.push(message); } }, {
+      requireLogin: async () => { throw failure; },
+      loginDevice: async () => { throw new Error("must not start a browser sign-in"); },
+      inspectMetadata: async () => metadata,
+    });
+    assert.deepEqual(result, {});
+    assert.match(messages.join(""), /Device MCP keeps working on its own authorization/);
+    assert.match(messages.join(""), /frely login/);
+  }
+  // Renewing the grant still needs a working account login: the sign-in flow runs.
+  let signIns = 0;
+  await assert.rejects(mcpStartLogin({ days: "30", workspace: tmpdir(), notify: () => {} }, {
+    requireLogin: async () => { throw new Error("Frely login expired (reauthorization_required). Run `frely login`."); },
+    loginDevice: async () => { signIns += 1; throw new Error("sign-in attempted"); },
+    inspectMetadata: async () => metadata,
+  }), /sign-in attempted/);
+  assert.equal(signIns, 1);
+});
