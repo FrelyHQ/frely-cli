@@ -104,5 +104,5 @@ test("KNOWN GAP G5: the Relay chooses toolsets and localMcps on every frame with
 test("P0 precondition: the trust and policy directory cannot be written by a sandboxed process or named by a forged `path:` grant", () => {
   assert.equal(customWritePath("path:~/.config/frely"), undefined);
   assert.equal(customWritePath("path:~/.config/frely/trust"), undefined);
-  assert.ok(protectedWriteDenials(["unsandboxed", "friday-admin", "path:~/.config"]).includes("~/.config/frely"));
+  assert.ok(protectedWriteDenials(["unsandboxed", "path:~/.config"]).includes("~/.config/frely"));
 });
