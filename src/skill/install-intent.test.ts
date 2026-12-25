@@ -45,10 +45,10 @@ test("claim sends the code and device identity; report is best-effort", async ()
     return { status: "paid", productRef: "ada/review", line: "1.0", accountEmail: "a@example.com", nextStep: "install" };
   };
   const claim = await claimInstallIntent(call, { code: "code-12345678", deviceId: "frd_local_0123456789abcdef0123456789abcdef", deviceName: "mbp" });
-  assert.deepEqual(calls[0], ["install_intents.claim", { code: "code-12345678", deviceId: "frd_local_0123456789abcdef0123456789abcdef", deviceName: "mbp" }]);
+  assert.deepEqual(calls[0], ["install_intents.claim", { token: "code-12345678", deviceId: "frd_local_0123456789abcdef0123456789abcdef", deviceName: "mbp" }]);
   assert.equal(intentAction(claim), "install");
   assert.equal(await reportInstallIntent(call, { code: "code-12345678", status: "failed", reason: "preflight_not_ready" }), true);
-  assert.deepEqual(calls[1], ["install_intents.report", { code: "code-12345678", status: "failed", reason: "preflight_not_ready" }]);
+  assert.deepEqual(calls[1], ["install_intents.report", { token: "code-12345678", outcome: "failed", reason: "preflight_not_ready" }]);
   const down: CloudToolCaller = async () => { throw new Error("offline"); };
   assert.equal(await reportInstallIntent(down, { code: "code-12345678", status: "installed" }), false);
 });

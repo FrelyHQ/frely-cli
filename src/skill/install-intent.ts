@@ -8,11 +8,12 @@ import { CloudToolError, type CloudToolCaller } from "./cloud-item.js";
  *
  * Assumed server contract (relay implements it in parallel; field aliases are
  * read tolerantly so a naming difference does not break the funnel):
- *   install_intents.claim  { code, deviceId?, deviceName? }
- *     -> { status, product: { ref|installName, id?, name? } | productRef,
- *          line|versionLine, accountEmail|account:{email}, nextStep,
- *          payUrl|checkoutUrl|buyUrl, owned?, expiresAt?, reason? }
- *   install_intents.report { code, status: installing|installed|failed, reason? }
+ *   install_intents.claim  { token, deviceId, deviceName? } (confirm-tier:
+ *     the owner approves once on the web; repeat with approvalCode)
+ *     -> intent view { status, product: { ref, slug, name, semver, line },
+ *          targetLine, claimedBy: { id, email }, alreadyOwned, ownedLines,
+ *          installQueued, expiresAt, failureReason, next }
+ *   install_intents.report { token, outcome: installed|failed, semver?, reason? }
  * A refused claim is a tool error whose code (or `reason` field) is one of
  * intent_expired / intent_not_found / intent_account_mismatch /
  * intent_product_unavailable / version_unavailable / device_offline, with
@@ -74,7 +75,7 @@ export function parseIntentClaim(value: Record<string, unknown>): IntentClaim {
   const productRef = text(product?.ref, product?.installName, value.productRef, value.installName, value.itemRef);
   const productId = text(product?.id, value.productId);
   const productName = text(product?.name, product?.displayName, value.productName);
-  const line = text(value.line, value.versionLine, product?.line, product?.versionLine);
+  const line = text(value.targetLine, value.line, value.versionLine, product?.line, product?.versionLine);
   const accountEmail = text(value.accountEmail, account?.email);
   const nextStep = text(value.nextStep, value.next);
   const payUrl = text(value.payUrl, value.checkoutUrl, value.buyUrl, value.paymentUrl);
@@ -118,8 +119,8 @@ export async function claimInstallIntent(
   input: { readonly code: string; readonly deviceId?: string | null; readonly deviceName?: string },
 ): Promise<IntentClaim> {
   const value = await call("install_intents.claim", {
-    code: input.code,
-    ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+    token: input.code,
+    deviceId: input.deviceId ?? `cli-${input.deviceName ?? "device"}`,
     ...(input.deviceName ? { deviceName: input.deviceName } : {}),
   });
   return parseIntentClaim(value);
@@ -134,10 +135,13 @@ export async function reportInstallIntent(
   call: CloudToolCaller,
   input: { readonly code: string; readonly status: "installing" | "installed" | "failed"; readonly reason?: string },
 ): Promise<boolean> {
+  // The server records installed/failed; "installing" is its own state after
+  // payment, so there is nothing to report for it.
+  if (input.status === "installing") return true;
   try {
     await call("install_intents.report", {
-      code: input.code, status: input.status,
-      ...(input.reason ? { reason: input.reason.slice(0, 200) } : {}),
+      token: input.code, outcome: input.status,
+      ...(input.reason ? { reason: input.reason.slice(0, 128) } : {}),
     });
     return true;
   } catch { return false; }
