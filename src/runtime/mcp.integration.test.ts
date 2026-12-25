@@ -18,12 +18,12 @@ test("MCP client can list and call frely-cli tools", async () => {
   try {
     const tools = await client.listTools();
     // site_login is listed only where ego lite is installed (macOS with ego-browser), so the expectation follows the host.
-    assert.deepEqual(tools.tools.map((tool) => tool.name), [...(siteLoginAvailable() ? ["site_login"] : []), "read", "edit_file", "web_fetch", "process"]);
+    assert.deepEqual(tools.tools.map((tool) => tool.name), [...(siteLoginAvailable() ? ["site_login"] : []), "local_task", "read", "edit_file", "web_fetch", "process"]);
     assert.equal(tools.tools.find((tool) => tool.name === "read")?.annotations?.readOnlyHint, true);
     assert.equal(tools.tools.find((tool) => tool.name === "edit_file")?.annotations?.destructiveHint, true);
     const hints = new Map<string, [boolean, boolean, boolean]>([
       ["read", [true, false, false]], ["edit_file", [false, true, false]], ["web_fetch", [true, false, true]], ["process", [false, true, true]],
-      ["site_login", [false, false, true]], ["local_mcp_list", [true, false, false]], ["local_mcp_call", [false, true, true]],
+      ["site_login", [false, false, true]], ["local_mcp_list", [true, false, false]], ["local_mcp_call", [false, true, true]], ["local_task", [false, true, false]],
     ]);
     for (const listed of [...tools.tools, ...LOCAL_MCP_TOOLS]) {
       const { readOnlyHint, destructiveHint, openWorldHint } = listed.annotations ?? {};
@@ -31,6 +31,11 @@ test("MCP client can list and call frely-cli tools", async () => {
       assert.deepEqual([readOnlyHint, destructiveHint, openWorldHint], hints.get(listed.name), listed.name);
     }
     assert.match(tools.tools.find((tool) => tool.name === "process")?.description ?? "", /refused when this device cannot sandbox/u);
+    // The relay-made approval tools are never listed; only the agent-facing local_task is.
+    for (const hidden of ["local_task_approve_prepare", "local_task_approve_apply", "task_local_control"]) {
+      assert.ok(!tools.tools.some((tool) => tool.name === hidden), `${hidden} stays hidden`);
+    }
+    assert.match(tools.tools.find((tool) => tool.name === "local_task")?.description ?? "", /relay approval flow/u);
     for (const merged of ["workspace_info", "list_directory", "search_files", "read_file", "write_file", "apply_patch", "delete_path", "move_path", "run_command", "read_file_lines", "stat_path", "find_files", "create_directory", "start_process", "list_processes", "read_process", "write_process", "stop_process"]) {
       assert.ok(!tools.tools.some((tool) => tool.name === merged), `${merged} is merged into another tool`);
     }
@@ -251,6 +256,31 @@ test("process vaultItem needs an unlocked vault and run or start; nothing runs o
   } finally {
     await client.close();
     await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local_task lists and adds device tasks, and refuses approve on the device", async () => {
+  const root = await mkdtemp(join(tmpdir(), "frely-cli-mcp-local-task-"));
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = join(root, "config");
+  const server = await createMcpServer(root);
+  const client = new Client({ name: "frely-cli-test", version: "1.0.0" }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const added = await client.callTool({ name: "local_task", arguments: { action: "add", name: "daily", command: "echo hi", cwd: root, cron: "30 9 * * *", timezone: "UTC" } });
+    assert.equal(added.isError, undefined, JSON.stringify(added.content));
+    const listed = await client.callTool({ name: "local_task", arguments: { action: "list" } });
+    const tasks = JSON.parse((listed.content as Array<{ text: string }>)[0]!.text).tasks as Array<Record<string, unknown>>;
+    assert.deepEqual(tasks.map((task) => [task.name, task.cron, task.approved]), [["daily", "30 9 * * *", null]]);
+    const approve = await client.callTool({ name: "local_task", arguments: { action: "approve", name: "daily", mode: "root" } });
+    assert.equal(approve.isError, true);
+    assert.match((approve.content as Array<{ text: string }>)[0]!.text, /relay approval flow/u);
+  } finally {
+    await client.close();
+    await server.close();
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved;
     await rm(root, { recursive: true, force: true });
   }
 });

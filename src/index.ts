@@ -1478,7 +1478,7 @@ async function main(): Promise<void> {
           resumable: true,
           // Which process this is: when two processes share one device key the relay logs both (pid, version, hashed program path).
           instance: { pid: process.pid, version: VERSION, entry: createHash("sha256").update(IS_STANDALONE ? process.execPath : process.argv[1] ?? "").digest("hex").slice(0, 16) },
-          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 3, deviceAdmin: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}) }))),
+          ...(providerOnly ? { workspaces: [] } : await reportedWorkspaceInfo(workspace).then((info) => ({ workspaces: info.workspaces, workspacesTruncated: info.truncated, workspaceManage: 1, portShare: 3, deviceAdmin: 1, localTask: 1, ...(takeoverAvailable() ? { browserTakeover: 1 } : {}) }))),
           ...(localMcp ? { localMcp: localMcp.capabilities() } : {}),
           // The local tasks (names, schedules, last runs; never commands or output) for the web Tasks page.
           ...(providerOnly ? {} : { localTasks: await localTasksReport().catch(() => []) }),
