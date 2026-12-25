@@ -7,6 +7,20 @@ import { basicCredentialStore as credentialStore, BASIC_CREDENTIAL_BACKEND } fro
 import { DEFAULT_RELAY_ORIGIN, fetchDiscovery, isBuiltInInstance, parseDiscovery, resolveInstanceEndpoints, type DiscoveryDocument, type InstanceEndpoints } from "./instance.js";
 
 export const SERVICE = "frely-cli-basic-v1";
+/**
+ * The account login on this computer can no longer be renewed (the OAuth server refused the refresh
+ * token, e.g. `invalid_grant`): only a fresh `frely login` fixes it. This is not a transient outage,
+ * and it says nothing about this computer's device MCP authorization, which the relay verifies itself.
+ */
+export const REAUTHORIZATION_REQUIRED = "Frely login expired (reauthorization_required). Run `frely login`.";
+export class ReauthorizationRequiredError extends Error {
+  readonly code = "reauthorization_required";
+  constructor() { super(REAUTHORIZATION_REQUIRED); this.name = "ReauthorizationRequiredError"; }
+}
+export function isReauthorizationRequired(error: unknown): boolean {
+  return error instanceof ReauthorizationRequiredError
+    || (error instanceof Error && error.message.includes("reauthorization_required"));
+}
 const SESSION_COOKIE_NAME = "friday_session_token";
 export const CONFIG_VERSION = 3;
 const LEGACY_CONFIG_VERSION = 1;
@@ -492,10 +506,7 @@ export async function requireLogin(): Promise<{ config: { relayUrl: string; inst
   const config = await withInstance(await currentRelayConfig(await readConfig()));
   const credential = await loadCredential(config, true);
   if (!credential) throw new Error("No Frely login is stored. Run `frely login`.");
-  const user = await fetchUser(config.relayUrl, credential).catch((error) => {
-    if (error instanceof Error && error.message === "Frely login expired. Run `frely login`.") throw error;
-    throw error;
-  });
+  const user = await fetchUser(config.relayUrl, credential);
   if (config.version !== CONFIG_VERSION || user.id !== config.user.id || user.email !== config.user.email || user.name !== config.user.name || user.username !== config.user.username) await writeConfig({ ...config, version: CONFIG_VERSION, user });
   return { config: { relayUrl: config.relayUrl, instance: resolveInstanceEndpoints(config.relayUrl, config.instance?.discovery) }, user, credential, ...(credential.scheme === "cookie" ? { cookie: credential.value } : {}) };
 }
@@ -760,7 +771,7 @@ async function fetchUser(relayUrl: string, credential: AuthCredential): Promise<
   const payload = await safeJson(response);
   debugAuth(`stage=profile status=${response.status} shape=${payloadShape(payload)}`);
   if (!response.ok) {
-    if (response.status === 401) throw new Error("Frely login expired. Run `frely login`.");
+    if (response.status === 401) throw new ReauthorizationRequiredError();
     throw new Error(publicError(payload, response.status));
   }
   return parseUser(payload);
@@ -785,6 +796,17 @@ async function loadCredential(config: CliConfig, refresh: boolean, input?: strin
 }
 
 export const LOGIN_REFRESH_UNAVAILABLE = "Frely login refresh is temporarily unavailable; retrying later.";
+
+/** An OAuth token-endpoint refusal of the grant itself, in the shapes relays actually send. */
+function isOAuthRefusal(record: Record<string, unknown>): boolean {
+  if (isString(record.error)) return true;
+  const error = record.error;
+  if (error && typeof error === "object" && isString((error as Record<string, unknown>).code)) return true;
+  const description = isString(record.error_description) ? record.error_description
+    : error && typeof error === "object" && isString((error as Record<string, unknown>).message)
+      ? (error as Record<string, unknown>).message as string : "";
+  return /invalid_grant|invalid_token|session not found|refresh token|expired|revoked/iu.test(description);
+}
 
 class TransientRefreshError extends Error {
   constructor() {
@@ -827,9 +849,11 @@ async function refreshOAuthCredentialOnce(relayUrl: string, refreshToken: string
     throw new TransientRefreshError();
   }
   const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
-  // Only the OAuth server itself saying no (400/401 with an OAuth `error` code) means the login is gone. A proxy page, a captive portal,
-  // a 403/407 or a 200 without a token says nothing about the refresh token, so it is retried later instead of asking for `frely login`.
-  if ((status === 400 || status === 401) && isString(record.error)) throw new Error("Frely login expired. Run `frely login`.");
+  // Only the OAuth server itself saying no means the login is gone: a 400/401 carrying an OAuth error
+  // (`error` string, `error.code`, or an `error_description` naming the dead grant). A proxy page, a captive
+  // portal, a 403/407 or a 200 without a token says nothing about the refresh token, so it is retried later
+  // instead of asking for `frely login`. A dead refresh token must never read as "temporarily unavailable".
+  if ((status === 400 || status === 401) && isOAuthRefusal(record)) throw new ReauthorizationRequiredError();
   if (status < 200 || status >= 300 || !isString(record.access_token)) {
     debugAuth(`stage=refresh unexpected_status=${status}`);
     throw new TransientRefreshError();
@@ -943,7 +967,7 @@ async function refreshStoredCredential(config: CliConfig, started: StoredOAuthCr
     }
     const current = latest?.refreshToken ? latest : started;
     const next = await refreshOAuthCredential(config.relayUrl, current.refreshToken!, config.deviceId);
-    if (next.expiresAt === undefined) throw new Error("Frely login expired. Run `frely login`.");
+    if (next.expiresAt === undefined) throw new ReauthorizationRequiredError();
     const refreshed: StoredOAuthCredential = { version: 1, type: "basic-oauth", accessToken: next.value, ...(next.refreshToken ? { refreshToken: next.refreshToken } : {}), expiresAt: next.expiresAt };
     const sessionBindingId = next.sessionBindingId ?? current.sessionBindingId;
     if (sessionBindingId) refreshed.sessionBindingId = sessionBindingId;
@@ -960,9 +984,9 @@ async function refreshStoredCredential(config: CliConfig, started: StoredOAuthCr
 export async function refreshLoginCredential(): Promise<{ config: { relayUrl: string; instance: InstanceEndpoints }; credential: AuthCredential }> {
   const config = await withInstance(await currentRelayConfig(await readConfig()));
   const stored = await loadCredential(config, false);
-  if (!stored?.refreshToken) throw new Error("Frely login expired. Run `frely login`.");
+  if (!stored?.refreshToken) throw new ReauthorizationRequiredError();
   const current = parseStoredCredential(await credentialStore.getPassword(SERVICE, accountKey(config.relayUrl)));
-  if (!current?.refreshToken) throw new Error("Frely login expired. Run `frely login`.");
+  if (!current?.refreshToken) throw new ReauthorizationRequiredError();
   const credential = await refreshStoredCredential(config, current, true);
   return { config: { relayUrl: config.relayUrl, instance: resolveInstanceEndpoints(config.relayUrl, config.instance?.discovery) }, credential };
 }

@@ -209,6 +209,42 @@ test("frely link on configures once, then only starts the service", async (t) =>
   assert.equal(f.state.requests, 1);
 });
 
+test("link on starts the service on the device authorization when the account refresh token is dead", async (t) => {
+  const f = await fixture(t);
+  const project = join(f.directory, "project");
+  await mkdir(project);
+  const workspace = await realpath(project);
+  let status = { installed: true, active: false, platform: process.platform };
+  const started: string[] = [];
+  const deps = {
+    installService: f.install,
+    serviceStatus: async () => status,
+    startService: async () => { started.push("start"); status = { installed: true, active: true, platform: process.platform }; return status; },
+  };
+  const first = await startMcp({ workspace: project, notify: f.notify }, deps);
+  // The account access token expires and its refresh token is refused (invalid_grant), while the
+  // device MCP authorization above stays valid: link on must warn, not block before starting.
+  const stored = JSON.parse((await basicCredentialStore.getPassword("frely-cli-basic-v1", f.relayUrl))!);
+  await basicCredentialStore.setPassword("frely-cli-basic-v1", f.relayUrl,
+    JSON.stringify({ ...stored, refreshToken: "synthetic-dead-refresh", expiresAt: Date.now() - 1_000 }));
+  const innerFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (new URL(String(url)).pathname === "/api/auth/oauth2/token") {
+      return Response.json({ error: "invalid_grant", error_description: "session not found" }, { status: 400 });
+    }
+    return innerFetch(url, options);
+  };
+  f.state.messages.length = 0;
+  status = { installed: true, active: false, platform: process.platform };
+  const again = await startMcp({ notify: f.notify }, deps);
+  assert.equal(again.grant.id, first.grant.id);
+  assert.equal(again.grant.workspace, workspace);
+  assert.deepEqual(started, ["start"]);
+  assert.match(f.state.messages.join(""), /reauthorization_required/);
+  assert.match(f.state.messages.join(""), /Background service: running/);
+  assert.doesNotMatch(f.state.messages.join(""), /temporarily unavailable/);
+});
+
 test("frely mcp refuses to switch the primary workspace and points to workspace add", async (t) => {
   const f = await fixture(t);
   const original = await setupMcpAuthorization(f.directory, 30);

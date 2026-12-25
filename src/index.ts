@@ -1405,7 +1405,13 @@ async function main(): Promise<void> {
     if (serviceConfigHome) await migrateRelayRestartPolicy().catch((error) => process.stderr.write(`Service policy update failed: ${String(error)}\n`));
     if (serviceConfigHome) await trimServiceLog().catch(() => undefined);
     if (serviceCredentialStore) process.env.FRELY_CREDENTIAL_STORE = serviceCredentialStore;
-    await requireLogin();
+    // The daemon serves on the device MCP authorization, a separate credential from the account
+    // login: a login that can no longer be renewed (reauthorization_required) or checked must not
+    // keep the service down. Only a computer with no enrollment at all needs the login to start.
+    await requireLogin().catch(async (error: unknown) => {
+      if (!(await storedDevice().catch(() => null)) && !(await inspectMcpMetadata().catch(() => null))) throw error;
+      process.stderr.write(`Warning: ${error instanceof Error ? error.message : String(error)} Device MCP keeps working on its own authorization.\n`);
+    });
     // One relay per device key: a second one would make the relay close the first (4409) and the two would take turns cancelling each other.
     const releaseInstance = await acquireRelayInstanceLock({ entry: IS_STANDALONE ? process.execPath : process.argv[1] ?? "unknown", version: VERSION });
     // `--standby` is the background service of a computer that is not (yet) controlled: it serves local Providers only until the owner turns

@@ -2,8 +2,8 @@ import { approvalCodeOfLink, formatApprovalCode } from "./approval-code.js";
 import { ensureDefaultWorkspace } from "./default-workspace.js";
 import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { attachDeviceCodeMcp, loginDevice, registerPrefilledDevicePairing, requireLogin } from "./auth.js";
-import { clearMcpAuthorization, discardForeignMcpAuthorization, generateMcpKey, isStaleAuthorizationError, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, MCP_DEFAULT_DAYS, parseMcpDays, requireMcpAuthorization, setupMcpAuthorization, takeDeviceCodeMcpPreapproval, type McpAuthorization, type McpMetadata, type McpPreset } from "./mcp-authorization.js";
+import { attachDeviceCodeMcp, isReauthorizationRequired, LOGIN_REFRESH_UNAVAILABLE, loginDevice, registerPrefilledDevicePairing, requireLogin } from "./auth.js";
+import { clearMcpAuthorization, discardForeignMcpAuthorization, generateMcpKey, isLoginFailure, isStaleAuthorizationError, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, MCP_DEFAULT_DAYS, parseMcpDays, requireLocalMcpAuthorization, requireMcpAuthorization, setupMcpAuthorization, takeDeviceCodeMcpPreapproval, type McpAuthorization, type McpMetadata, type McpPreset } from "./mcp-authorization.js";
 import { installMcpService, serviceLogPath, serviceStatus, startMcpService } from "./service.js";
 import { resetDeviceRegistration } from "./device/control.js";
 import { classifyConnection, connectionStatusPath, type ConnectionHealth, type ConnectionStatus } from "./device/connection-status.js";
@@ -127,6 +127,17 @@ export async function setupMcp(
   return authorization;
 }
 
+/** The account login could not be checked, but that credential is separate from the device MCP authorization. */
+function accountLoginUnavailable(error: unknown): boolean {
+  return isLoginFailure(error) || (error instanceof Error && error.message === LOGIN_REFRESH_UNAVAILABLE);
+}
+
+function accountLoginWarning(error: unknown): string {
+  return isReauthorizationRequired(error)
+    ? "Warning: this computer's Frely login can no longer be renewed (reauthorization_required). Device MCP keeps working on its own authorization; run `frely login` to use account commands here again.\n"
+    : "Warning: this computer's Frely login could not be checked right now. Device MCP keeps working on its own authorization; run `frely login` if account commands fail.\n";
+}
+
 /**
  * Checks the saved authorization with Frely. When Frely no longer knows it (the device was removed or the grant revoked on the web, or the
  * server was reset), the saved copy is useless: clear it and the device registration and return null so the caller sets up again, instead of
@@ -135,6 +146,11 @@ export async function setupMcp(
 async function requireOrDiscardStale(metadata: McpMetadata, input: McpSetupInput): Promise<McpAuthorization | null> {
   try { return await requireMcpAuthorization(); }
   catch (error) {
+    if (accountLoginUnavailable(error)) {
+      // Start/keep the service on the still-valid device authorization; only warn about the account login.
+      input.notify(accountLoginWarning(error));
+      return requireLocalMcpAuthorization();
+    }
     if (!isStaleAuthorizationError(error)) throw error;
     await clearMcpAuthorization(metadata);
     await resetDeviceRegistration();
@@ -303,6 +319,7 @@ async function reportVerified(input: McpSetupInput, deps: McpStartDeps, authoriz
 export interface McpStartLoginDeps {
   requireLogin: typeof requireLogin;
   loginDevice: typeof loginDevice;
+  inspectMetadata?: typeof inspectMcpMetadata;
   registerPrefilledDevicePairing?: typeof registerPrefilledDevicePairing;
   /** One browser approval for sign-in and device MCP; absent in tests that do not cover it. */
   attachDeviceCodeMcp?: typeof attachDeviceCodeMcp;
@@ -319,7 +336,14 @@ export async function mcpStartLogin(
   input: McpStartLoginInput,
   deps: McpStartLoginDeps = { requireLogin, loginDevice, attachDeviceCodeMcp, takeDeviceCodeMcpPreapproval, registerPrefilledDevicePairing },
 ): Promise<{ workspace?: string; days?: string; preset?: McpPreset }> {
-  const signedIn = await deps.requireLogin().then((auth) => auth.user, (error: unknown) => {
+  const signedIn = await deps.requireLogin().then((auth) => auth.user, async (error: unknown) => {
+    // A still-valid device MCP authorization is enough to start the service: an account login that
+    // cannot be renewed (or checked) only warns here, it must not block `link on` before the service
+    // starts. Renewing the grant (--days) or a pairing code still needs a working account login.
+    if (!input.pairingCode && input.days === undefined) {
+      const metadata = await (deps.inspectMetadata ?? inspectMcpMetadata)().catch(() => null);
+      if (metadata && !grantInactive(metadata)) { input.notify(accountLoginWarning(error)); return "device-authorized" as const; }
+    }
     if (!(error instanceof Error && /Run `frely login`/u.test(error.message))) throw actionableLinkError(error, "checking the saved login");
     return null;
   });

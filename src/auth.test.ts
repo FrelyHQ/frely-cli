@@ -305,8 +305,24 @@ test("a transient 5xx while refreshing recovers on a short retry", async (t) => 
 
 test("a rejected refresh token reports an expired login without retrying", async (t) => {
   const login = await withExpiredLogin(t, () => Response.json({ error: "invalid_grant" }, { status: 400 }));
-  await assert.rejects(requireLogin(), /Frely login expired\. Run `frely login`\./);
+  await assert.rejects(requireLogin(), /reauthorization_required.*Run `frely login`/);
   assert.equal(login.refreshCalls(), 1);
+});
+
+test("a dead refresh token is reauthorization_required in every OAuth refusal shape, never temporarily unavailable", async (t) => {
+  for (const response of [
+    () => Response.json({ error: { code: "invalid_grant", message: "session not found" } }, { status: 400 }),
+    () => Response.json({ error_description: "invalid_grant: session not found" }, { status: 401 }),
+  ]) {
+    const login = await withExpiredLogin(t, response);
+    await assert.rejects(requireLogin(), (error: Error) => {
+      assert.match(error.message, /reauthorization_required/);
+      assert.match(error.message, /Run `frely login`/);
+      assert.doesNotMatch(error.message, /temporarily unavailable/);
+      return true;
+    });
+    assert.equal(login.refreshCalls(), 1);
+  }
 });
 
 test("a refresh answered by a proxy or captive portal is retried later, never reported as an expired login", async (t) => {
@@ -325,7 +341,7 @@ test("a refresh response cut off while its body is read is retried later, not an
 
 test("a 401 with an OAuth error code means the login is gone", async (t) => {
   const login = await withExpiredLogin(t, () => Response.json({ error: "invalid_token" }, { status: 401 }));
-  await assert.rejects(requireLogin(), /Frely login expired\. Run `frely login`\./);
+  await assert.rejects(requireLogin(), /reauthorization_required.*Run `frely login`/);
   assert.equal(login.refreshCalls(), 1);
 });
 

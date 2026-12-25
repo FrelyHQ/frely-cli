@@ -71,7 +71,11 @@ test("a service log over the limit is trimmed to its tail, and launchd throttles
   assert.equal((await stat(path)).size, 100);
   await trimServiceLog(path, 50, 10);
   assert.equal(await readFile(path, "utf8"), "b".repeat(10));
-  assert.match(launchAgentPlist(["/bin/frely"], "/state"), /<key>ThrottleInterval<\/key><integer>30<\/integer>/u);
+  const plist = launchAgentPlist(["/bin/frely"], "/state");
+  // KeepAlive unconditional: an abnormal exit (and a clean self-restart) is relaunched by launchd.
+  assert.match(plist, /<key>RunAtLoad<\/key><true\/><key>KeepAlive<\/key><true\/>/u);
+  assert.match(plist, /<key>ThrottleInterval<\/key><integer>10<\/integer>/u);
+  assert.match(plist, /<key>ExitTimeOut<\/key><integer>15<\/integer>/u);
 });
 
 test("without a systemd user manager the relay starts as a detached process and prints a crontab line", async (t) => {

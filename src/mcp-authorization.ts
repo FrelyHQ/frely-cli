@@ -98,7 +98,12 @@ export async function clearMcpAuthorization(metadata: McpMetadata): Promise<void
  */
 export async function discardForeignMcpAuthorization(metadata: McpMetadata | null, notify: (message: string) => void): Promise<McpMetadata | null> {
   if (!metadata) return null;
-  const auth = await requireLogin();
+  // The account login and the device MCP authorization are separate credentials. When the account
+  // login cannot be checked (dead refresh token, outage), the saved authorization is kept: only a
+  // login that succeeds and names another account proves it foreign. The relay still verifies the
+  // device key and grant itself, so keeping it grants nothing the relay has not already approved.
+  const auth = await requireLogin().catch(() => null);
+  if (!auth) return metadata;
   if (metadata.relayUrl === auth.config.relayUrl && metadata.userId === auth.user.id) return metadata;
   await clearMcpAuthorization(metadata);
   await resetDeviceRegistration();
