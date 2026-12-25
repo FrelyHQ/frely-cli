@@ -480,6 +480,8 @@ export function autostartCommand(command: string): boolean {
 export interface SandboxedCommand {
   /** The command to spawn with `shell: true`. */
   command: string;
+  /** Whether `command` runs inside the OS sandbox. False only for `FRELY_SANDBOX=off`, the approved `unsandboxed` grant and the own-update command; the sandboxed ego-browser variant is true. */
+  sandboxed: boolean;
   /** The key under which srt records this command's violations; undefined when the command is not sandboxed. */
   commandId?: string;
   /** The command may change `.git/config`: snapshot it before the spawn and run the guard after the exit. */
@@ -496,6 +498,16 @@ export interface SandboxCommandOptions {
 }
 
 /**
+ * Whether a command with these grants runs inside the OS sandbox, decided before any preparation: only
+ * `FRELY_SANDBOX=off`, the approved `unsandboxed` grant and the own-update command run outside. Everything else,
+ * the sandboxed ego-browser variant included, is wrapped. Lets a caller record the mode even when preparation
+ * then refuses the command (a credential folder named without its grant, an autostart command, a failed wrap).
+ */
+export function commandRunsSandboxed(command: string, allowedGroups: readonly string[] = []): boolean {
+  return !isSandboxDisabled() && !allowedGroups.includes(UNSANDBOXED_GROUP) && ownUpdateCommand(command) === undefined;
+}
+
+/**
  * Wrap a shell command with sandbox restrictions before it is spawned with
  * `shell: true`. Fails closed: when the sandbox cannot run (unsupported
  * platform, missing dependencies, failed initialization or a failed per-call
@@ -504,11 +516,11 @@ export interface SandboxCommandOptions {
  * (`FRELY_SANDBOX=off`) or approved the `unsandboxed` grant for this call.
  */
 export async function sandboxCommandDetailed(command: string, workspaceRoot: string, allowedGroups: readonly string[] = [], options: SandboxCommandOptions = {}): Promise<SandboxedCommand> {
-  if (isSandboxDisabled()) return { command, gitConfig: false };
+  if (isSandboxDisabled()) return { command, sandboxed: false, gitConfig: false };
   // The owner opened raw outbound connections for this call, which the sandbox cannot offer without losing its other limits.
-  if (allowedGroups.includes(UNSANDBOXED_GROUP)) return { command, gitConfig: false };
+  if (allowedGroups.includes(UNSANDBOXED_GROUP)) return { command, sandboxed: false, gitConfig: false };
   const update = ownUpdateCommand(command);
-  if (update) return { command: update, gitConfig: false };
+  if (update) return { command: update, sandboxed: false, gitConfig: false };
   if (autostartCommand(command)) throw new Error(AUTOSTART_REFUSAL);
   // Sandboxed ego-browser (ego-browser.ts): only on macOS, only when the owner
   // opted in on this device, and never for confined session runs or a process
@@ -562,7 +574,7 @@ export async function sandboxCommandDetailed(command: string, workspaceRoot: str
     const custom = egoBinary ? { filesystem, network: { allowedDomains: [], deniedDomains: [] } } : { filesystem };
     const wrapped = await wrapSerialized(SandboxManager, baseConfig, () => SandboxManager.wrapWithSandbox(inner, undefined, custom, signal, { commandId, commandText: command }), gitConfig, signal, egoBinary ? EGO_MACH_SERVICES : undefined);
     if (egoBinary && ego) process.stderr.write(egoAuditLine(ego, egoBinary));
-    return { command: wrapped, commandId, gitConfig };
+    return { command: wrapped, sandboxed: true, commandId, gitConfig };
   } catch (error) {
     if (options.signal?.aborted) throw error;
     if (timedOut()) throw new Error(sandboxUnavailableMessage(`preparing the sandbox took longer than ${SANDBOX_WRAP_LIMIT_MS / 1000} s (another command may still be holding it)`));

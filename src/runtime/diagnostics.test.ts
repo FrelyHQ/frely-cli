@@ -48,3 +48,18 @@ test("shell commands are labelled with the protected folders they name, never lo
   assert.deepEqual(JSON.parse(lines[0]!).reaches, ["home"]);
   assert.doesNotMatch(lines[0]!, /secret-token/u);
 });
+
+test("command_timing diagnostics record the grant names and sandbox mode, dropping anything that is not a grant name", () => {
+  const lines: string[] = [];
+  const log = (line: string) => lines.push(line);
+  diagnostic(log, "mcp.command_timing", { requestId: "a".repeat(20), tool: "process", prepMs: 0, grants: ["unsandboxed", "ssh", "path:~/dev/sdk"], sandboxed: false });
+  diagnostic(log, "mcp.command_timing", { requestId: "b".repeat(20), tool: "process", prepMs: 40, grants: [], sandboxed: true });
+  diagnostic(log, "mcp.command_timing", { grants: ["ssh", "Bearer synthetic-private-value", "ls ~/.ssh", "path:/tmp/x\nforged"], sandboxed: true });
+  const [granted, plain, forged] = lines.map((line) => JSON.parse(line));
+  assert.deepEqual(granted.grants, ["unsandboxed", "ssh", "path:~/dev/sdk"]);
+  assert.equal(granted.sandboxed, false);
+  assert.deepEqual(plain.grants, []);
+  assert.equal(plain.sandboxed, true);
+  assert.deepEqual(forged.grants, ["ssh"]);
+  assert.doesNotMatch(lines[2]!, /synthetic-private-value|forged/u);
+});

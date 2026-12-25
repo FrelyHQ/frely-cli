@@ -44,13 +44,15 @@ export class RelayMcpSession implements RelaySession {
         if (pending) diagnostic(options.log, "mcp.tool_failed", { requestId: pending.relayId, tool }, error);
         options.onToolError?.(requestId, tool, error);
       },
-      onCommandTiming: (requestId, tool, timing) => {
+      onCommandTiming: (requestId, tool, timing, audit) => {
         const pending = session.pending.get(requestId);
         if (pending) {
+          // Only the timing goes back to the client in `_meta`; the grants and sandbox mode stay in the daemon log,
+          // so a call's authorization can be read from mcp.log instead of inferred from a near-zero prepMs.
           session.timings.set(pending.relayId, { ...timing });
-          diagnostic(options.log, "mcp.command_timing", { requestId: pending.relayId, tool, ...timing });
+          diagnostic(options.log, "mcp.command_timing", { requestId: pending.relayId, tool, ...timing, grants: audit.grants, ...(audit.sandboxed === undefined ? {} : { sandboxed: audit.sandboxed }) });
         }
-        options.onCommandTiming?.(requestId, tool, timing);
+        options.onCommandTiming?.(requestId, tool, timing, audit);
       },
     });
     session.server = server;

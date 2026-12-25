@@ -24,6 +24,10 @@ export interface DiagnosticContext {
   outcome?: "ok" | "tool_error" | "protocol_error";
   /** Protected folders a shell command names (allow-listed labels only, never command text); see commandReachLabels. */
   reaches?: string[];
+  /** Grant names the relay injected for this call (`frely/pathGrants`: credential/cache groups, `path:` directories, `unsandboxed`); empty means none. Names only, never a token or command text. */
+  grants?: string[];
+  /** Whether the shell command actually ran inside the OS sandbox; false for the `unsandboxed` grant, `FRELY_SANDBOX=off` and the own-update command. A plan is false when any step ran outside. */
+  sandboxed?: boolean;
 }
 
 const methods = new Set(["initialize", "ping", "tools/list", "tools/call", "notifications/initialized", "notifications/cancelled"]);
@@ -68,6 +72,8 @@ export function diagnostic(log: DiagnosticLog | undefined, event: string, contex
       ...(context.sinceLastFrameMs !== undefined ? { sinceLastFrameMs: Math.max(0, Math.round(context.sinceLastFrameMs)) } : {}),
       ...(context.outcome ? { outcome: context.outcome } : {}),
       ...(context.reaches?.length ? { reaches: context.reaches.filter((label) => REACH_LABELS.has(label)) } : {}),
+      ...(context.grants !== undefined ? { grants: context.grants.filter(isGrantName).slice(0, 64) } : {}),
+      ...(typeof context.sandboxed === "boolean" ? { sandboxed: context.sandboxed } : {}),
       ...(error !== undefined ? { error: diagnosticError(error) } : {}),
     }));
   } catch { /* A diagnostic sink must never change request execution. */ }
@@ -101,6 +107,9 @@ export function diagnosticError(error: unknown): { name: string; message: string
   });
   return { name, message, ...(code ? { code } : {}), stack };
 }
+
+/** A grant name as the relay injects it: a group name, or `path:` plus the approved directory. Anything else is dropped, so a caller cannot smuggle arbitrary text into the log through this field. */
+const isGrantName = (name: string): boolean => /^[a-z][a-z0-9-]{0,63}$/u.test(name) || /^path:[^\0\r\n]{1,160}$/u.test(name);
 
 const PROTECTED_FOLDERS = ["Downloads", "Documents", "Desktop", "Pictures", "Movies", "Music", "Library"] as const;
 const REACH_LABELS = new Set<string>([...PROTECTED_FOLDERS, "home", "users"]);

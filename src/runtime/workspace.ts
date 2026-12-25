@@ -1,6 +1,6 @@
-import { CommandFailedError, runShellCommand, type CommandTiming } from "./process-tree.js";
+import { CommandFailedError, runShellCommand, type CommandAudit, type CommandTiming } from "./process-tree.js";
 import { checkRememberedGitConfigs, GitConfigGuard, guardNote, joinNotes, LEFTOVERS_NOTE, rememberGitConfigs } from "./git-config-guard.js";
-import { sandboxCommandDetailed, sandboxDenialHint, sandboxViolationLines, sshConfigReadable } from "./sandbox.js";
+import { commandRunsSandboxed, sandboxCommandDetailed, sandboxDenialHint, sandboxViolationLines, sshConfigReadable } from "./sandbox.js";
 import { pathProtection, type PathProtection } from "./protected-paths.js";
 import { definitionPattern, RipgrepUnavailableError, ripgrepSearch } from "./ripgrep.js";
 import { createHash } from "node:crypto";
@@ -385,14 +385,18 @@ export class Workspace {
   }
 
   /** `extraEnv` adds variables on top of the safe environment (the fields of a vault note, see `process` vaultItem). */
-  async runCommand(command: string, cwdInput: string, timeoutMs: number, signal?: AbortSignal, pathGrants: readonly string[] = [], extraEnv: Record<string, string> = {}, timing?: CommandTiming) {
+  async runCommand(command: string, cwdInput: string, timeoutMs: number, signal?: AbortSignal, pathGrants: readonly string[] = [], extraEnv: Record<string, string> = {}, timing?: CommandTiming, audit?: CommandAudit) {
     if (!command.trim()) throw new Error("command is required.");
+    // Record the mode up front so a preparation refusal still logs it; the prepared command confirms it below.
+    // Aggregated with AND so a plan sharing one audit is false when any step ran outside the sandbox.
+    if (audit) audit.sandboxed = (audit.sandboxed ?? true) && commandRunsSandboxed(command, pathGrants);
     const prepStart = performance.now();
     const cwd = await this.existingPath(cwdInput || ".", "directory");
     // A process that escaped the previous command's cleanup may have written .git/config since: check before anything new runs.
     const late = await checkRememberedGitConfigs(this.root);
     const lateNote = late ? guardNote(late) : undefined;
     const prepared = await sandboxCommandDetailed(command, this.root, pathGrants, { allowGitConfig: true, ...(signal ? { signal } : {}) });
+    if (audit) audit.sandboxed = (audit.sandboxed ?? true) && prepared.sandboxed;
     const guard = prepared.gitConfig ? await GitConfigGuard.snapshot(this.root) : undefined;
     const execStart = performance.now();
     if (timing) timing.prepMs = Math.round(execStart - prepStart);
