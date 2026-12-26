@@ -43,7 +43,7 @@ test("detection finds PATH copies but never Frely shims or the legacy managed ca
   await put(join(binRoot, "1.1.7", "open-computer-use"), "legacy-managed");
   const found = await detectExternalOcu({
     platform: "linux", home, binRoot,
-    pathEnv: [join(root, "brew", "bin"), join(home, ".local", "bin"), join(binRoot, "1.1.7")].join(":"),
+    pathEnv: [join(root, "brew", "bin"), join(home, ".local", "bin"), join(binRoot, "1.1.7")].join(";"),
   });
   assert.deepEqual(found.map(c => c.binary).sort(), [
     await realpath(join(root, "brew", "bin", "open-computer-use")),
@@ -87,7 +87,7 @@ test("a discovered external copy is verified and reported; an unverifiable one i
   const home = join(root, "home");
   const binary = join(root, "bin", "open-computer-use");
   await put(binary, "external");
-  const base = { platform: "linux" as const, home, pathEnv: join(root, "bin"), override: null, choice: null };
+  const base = { platform: "linux" as const, home, pathEnv: join(root, "bin") + ";", override: null, choice: null };
   const ok = await describeOcuRuntime({ ...base, run: async () => "open-computer-use 1.1.7" });
   assert.equal(ok.source, "external");
   assert.equal(ok.installed, true);
