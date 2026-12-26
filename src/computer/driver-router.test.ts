@@ -266,3 +266,37 @@ test("CuaBackend surfaces degraded_reason when elements=0 is unrecoverable", asy
   const state = await backend.callTool("get_app_state", { app: "TextEdit", window_id: 1 });
   assert.match(state.content[0]?.text ?? "", /elements=0 \(degraded\): ax_window_unresolved/);
 });
+
+test("locked with lease-not-ready OCU reports locked_use_not_ready; unlocked warns pre-lock", () => {
+  const notReady = { ...ocuOk, lockedUseReady: false, lockedUseDetail: "client not approved" };
+  const locked = routeDriver({ lockState: "locked", cua: cuaOk, ocu: notReady });
+  assert.equal(locked.ok, false);
+  assert.equal(locked.error?.code, "locked_use_not_ready");
+  assert.match(locked.error!.message, /client not approved/);
+  assert.match(locked.error!.guidance, /pre-authorization/);
+  const unlocked = routeDriver({ lockState: "unlocked", cua: cuaOk, ocu: notReady });
+  assert.equal(unlocked.driver, "cua");
+  assert.ok(unlocked.warnings.some((w) => /not lease-ready/.test(w)));
+});
+
+test("RoutingBackend blocks stale-reference calls after a switch until resnapshot", async () => {
+  const cua = fakeBackend(() => ({ content: [{ type: "text", text: "cua" }] }));
+  const ocu = fakeBackend(() => ({ content: [{ type: "text", text: "ocu" }] }));
+  let lock: "locked" | "unlocked" = "unlocked";
+  const router = new RoutingBackend({
+    cua, ocu,
+    discover: async () => ({ cua: cuaOk, ocu: ocuOk }),
+    lockState: async () => lock,
+  });
+  await router.callTool("get_app_state", { app: "Calculator" });
+  lock = "locked";
+  const blocked = await router.callTool("click", { app: "Calculator", element_index: "6" });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0]?.text ?? "", /resnapshot_required/);
+  assert.equal(ocu.calls.length, 0);
+  const snapshot = await router.callTool("get_app_state", { app: "Calculator" });
+  assert.equal(snapshot.isError, undefined);
+  const click = await router.callTool("click", { app: "Calculator", element_index: "2" });
+  assert.equal(click.isError, undefined);
+  assert.deepEqual(ocu.calls, ["get_app_state", "click"]);
+});

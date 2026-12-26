@@ -42,6 +42,9 @@ export interface DriverStatus {
   daemonRunning?: boolean;
   permissions: DriverPermissions;
   binary?: string;
+  /** OCU only: Locked Use lease pre-authorization ready (undefined=unknown). */
+  lockedUseReady?: boolean;
+  lockedUseDetail?: string;
 }
 
 /**
@@ -64,7 +67,8 @@ export type RouterErrorCode =
   | "driver_below_min_version"
   | "permission_missing"
   | "driver_not_enabled"
-  | "daemon_not_running";
+  | "daemon_not_running"
+  | "locked_use_not_ready";
 
 export interface DriverIssue {
   driver: DriverId;
@@ -208,6 +212,9 @@ export function routeDriver(input: RouteInput): RouteDecision {
   const byId: Record<DriverId, DriverAssessment> = { cua, ocu };
   const issues = [...cua.issues, ...ocu.issues];
   const warnings: string[] = [];
+  if (lock !== "locked" && input.ocu.installed && input.ocu.lockedUseReady === false) {
+    warnings.push(`OCU Locked Use is not lease-ready${input.ocu.lockedUseDetail ? `: ${input.ocu.lockedUseDetail}` : ""}. Confirm pre-authorization before the screen locks, or locked continuation will fail.`);
+  }
   if (lock === "unknown") {
     warnings.push("Lock state unknown: trying Cua first; if it reports screen_locked, re-route as locked to switch to OCU.");
   }
@@ -240,6 +247,14 @@ export function routeDriver(input: RouteInput): RouteDecision {
   });
 
   if (lock === "locked") {
+    if (ocu.usable && input.ocu.lockedUseReady === false) {
+      return fail({
+        code: "locked_use_not_ready",
+        message: `The screen is locked and OCU Locked Use is not lease-ready${input.ocu.lockedUseDetail ? `: ${input.ocu.lockedUseDetail}` : ""}.`,
+        guidance: "Unlock the Mac once by hand, then run `frely doctor computer locked-use status --json`, enable Locked Use and confirm Guardian pre-authorization in a desktop terminal before locking again. Cua cannot run while locked.",
+        driver: "ocu", issues,
+      });
+    }
     if (ocu.usable) {
       return select("ocu", bound === "ocu" ? "sticky" : bound === "cua" ? "switched_lock_change" : "preferred");
     }
