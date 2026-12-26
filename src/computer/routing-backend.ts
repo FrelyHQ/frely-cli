@@ -27,6 +27,12 @@ export interface RoutingBackendOptions {
  * switch invalidates element references, so the result tells the caller
  * to take a fresh snapshot before acting on indexes again.
  */
+const SNAPSHOT_TOOLS = new Set(["get_app_state", "list_apps", "list_windows"]);
+const REFERENCE_KEYS = ["element_index", "element_token", "elementIndex", "index"];
+function carriesReference(args: Record<string, unknown>): boolean {
+  return REFERENCE_KEYS.some((key) => args[key] !== undefined);
+}
+
 export class RoutingBackend implements OcuBackend {
   private readonly backends: Partial<Record<DriverId, OcuBackend>>;
   private readonly discover: RoutingBackendOptions["discover"];
@@ -79,6 +85,9 @@ export class RoutingBackend implements OcuBackend {
     }
     const switched = decision.switched;
     this.bound = driver;
+    if (switched && !SNAPSHOT_TOOLS.has(name) && carriesReference(args)) {
+      return this.resnapshotRequired(driver, name);
+    }
     try {
       const result = await backend.callTool(name, args, signal);
       return switched ? this.noteSwitch(result, driver) : result;
@@ -92,6 +101,9 @@ export class RoutingBackend implements OcuBackend {
         this.onDecision?.(rerouted);
         if (rerouted.ok && rerouted.driver === "ocu") {
           this.bound = "ocu";
+          if (!SNAPSHOT_TOOLS.has(name) && carriesReference(args)) {
+            return this.resnapshotRequired("ocu", name);
+          }
           const result = await this.backends.ocu.callTool(name, args, signal);
           return this.noteSwitch(result, "ocu");
         }
@@ -101,6 +113,13 @@ export class RoutingBackend implements OcuBackend {
       }
       throw error;
     }
+  }
+
+  private resnapshotRequired(driver: DriverId, tool: string): OcuResult {
+    return {
+      isError: true,
+      content: [{ type: "text", text: `Driver switched to ${driver} mid-task; element references from the previous driver are invalid, so ${tool} was not dispatched. Take a fresh get_app_state snapshot on ${driver} and resume from the task checkpoint with the new references. (code: resnapshot_required)` }],
+    };
   }
 
   private noteSwitch(result: OcuResult, driver: DriverId): OcuResult {
