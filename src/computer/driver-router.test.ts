@@ -7,7 +7,7 @@ import {
   versionAtLeast,
   type DriverStatus,
 } from "./driver-router.js";
-import { CuaBackend, discoverCua, parseCuaPermissions, parseCuaVersion } from "./cua.js";
+import { chooseCuaWindow, CuaBackend, discoverCua, parseCuaPermissions, parseCuaVersion } from "./cua.js";
 import { RoutingBackend } from "./routing-backend.js";
 import type { OcuBackend, OcuResult } from "./ocu.js";
 
@@ -210,4 +210,93 @@ test("CuaBackend maps unified tools to cua-driver calls with session tokens", as
   const press = seen.find((entry) => entry.name === "press_key")!;
   assert.equal(press.args.key, "s");
   assert.deepEqual(press.args.modifiers, ["command"]);
+});
+
+test("chooseCuaWindow skips auxiliary and untitled popup surfaces", () => {
+  const windows = [
+    { window_id: 28119, pid: 668, title: "Window", kind: "window_sharing_indicator", is_on_screen: true, z_index: 7 },
+    { window_id: 27520, pid: 668, title: "", is_on_screen: true, z_index: 11 },
+    { window_id: 27403, pid: 668, title: "Untitled", is_on_screen: true, z_index: 6 },
+    { window_id: 27516, pid: 668, title: "t12-ocu copy", is_on_screen: true, z_index: 10 },
+  ];
+  assert.equal(chooseCuaWindow(windows)?.window_id, 27516);
+  assert.equal(chooseCuaWindow(windows, 27520)?.window_id, 27520);
+});
+
+test("CuaBackend get_app_state recovers elements=0 via ax_host_window_id", async () => {
+  const run = async (_command: string, argv: string[]): Promise<string> => {
+    const name = argv[1]!;
+    const args = JSON.parse(argv[2]!) as Record<string, unknown>;
+    if (name === "list_windows") {
+      return JSON.stringify({ windows: [
+        { window_id: 27520, pid: 668, title: "", is_on_screen: true, z_index: 11 },
+        { window_id: 27516, pid: 668, title: "doc", is_on_screen: true, z_index: 10 },
+      ] });
+    }
+    if (name === "get_window_state" && args.window_id === 27520) {
+      return JSON.stringify({ element_count: 0, degraded: true, ax_host_window_id: 27516,
+        degraded_reason: "ax_window_unresolved", tree_markdown: "" });
+    }
+    if (name === "get_window_state") {
+      return JSON.stringify({ element_count: 42, snapshot_id: "s1", tree_markdown: "- [1] AXTextArea" });
+    }
+    return JSON.stringify({ ok: true });
+  };
+  const backend = new CuaBackend("/fake/cua-driver", { run, session: "test-session" });
+  // Explicit popup window: follows the driver's host pointer.
+  const state = await backend.callTool("get_app_state", { app: "TextEdit", window_id: 27520 });
+  assert.match(state.content[0]?.text ?? "", /host window 27516/);
+  assert.match(state.content[0]?.text ?? "", /AXTextArea/);
+  // Default selection never lands on the untitled popup in the first place.
+  const fresh = new CuaBackend("/fake/cua-driver", { run, session: "test-session" });
+  const picked = await fresh.callTool("get_app_state", { app: "TextEdit" });
+  assert.equal(picked.content[0]?.text, "- [1] AXTextArea");
+});
+
+test("CuaBackend surfaces degraded_reason when elements=0 is unrecoverable", async () => {
+  const run = async (_command: string, argv: string[]): Promise<string> => {
+    const name = argv[1]!;
+    if (name === "list_windows") {
+      return JSON.stringify({ windows: [{ window_id: 1, pid: 2, title: "doc", is_on_screen: true }] });
+    }
+    return JSON.stringify({ element_count: 0, degraded: true,
+      degraded_reason: "ax_window_unresolved: no host", tree_markdown: "" });
+  };
+  const backend = new CuaBackend("/fake/cua-driver", { run, session: "test-session" });
+  const state = await backend.callTool("get_app_state", { app: "TextEdit", window_id: 1 });
+  assert.match(state.content[0]?.text ?? "", /elements=0 \(degraded\): ax_window_unresolved/);
+});
+
+test("locked with lease-not-ready OCU reports locked_use_not_ready; unlocked warns pre-lock", () => {
+  const notReady = { ...ocuOk, lockedUseReady: false, lockedUseDetail: "client not approved" };
+  const locked = routeDriver({ lockState: "locked", cua: cuaOk, ocu: notReady });
+  assert.equal(locked.ok, false);
+  assert.equal(locked.error?.code, "locked_use_not_ready");
+  assert.match(locked.error!.message, /client not approved/);
+  assert.match(locked.error!.guidance, /pre-authorization/);
+  const unlocked = routeDriver({ lockState: "unlocked", cua: cuaOk, ocu: notReady });
+  assert.equal(unlocked.driver, "cua");
+  assert.ok(unlocked.warnings.some((w) => /not lease-ready/.test(w)));
+});
+
+test("RoutingBackend blocks stale-reference calls after a switch until resnapshot", async () => {
+  const cua = fakeBackend(() => ({ content: [{ type: "text", text: "cua" }] }));
+  const ocu = fakeBackend(() => ({ content: [{ type: "text", text: "ocu" }] }));
+  let lock: "locked" | "unlocked" = "unlocked";
+  const router = new RoutingBackend({
+    cua, ocu,
+    discover: async () => ({ cua: cuaOk, ocu: ocuOk }),
+    lockState: async () => lock,
+  });
+  await router.callTool("get_app_state", { app: "Calculator" });
+  lock = "locked";
+  const blocked = await router.callTool("click", { app: "Calculator", element_index: "6" });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0]?.text ?? "", /resnapshot_required/);
+  assert.equal(ocu.calls.length, 0);
+  const snapshot = await router.callTool("get_app_state", { app: "Calculator" });
+  assert.equal(snapshot.isError, undefined);
+  const click = await router.callTool("click", { app: "Calculator", element_index: "2" });
+  assert.equal(click.isError, undefined);
+  assert.deepEqual(ocu.calls, ["get_app_state", "click"]);
 });

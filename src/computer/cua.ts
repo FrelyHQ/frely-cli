@@ -94,7 +94,31 @@ export async function discoverCua(deps: CuaDiscoveryDeps = {}): Promise<DriverSt
   };
 }
 
-interface CuaWindow { window_id: number; pid: number; app_name?: string; title?: string; is_on_screen?: boolean }
+interface CuaWindow {
+  window_id: number; pid: number; app_name?: string; title?: string;
+  is_on_screen?: boolean;
+  /** Auxiliary surfaces (e.g. "window_sharing_indicator") carry a kind; normal windows do not. */
+  kind?: string;
+  z_index?: number;
+}
+
+/**
+ * Picks the window an agent should observe/act on. Auxiliary surfaces and
+ * untitled popups/panels have no AXWindow mapping: cua-driver deliberately
+ * returns an empty tree for them (elements=0, degraded ax_window_unresolved),
+ * so selecting one strands the agent. Prefer on-screen, kind-less, titled
+ * windows, frontmost (highest z_index) first.
+ */
+export function chooseCuaWindow(windows: CuaWindow[], windowId?: number): CuaWindow | undefined {
+  if (windowId !== undefined) return windows.find((w) => w.window_id === windowId);
+  const normal = windows.filter((w) => !w.kind);
+  const ranked = [...normal].sort((a, b) => {
+    const titled = Number(Boolean(b.title)) - Number(Boolean(a.title));
+    if (titled !== 0) return titled;
+    return (b.z_index ?? 0) - (a.z_index ?? 0);
+  });
+  return ranked.find((w) => w.is_on_screen) ?? ranked[0] ?? windows[0];
+}
 interface AppTarget { pid: number; windowId: number; snapshotId?: string }
 
 /**
@@ -140,9 +164,7 @@ export class CuaBackend implements OcuBackend {
     if (cached && (windowId === undefined || cached.windowId === windowId)) return cached;
     const listed = await this.call("list_windows", { app });
     const windows = (listed.windows as CuaWindow[] | undefined) ?? [];
-    const chosen = windows.find((w) => w.window_id === windowId)
-      ?? windows.find((w) => w.is_on_screen)
-      ?? windows[0];
+    const chosen = chooseCuaWindow(windows, windowId);
     if (!chosen) throw new Error(`No window found for app ${JSON.stringify(app)}; launch it first or check the name.`);
     const target: AppTarget = { pid: chosen.pid, windowId: chosen.window_id };
     this.targets.set(app.toLowerCase(), target);
@@ -169,15 +191,53 @@ export class CuaBackend implements OcuBackend {
       }
       case "get_app_state": {
         const target = await this.target(app, typeof args.window_id === "number" ? args.window_id : undefined);
-        const state = await this.call("get_window_state", {
+        const snapshot = (windowId: number) => this.call("get_window_state", {
           pid: target.pid,
-          window_id: target.windowId,
+          window_id: windowId,
           ...(typeof args.max_tree_depth === "number" ? { max_depth: args.max_tree_depth } : {}),
           ...(typeof args.max_tree_nodes === "number" ? { max_elements: args.max_tree_nodes } : {}),
         });
+        let state = await snapshot(target.windowId);
+        let note = "";
+        // elements=0 recovery: popup/panel/sheet surfaces have no AXWindow
+        // mapping and cua-driver returns an intentionally empty degraded
+        // tree, pointing at the host window whose tree holds the popup's
+        // elements (ax_host_window_id). Follow that pointer instead of
+        // stranding the agent on an empty tree; without a host pointer,
+        // re-pick the best normal window once (menu/dialog transitions can
+        // leave the cached target on a dead surface).
+        if (state.element_count === 0) {
+          const hostId = typeof state.ax_host_window_id === "number" ? state.ax_host_window_id : undefined;
+          if (hostId !== undefined && hostId !== target.windowId) {
+            const hostState = await snapshot(hostId);
+            if (typeof hostState.element_count === "number" && hostState.element_count > 0) {
+              note = `[cua] window ${target.windowId} is a popup surface with no AX tree (elements=0); ` +
+                `showing host window ${hostId}, whose tree contains the popup's elements.\n`;
+              target.windowId = hostId;
+              state = hostState;
+            }
+          } else if (typeof args.window_id !== "number") {
+            const listed = await this.call("list_windows", { app });
+            const windows = (listed.windows as CuaWindow[] | undefined) ?? [];
+            const next = chooseCuaWindow(windows.filter((w) => w.window_id !== target.windowId));
+            if (next) {
+              const nextState = await snapshot(next.window_id);
+              if (typeof nextState.element_count === "number" && nextState.element_count > 0) {
+                note = `[cua] window ${target.windowId} returned elements=0; ` +
+                  `recovered on window ${next.window_id}${next.title ? ` (${JSON.stringify(next.title)})` : ""}.\n`;
+                target.windowId = next.window_id;
+                target.pid = next.pid;
+                state = nextState;
+              }
+            }
+          }
+        }
         if (typeof state.snapshot_id === "string") target.snapshotId = state.snapshot_id;
+        const degraded = state.element_count === 0 && typeof state.degraded_reason === "string"
+          ? `[cua] elements=0 (degraded): ${state.degraded_reason}\n`
+          : "";
         const content: OcuResult["content"] = [
-          { type: "text", text: String(state.tree_markdown ?? JSON.stringify(state)) },
+          { type: "text", text: note + degraded + String(state.tree_markdown ?? JSON.stringify(state)) },
         ];
         if (typeof state.screenshot_png_b64 === "string") {
           content.push({ type: "image", data: state.screenshot_png_b64, mimeType: "image/png" });

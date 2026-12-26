@@ -6,7 +6,7 @@ import { VERSION } from "../version.js";
 import { COMPUTER_MCP_NAME, computerLocallyVetoed } from "./builtin.js";
 import { runOcuDoctor, StdioOcuBackend } from "./ocu.js";
 import { ComputerToolset } from "./toolset.js";
-import { prepareLockedUseLease, probeLockedUseLease, screenLocked, screenLockedSince } from "./locked-use.js";
+import { fetchLockedUseStatus, lockedUseBlocker, prepareLockedUseLease, probeLockedUseLease, screenLocked, screenLockedSince, type LockedUseStatus } from "./locked-use.js";
 import { CuaBackend, discoverCua } from "./cua.js";
 import { RoutingBackend } from "./routing-backend.js";
 import { ScreensaverGuard } from "./screensaver-guard.js";
@@ -32,6 +32,14 @@ export async function computerLocallyEnabled(): Promise<boolean> {
 export function createRoutingBackend(): RoutingBackend {
   const ocu = new StdioOcuBackend(() => ensureExternalOcuBinary());
   let cuaBackend: CuaBackend | undefined;
+  let leaseCache: { at: number; status: LockedUseStatus | null } | undefined;
+  const lockedUseStatus = async (binary: string | undefined): Promise<LockedUseStatus | null> => {
+    if (!binary) return null;
+    if (leaseCache && Date.now() - leaseCache.at < 5_000) return leaseCache.status;
+    const status = await fetchLockedUseStatus(binary).catch(() => null);
+    leaseCache = { at: Date.now(), status };
+    return status;
+  };
   const routing = new RoutingBackend({
     ocu,
     discover: async () => {
@@ -43,6 +51,11 @@ export function createRoutingBackend(): RoutingBackend {
         cuaBackend = new CuaBackend(cua.binary);
         routing.setBackend("cua", cuaBackend);
       }
+      const lease = await lockedUseStatus(runtime?.binary);
+      const leaseReady = lease
+        ? lease.enabled && lease.brokerInstalled && lease.pluginInstalled && lease.clientApproved
+          && !(lease.sessionState === "locked" && !lease.available)
+        : undefined;
       const ocuStatus: DriverStatus = {
         driver: "ocu",
         installed: runtime?.installed ?? false,
@@ -50,6 +63,10 @@ export function createRoutingBackend(): RoutingBackend {
         enabled: true,
         permissions: {},
         ...(runtime?.binary ? { binary: runtime.binary } : {}),
+        ...(leaseReady !== undefined ? { lockedUseReady: leaseReady } : {}),
+        ...(lease && !leaseReady
+          ? { lockedUseDetail: lockedUseBlocker(lease) ?? lease.blockers[0] ?? `stage=${lease.stage}, enabled=${lease.enabled}, broker=${lease.brokerInstalled}, plugin=${lease.pluginInstalled}, clientApproved=${lease.clientApproved}` }
+          : {}),
       };
       return { cua, ocu: ocuStatus };
     },
