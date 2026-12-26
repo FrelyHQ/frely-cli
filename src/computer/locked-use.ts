@@ -108,6 +108,20 @@ export function parseScreenLockedSince(raw: string): number | null {
   return match ? Number(match[1]) * 1000 : null;
 }
 
+/** Tri-state lock probe for driver routing: true/false when ioreg answers, null when unknown. */
+export function parseScreenLocked(raw: string): boolean | null {
+  if (/CGSSessionScreenIsLocked"=Yes/u.test(raw)) return true;
+  if (/CGSSessionScreenIsLocked"=No/u.test(raw)) return false;
+  return null;
+}
+
+export async function screenLocked(): Promise<boolean | null> {
+  if (process.platform !== "darwin") return null;
+  const { stdout } = await execFile("/usr/sbin/ioreg", ["-n", "Root", "-d1"], { timeout: 10_000 })
+    .catch(() => ({ stdout: "" }));
+  return parseScreenLocked(stdout);
+}
+
 export async function screenLockedSince(): Promise<number | null> {
   if (process.platform !== "darwin") return null;
   const { stdout } = await execFile("/usr/sbin/ioreg", ["-n", "Root", "-d1"], { timeout: 10_000 })
