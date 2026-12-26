@@ -359,15 +359,73 @@ test("Locked Use unavailable is explained with lease evidence; prepare runs thro
     lockedUseProbe: async () => ({
       lastAttemptEndedAt: "2026-12-24T15:56:53.000Z", outcome: "never-unlocked" as const, ageSeconds: 900, stopReason: "stopRequested",
     }),
+    lockedUseRetryDelaysMs: [1, 1],
+    lockedUseRetryWait: async () => undefined,
   });
   await toolset.call("list_apps", {});
   assert.equal(prepares, 0);
   const first = await toolset.call("get_app_state", { app: "Safari" });
   const second = await toolset.call("get_app_state", { app: "Safari" });
-  assert.equal(prepares, 1);
+  // 1 throttled prepare + 2 retry prepares per call; the second call's initial prepare is throttled.
+  assert.equal(prepares, 5);
   assert.equal(first.isError, true);
   assert.match(first.content[0]!.text!, /awaitingManualUnlock/);
   assert.match(first.content[0]!.text!, /2026-12-24T15:56:53/);
   assert.match(second.content[0]!.text!, /Unlock the Mac once by hand/);
   assert.deepEqual(audit.map((entry) => entry.reason), [undefined, "locked_use_unavailable", "locked_use_unavailable"]);
+});
+
+test("Locked Use stale parked state recovers via backend restart + prepare retry", async () => {
+  let calls = 0;
+  let restarts = 0;
+  let prepares = 0;
+  const backend: OcuBackend = {
+    listTools: async () => [],
+    callTool: async () => {
+      calls += 1;
+      return calls < 3
+        ? { isError: true, content: [{ type: "text", text: "Locked Use is unavailable. Enable and validate it in Open Computer Use settings." }] }
+        : { content: [{ type: "text", text: "window ok" }] };
+    },
+    close: async () => undefined,
+    restart: async () => { restarts += 1; },
+  };
+  const toolset = new ComputerToolset({
+    backend, isLocallyEnabled: async () => true, audit: async () => undefined,
+    prepareLockedUse: async () => { prepares += 1; },
+    lockedUseProbe: async () => ({
+      lastAttemptEndedAt: "2026-12-25T04:44:31.000Z", outcome: "never-unlocked" as const, ageSeconds: 18_000,
+    }),
+    lockedUseLockedSince: async () => Date.parse("2026-12-25T09:50:00.000Z"),
+    lockedUseRetryDelaysMs: [1, 1],
+    lockedUseRetryWait: async () => undefined,
+  });
+  const result = await toolset.call("list_windows", { app: "Finder" });
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0]!.text!, /window ok/);
+  assert.equal(calls, 3);
+  assert.equal(restarts, 2);
+  assert.equal(prepares, 3);
+});
+
+test("Locked Use message does not claim parked broker for a pre-episode attempt", async () => {
+  const backend: OcuBackend = {
+    listTools: async () => [],
+    callTool: async () => ({ isError: true, content: [{ type: "text", text: "Locked Use is unavailable." }] }),
+    close: async () => undefined,
+    restart: async () => undefined,
+  };
+  const toolset = new ComputerToolset({
+    backend, isLocallyEnabled: async () => true, audit: async () => undefined,
+    prepareLockedUse: async () => undefined,
+    lockedUseProbe: async () => ({
+      lastAttemptEndedAt: "2026-12-25T04:44:31.000Z", outcome: "never-unlocked" as const, ageSeconds: 18_000,
+    }),
+    lockedUseLockedSince: async () => Date.parse("2026-12-25T09:50:00.000Z"),
+    lockedUseRetryDelaysMs: [],
+    lockedUseRetryWait: async () => undefined,
+  });
+  const result = await toolset.call("list_windows", { app: "Finder" });
+  assert.match(result.content[0]!.text!, /predates the current lock/);
+  assert.doesNotMatch(result.content[0]!.text!, /awaitingManualUnlock/);
 });

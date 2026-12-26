@@ -60,6 +60,11 @@ export interface OcuBackend {
   listTools(): Promise<OcuTool[]>;
   callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<OcuResult>;
   close(): Promise<void>;
+  /** Drops the upstream process so the next call starts a fresh one. Upstream Locked Use
+   * state (awaitingManualUnlock) can survive a manual unlock+relock inside the long-lived
+   * MCP process (observed 2026-12-25: fresh lock, instant unavailable, no new lease log);
+   * restarting is the only cli-side reset. */
+  restart?(): Promise<void>;
 }
 
 export const OCU_APP_NAME = "Open Computer Use.app";
@@ -190,6 +195,10 @@ export class StdioOcuBackend implements OcuBackend {
   async close(): Promise<void> {
     const client = this.client; this.client = undefined;
     await client?.close().catch(() => undefined);
+  }
+
+  async restart(): Promise<void> {
+    await this.close();
   }
 }
 
