@@ -6,7 +6,7 @@ import { VERSION } from "../version.js";
 import { COMPUTER_MCP_NAME, computerLocallyVetoed } from "./builtin.js";
 import { runOcuDoctor, StdioOcuBackend } from "./ocu.js";
 import { ComputerToolset } from "./toolset.js";
-import { prepareLockedUseLease, probeLockedUseLease, screenLocked } from "./locked-use.js";
+import { prepareLockedUseLease, probeLockedUseLease, screenLocked, screenLockedSince } from "./locked-use.js";
 import { CuaBackend, discoverCua } from "./cua.js";
 import { RoutingBackend } from "./routing-backend.js";
 import type { DriverStatus } from "./driver-router.js";
@@ -67,7 +67,7 @@ export function createComputerToolset(): ComputerToolset {
     isLocallyEnabled: computerLocallyEnabled,
     enforceReviewedArguments: process.platform === "darwin",
     ...(process.platform === "darwin"
-      ? { prepareLockedUse: () => prepareLockedUseLease(), lockedUseProbe: () => probeLockedUseLease() }
+      ? { prepareLockedUse: () => prepareLockedUseLease(), lockedUseProbe: () => probeLockedUseLease(), lockedUseLockedSince: () => screenLockedSince() }
       : { runDoctor: async () => {
           const binary = await resolveExternalOcuBinary();
           if (binary) await runOcuDoctor(binary);

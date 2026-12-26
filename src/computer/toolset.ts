@@ -3,7 +3,7 @@ import { downscalePng, pngSize } from "./image.js";
 import { needsPermissionText, type OcuBackend, type OcuContent, type OcuResult, type OcuTool } from "./ocu.js";
 import { appendComputerAudit, type ComputerAuditEntry } from "./state.js";
 import { checkedComputerArguments, computerToolContract } from "./contract.js";
-import { lockedUseUnavailableMessage, lockedUseUnavailableText, type LockedUseLeaseProbe } from "./locked-use.js";
+import { leaseFailureIsCurrent, lockedUseUnavailableMessage, lockedUseUnavailableText, type LockedUseLeaseProbe } from "./locked-use.js";
 
 const COORDINATE_ARGS: Record<string, string[]> = { click: ["x", "y"], drag: ["from_x", "from_y", "to_x", "to_y"] };
 /** A relay frame is capped at 8 MiB including JSON and base64 overhead; stay well under it. */
@@ -24,6 +24,12 @@ export interface ComputerToolsetOptions {
   prepareIntervalMs?: number;
   /** Lease evidence used to explain a Locked Use unavailable error concretely. */
   lockedUseProbe?: () => Promise<LockedUseLeaseProbe | null>;
+  /** When the current lock episode started (epoch ms), to tell a stale parked broker from a
+   * lease that failed this episode. */
+  lockedUseLockedSince?: () => Promise<number | null>;
+  /** Backoff before each Locked Use retry (restart + prepare between attempts). */
+  lockedUseRetryDelaysMs?: number[];
+  lockedUseRetryWait?: (ms: number) => Promise<void>;
 }
 
 const PERMISSION_HINT = "Computer use needs OS permission on this device. Ask the user to grant Accessibility and Screen Recording to Open Computer Use in System Settings, or run `frely doctor computer` to check, then retry.";
@@ -43,6 +49,9 @@ export class ComputerToolset {
   private readonly prepareIntervalMs: number;
   private lastPrepare = 0;
   private readonly lockedUseProbe: (() => Promise<LockedUseLeaseProbe | null>) | undefined;
+  private readonly lockedUseLockedSince: (() => Promise<number | null>) | undefined;
+  private readonly lockedUseRetryDelaysMs: number[];
+  private readonly lockedUseRetryWait: (ms: number) => Promise<void>;
 
   constructor(options: ComputerToolsetOptions) {
     this.runDoctor = options.runDoctor;
@@ -50,6 +59,9 @@ export class ComputerToolset {
     this.prepareLockedUse = options.prepareLockedUse;
     this.prepareIntervalMs = options.prepareIntervalMs ?? 5 * 60_000;
     this.lockedUseProbe = options.lockedUseProbe;
+    this.lockedUseLockedSince = options.lockedUseLockedSince;
+    this.lockedUseRetryDelaysMs = options.lockedUseRetryDelaysMs ?? [2_000, 5_000];
+    this.lockedUseRetryWait = options.lockedUseRetryWait ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.backend = options.backend;
     this.enforceReviewedArguments = options.enforceReviewedArguments !== false;
     this.isLocallyEnabled = options.isLocallyEnabled;
@@ -97,7 +109,7 @@ export class ComputerToolset {
       }
       const sent = this.scaleCoordinates(tool, checked);
       if (tool !== "list_apps") await this.maybePrepareLockedUse();
-      const result = await this.guideLockedUse(this.guidePermission(await this.backend.callTool(tool, sent, signal)));
+      const result = await this.guideLockedUse(this.guidePermission(await this.callWithLockedUseRetry(tool, sent, signal)));
       const shaped = tool === "list_apps" ? redactList(result) : this.shapeScreenshots(result, app);
       const lockedOut = shaped.isError && shaped.content.some((item) => item.type === "text" && lockedUseUnavailableText(item.text ?? ""));
       return finish(shaped, lockedOut ? "locked_use_unavailable" : undefined);
@@ -105,8 +117,7 @@ export class ComputerToolset {
       if (error instanceof ComputerBlockedError) return fail(error.message, "blocked");
       const message = error instanceof Error ? error.message : "Computer use failed.";
       if (lockedUseUnavailableText(message)) {
-        const probe = await this.lockedUseProbe?.().catch(() => null) ?? null;
-        return fail(lockedUseUnavailableMessage(probe), "locked_use_unavailable");
+        return fail(await this.lockedUseMessage(), "locked_use_unavailable");
       }
       return fail(message, "backend_error");
     }
@@ -121,12 +132,41 @@ export class ComputerToolset {
     await this.prepareLockedUse().catch(() => undefined);
   }
 
+  private static isLockedUseUnavailable(result: OcuResult): boolean {
+    return Boolean(result.isError && result.content.some((item) => item.type === "text" && lockedUseUnavailableText(item.text ?? "")));
+  }
+
+  /** Locked Use recovery with backoff: upstream can answer instant-unavailable without ever
+   * starting a lease when its parked awaitingManualUnlock state survives a manual
+   * unlock+relock (2026-12-25: fresh lock, no new session log, prepare's display sleep did
+   * not help). Restarting the upstream process is the cli-side reset; between attempts also
+   * re-run prepare so the display wake presents the authentication UI to the fresh process.
+   * Only retries the unavailable error, never a call that may have taken effect. */
+  private async callWithLockedUseRetry(tool: string, sent: Record<string, unknown>, signal?: AbortSignal): Promise<OcuResult> {
+    let result = await this.backend.callTool(tool, sent, signal);
+    if (tool === "list_apps" || !this.prepareLockedUse) return result;
+    for (const delay of this.lockedUseRetryDelaysMs) {
+      if (!ComputerToolset.isLockedUseUnavailable(result)) return result;
+      await this.lockedUseRetryWait(delay).catch(() => undefined);
+      await this.backend.restart?.().catch(() => undefined);
+      this.lastPrepare = Date.now();
+      await this.prepareLockedUse().catch(() => undefined);
+      result = await this.backend.callTool(tool, sent, signal);
+    }
+    return result;
+  }
+
+  private async lockedUseMessage(): Promise<string> {
+    const probe = await this.lockedUseProbe?.().catch(() => null) ?? null;
+    const lockedSinceMs = await this.lockedUseLockedSince?.().catch(() => null) ?? null;
+    return lockedUseUnavailableMessage(probe, leaseFailureIsCurrent(probe, lockedSinceMs));
+  }
+
   /** Replaces the upstream generic Locked Use error with the lease evidence and the one
    * action that recovers (manual unlock); retrying cannot help while the broker is parked. */
   private async guideLockedUse(result: OcuResult): Promise<OcuResult> {
-    if (!result.isError || !result.content.some((item) => item.type === "text" && lockedUseUnavailableText(item.text ?? ""))) return result;
-    const probe = await this.lockedUseProbe?.().catch(() => null) ?? null;
-    return { isError: true, content: [{ type: "text", text: lockedUseUnavailableMessage(probe) }] };
+    if (!ComputerToolset.isLockedUseUnavailable(result)) return result;
+    return { isError: true, content: [{ type: "text", text: await this.lockedUseMessage() }] };
   }
 
   /** Rewrites the upstream "run open-computer-use doctor" error, which names a command that is not on PATH, and runs doctor for the user. */

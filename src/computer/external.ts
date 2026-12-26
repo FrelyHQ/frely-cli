@@ -26,6 +26,8 @@ export interface ExternalDeps {
   pathEnv?: string;
   /** FRELY_COMPUTER_BIN override; null forces none (tests). */
   override?: string | null;
+  /** System /Applications bundle; null skips it (tests on a machine with OCU installed). */
+  systemAppPath?: string | null;
   /** Pinned external choice; null forces discovery (tests). */
   choice?: OcuRuntimeChoice | null;
   /** Runs a verification helper (codesign/plutil/binary --version); returns stdout+stderr. */
@@ -80,7 +82,8 @@ export async function detectExternalOcu(deps: ExternalDeps = {}): Promise<Extern
     found.set(real, { binary: real, origin, ...(appPath ? { appPath } : {}) });
   };
   if (platform === "darwin") {
-    await consider(appBinary("/Applications/Open Computer Use.app"), "applications", "/Applications/Open Computer Use.app");
+    const systemApp = deps.systemAppPath === undefined ? "/Applications/Open Computer Use.app" : deps.systemAppPath;
+    if (systemApp) await consider(appBinary(systemApp), "applications", systemApp);
     // ~/Applications may hold the legacy Frely-managed app; only a bundle
     // Frely did not install (no receipt, not the pinned build, not a cache
     // symlink) is a user copy.

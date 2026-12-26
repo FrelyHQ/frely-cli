@@ -78,7 +78,7 @@ test("doctor description reports not-installed with guidance when only a legacy 
   const { root, home, put } = await setup(t);
   const deps = {
     platform: "darwin" as const, home, binRoot: join(root, "bin"),
-    receiptPath: join(root, "receipt.json"), pathEnv: "", override: null, choice: null,
+    receiptPath: join(root, "receipt.json"), pathEnv: "", override: null, choice: null, systemAppPath: null,
   };
   const fresh = await describeOcuRuntime(deps);
   assert.equal(fresh.source, "none");
@@ -97,7 +97,7 @@ test("external detection never reports Frely's own ~/Applications app, but repor
   const { root, home, put } = await setup(t);
   const receiptPath = join(root, "receipt.json");
   await put(applicationsOcuBinaryPath(home), "user-copy");
-  const deps = { platform: "darwin" as const, home, binRoot: join(root, "bin"), receiptPath, pathEnv: "" };
+  const deps = { platform: "darwin" as const, home, binRoot: join(root, "bin"), receiptPath, pathEnv: "", systemAppPath: null };
   assert.equal((await detectExternalOcu(deps)).length, 1);
   await put(receiptPath, receipt("Open Computer Use.app", "1.1.7"));
   assert.equal((await detectExternalOcu(deps)).length, 0);

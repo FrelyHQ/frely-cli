@@ -158,10 +158,12 @@ export function lockedUseUnavailableText(text: string): boolean {
 }
 
 /** Explicit replacement for the upstream generic error, with the lease evidence when known. */
-export function lockedUseUnavailableMessage(probe?: LockedUseLeaseProbe | null): string {
+export function lockedUseUnavailableMessage(probe?: LockedUseLeaseProbe | null, currentEpisode = true): string {
   const evidence = probe && probe.outcome === "never-unlocked"
     ? ` The last lease attempt ended at ${probe.lastAttemptEndedAt} (${probe.ageSeconds}s ago) without ever unlocking the screen; ` +
-      "the Locked Use broker then waits for a manual unlock (awaitingManualUnlock) and does not retry, so retrying this call will not help."
+      (currentEpisode
+        ? "the Locked Use broker then waits for a manual unlock (awaitingManualUnlock) and does not retry, so retrying this call will not help."
+        : "that attempt predates the current lock, so the upstream process never started a fresh lease for this lock episode (its parked state survived the manual unlock).")
     : "";
   return "Locked Use is unavailable: the screen is locked and the Locked Use lease did not unlock it." + evidence +
     " Unlock the Mac once by hand, then GUI control works again (and Locked Use can lease on the next lock). " +
