@@ -6,7 +6,7 @@ export interface LocalMcpCommandInput {
   write: (text: string) => void;
 }
 
-/** `frely link local list|add|remove`. Turning a server on for remote clients happens on the web connections page. */
+/** `frely link local list|add|remove`. Turning a server on for remote clients needs owner approval: an agent requests it with the device.local_mcp account tool (action "enable"), or the owner uses the web connections page. */
 export async function runLocalMcpCommand({ args, write }: LocalMcpCommandInput): Promise<void> {
   const action = args[2];
   if (action === "list") {
@@ -16,14 +16,14 @@ export async function runLocalMcpCommand({ args, write }: LocalMcpCommandInput):
     if (args.includes("--json")) { write(`${JSON.stringify({ servers: entries.map(describe) })}\n`); return; }
     if (entries.length === 0) { write("No local MCP servers found. Servers listening only on 127.0.0.1 are discovered automatically; add others with frely link local add.\n"); return; }
     write(entries.map((entry) => `${entry.name}  ${entry.transport}  ${entry.source}  ${target(entry)}\n`).join(""));
-    write("Turn a server on for remote clients on the Frely connections page; every server is off until then.\n");
+    write("Every server is off for remote clients until the owner approves it: an agent can request enablement with the device.local_mcp account tool (action \"enable\"), or the owner can turn it on on the Frely connections page.\n");
     return;
   }
   if (action === "add") {
     const entry = await parseAdd(args.slice(3));
     const count = await verify(entry);
     await addManualEntry(entry);
-    write(`Added local MCP ${entry.name} (${count} tools). Turn it on for remote clients on the Frely connections page.\n`);
+    write(`Added local MCP ${entry.name} (${count} tools). It stays off for remote clients until the owner approves it: request enablement with the device.local_mcp account tool (action "enable"), or turn it on on the Frely connections page.\n`);
     return;
   }
   if (action === "remove") {

@@ -3,7 +3,6 @@ import "./app-entered.js";
 import { formatApprovalCode } from "./approval-code.js";
 import { applyDataDir, activeDataDir } from "./data-dir.js";
 import { update } from "./update/update.js";
-import { upgradeManagedOcu } from "./computer/managed-upgrade.js";
 import { cleanupDesktopHelper, runDesktopCommand } from "./desktop-removed.js";
 import { isDefinitiveAuthorizationFailure, requireMcpAuthorization, inspectMcpMetadata, inspectMcpMetadataOrQuarantine, revokeMcpAuthorization, lockLinkOnServer, generateMcpKey, parseMcpDays, MCP_DEFAULT_DAYS } from "./mcp-authorization.js";
 import { ensureDefaultWorkspace } from "./default-workspace.js";
@@ -217,9 +216,12 @@ async function main(): Promise<void> {
   await autoSyncAgentLinks(args);
   if (command === "self") {
     if (args[1] === "sync-computer-runtime" && args.length === 2) {
-      const outcome = await upgradeManagedOcu().catch(() => "skipped");
+      // Compatibility no-op for older update scripts: computer-use drivers
+      // are externally installed now, so there is no managed runtime to
+      // download, install or upgrade. Only the removed Desktop Helper
+      // cleanup remains.
       await cleanupDesktopHelper().catch(() => undefined);
-      stdout.write(outcome + "\n");
+      stdout.write("skipped\n");
       return;
     }
     if (args[1] === "update") {
@@ -1536,7 +1538,6 @@ async function main(): Promise<void> {
     process.once("SIGTERM", stop);
     // Covers managed services updated by an older CLI and the Windows pending-swap path.
     if (serviceConfigHome) {
-      void upgradeManagedOcu({ oncePerCli: VERSION, signal: controller.signal }).catch(() => undefined);
       void cleanupDesktopHelper().catch(() => undefined);
     }
     // Device-local MCP servers are only served with device MCP, never for a provider-only relay.
@@ -1709,7 +1710,6 @@ async function main(): Promise<void> {
   // Internal, for update scripts: stop the installed service before an update and start it again after, never prompting for approval.
   if (command === "mcp" && args[1] === "service" && args[2] === "adopt") {
     // Official standalone installers invoke this command in the new executable.
-    await upgradeManagedOcu({ oncePerCli: VERSION }).catch(() => undefined);
     await cleanupDesktopHelper().catch(() => undefined);
     stdout.write(`${await adoptMcpService()}\n`);
     return;

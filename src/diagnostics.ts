@@ -165,9 +165,9 @@ export async function doctor(options: DoctorOptions = {}, dependencies: DoctorDe
     } else add("mcp_authorization", "info", "Not checked: MCP configuration/authorization is unavailable.");
   }
 
-  // Desktop takeover was removed; doctor reports only the computer-use runtime (browser takeover needs no install).
-  const addon = await computerAddonState({ ...(dependencies.ocuPresent ? { ocuPresent: dependencies.ocuPresent } : {}) }).catch(() => undefined);
-  if (addon) add("computer_use_runtime", "info", addon.ocuInstalled ? `Installed (open-computer-use ${addon.ocuVersion})` : "Not installed yet; it installs with frely link computer on, or on first use");
+  // Desktop takeover was removed; doctor reports only the external computer-use driver (browser takeover needs no install).
+  const addon = await computerAddonState({ ...(dependencies.ocuPresent ? { ocuBinary: async () => await dependencies.ocuPresent!() ? "present" : null } : {}) }).catch(() => undefined);
+  if (addon) add("computer_use_runtime", "info", addon.ocuInstalled ? `Installed externally (open-computer-use ${addon.ocuVersion})` : "Not installed; Frely does not install it — install Open Computer Use from its official channel (npm i -g open-computer-use, or brew on macOS), then frely link computer runtime use external");
 
   // After the report is built, so the diagnosis shows the state found, not the effect of this nudge.
   if (!live && (connectionState === "disconnected" || connectionState === "stale") && service?.active && service.pid && connection?.pid === service.pid

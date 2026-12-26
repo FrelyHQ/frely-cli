@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { detectExternalOcu, installOcuShims, verifyExternalOcu, versionCompatible } from "./external.js";
-import { pruneManagedOcuVersions, reachableOcuBinary } from "./managed-upgrade.js";
-import { managedOcuBinaryPath, OCU_MAC_BUNDLE_ID, OCU_MAC_TEAM_ID } from "./ocu.js";
+import {
+  describeOcuRuntime, detectExternalOcu, ensureExternalOcuBinary, removeOcuShims,
+  resolveExternalOcuBinary, verifyExternalOcu, versionCompatible,
+} from "./external.js";
+import { OCU_MAC_BUNDLE_ID, OCU_MAC_TEAM_ID, OcuNotInstalledError } from "./ocu.js";
 
 async function setup(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "frely-ocu-external-"));
@@ -19,7 +20,11 @@ async function setup(t: TestContext) {
   return { root, put };
 }
 
-test("version compatibility needs the pinned major and not older", () => {
+const goodSigning = `Identifier=${OCU_MAC_BUNDLE_ID}\nTeamIdentifier=${OCU_MAC_TEAM_ID}\n`;
+const fakeRun = (signing: string, version: string) => async (command: string) =>
+  command.endsWith("codesign") ? signing : version;
+
+test("version compatibility needs the verified major and not older than the floor", () => {
   assert.equal(versionCompatible("1.1.7", "1.1.7"), true);
   assert.equal(versionCompatible("1.2.0", "1.1.7"), true);
   assert.equal(versionCompatible("1.1.6", "1.1.7"), false);
@@ -28,13 +33,22 @@ test("version compatibility needs the pinned major and not older", () => {
   assert.equal(versionCompatible("junk", "1.1.7"), false);
 });
 
-test("detection finds PATH copies but never Frely shims or the managed copy", async (t) => {
+test("detection finds PATH copies but never Frely shims or the legacy managed cache", async (t) => {
   const { root, put } = await setup(t);
   const home = join(root, "home");
+  const binRoot = join(root, "legacy-bin");
   await put(join(root, "brew", "bin", "open-computer-use"), "external");
-  await put(join(home, ".local", "bin", "ocu"), "# frely-managed-shim: open-computer-use\n");
-  const found = await detectExternalOcu({ platform: "linux", home, pathEnv: [join(root, "brew", "bin"), join(home, ".local", "bin")].join(";") });
-  assert.deepEqual(found.map(c => c.binary), [await realpath(join(root, "brew", "bin", "open-computer-use"))]);
+  await put(join(home, ".local", "bin", "ocu"), "#!/bin/sh\n# frely-managed-shim: open-computer-use\nexec \"/legacy/OpenComputerUse\" \"$@\"\n");
+  await put(join(home, ".local", "bin", "open-computer-use"), "user-copy");
+  await put(join(binRoot, "1.1.7", "open-computer-use"), "legacy-managed");
+  const found = await detectExternalOcu({
+    platform: "linux", home, binRoot,
+    pathEnv: [join(root, "brew", "bin"), join(home, ".local", "bin"), join(binRoot, "1.1.7")].join(";"),
+  });
+  assert.deepEqual(found.map(c => c.binary).sort(), [
+    await realpath(join(root, "brew", "bin", "open-computer-use")),
+    await realpath(join(home, ".local", "bin", "open-computer-use")),
+  ].sort());
 });
 
 test("macOS verification requires the genuine signed bundle and a compatible version", async (t) => {
@@ -42,68 +56,74 @@ test("macOS verification requires the genuine signed bundle and a compatible ver
   const app = join(root, "Open Computer Use.app");
   const binary = join(app, "Contents", "MacOS", "OpenComputerUse");
   await put(binary, "external");
-  const run = (signing: string, version: string) => async (command: string) =>
-    command.endsWith("codesign") ? signing : version;
-  const good = `Identifier=${OCU_MAC_BUNDLE_ID}\nTeamIdentifier=${OCU_MAC_TEAM_ID}\n`;
   const verified = await verifyExternalOcu({ binary, appPath: app, origin: "applications" },
-    { platform: "darwin", run: run(good, "1.1.7\n") });
+    { platform: "darwin", run: fakeRun(goodSigning, "1.1.7\n") });
   assert.equal(verified.version, "1.1.7");
   await assert.rejects(verifyExternalOcu({ binary, appPath: app, origin: "applications" },
-    { platform: "darwin", run: run(`Identifier=com.evil.clone\nTeamIdentifier=${OCU_MAC_TEAM_ID}\n`, "1.1.7") }), /bundle id/);
+    { platform: "darwin", run: fakeRun(`Identifier=com.evil.clone\nTeamIdentifier=${OCU_MAC_TEAM_ID}\n`, "1.1.7") }), /bundle id/);
   await assert.rejects(verifyExternalOcu({ binary, appPath: app, origin: "applications" },
-    { platform: "darwin", run: run(`Identifier=${OCU_MAC_BUNDLE_ID}\nTeamIdentifier=ATTACKER00\n`, "1.1.7") }), /signed by team/);
+    { platform: "darwin", run: fakeRun(`Identifier=${OCU_MAC_BUNDLE_ID}\nTeamIdentifier=ATTACKER00\n`, "1.1.7") }), /signed by team/);
   await assert.rejects(verifyExternalOcu({ binary, appPath: app, origin: "applications" },
-    { platform: "darwin", run: run(good, "0.3.6") }), /compatible/);
+    { platform: "darwin", run: fakeRun(goodSigning, "1.1.6") }), /compatible 1\.1\.7/);
   await assert.rejects(verifyExternalOcu({ binary: join(root, "bare-ocu"), origin: "path" },
-    { platform: "darwin", run: run(good, "1.1.7") }), /not inside/);
+    { platform: "darwin", run: fakeRun(goodSigning, "1.1.7") }), /not inside an Open Computer Use\.app bundle.*npm i -g open-computer-use/su);
 });
 
-test("shims are installed and updated, but user files are never overwritten", async (t) => {
+test("no external copy is an explicit not-installed state with official guidance, never a download", async (t) => {
+  const { root } = await setup(t);
+  const deps = { platform: "linux" as const, home: join(root, "home"), pathEnv: "", override: null, choice: null };
+  const runtime = await describeOcuRuntime(deps);
+  assert.equal(runtime.source, "none");
+  assert.equal(runtime.installed, false);
+  assert.match(runtime.guidance ?? "", /npm i -g open-computer-use/u);
+  assert.match(runtime.guidance ?? "", /brew tap ifuryst\/open-computer-use/u);
+  assert.equal(await resolveExternalOcuBinary(deps), null);
+  await assert.rejects(ensureExternalOcuBinary(deps), (error: unknown) =>
+    error instanceof OcuNotInstalledError && /not installed/u.test(error.message) && /never downloads/u.test(error.message));
+});
+
+test("a discovered external copy is verified and reported; an unverifiable one is not run", async (t) => {
+  const { root, put } = await setup(t);
+  const home = join(root, "home");
+  const binary = join(root, "bin", "open-computer-use");
+  await put(binary, "external");
+  const base = { platform: "linux" as const, home, pathEnv: join(root, "bin") + ";", override: null, choice: null };
+  const ok = await describeOcuRuntime({ ...base, run: async () => "open-computer-use 1.1.7" });
+  assert.equal(ok.source, "external");
+  assert.equal(ok.installed, true);
+  assert.equal(ok.version, "1.1.7");
+  assert.equal(ok.binary, await realpath(binary));
+  const old = await describeOcuRuntime({ ...base, run: async () => "open-computer-use 0.3.6" });
+  assert.equal(old.source, "none");
+  assert.equal(old.installed, false);
+  assert.match(old.detail ?? "", /compatible 1\.1\.7/u);
+});
+
+test("a pinned copy is re-verified on every read; a replaced binary is refused", async (t) => {
+  const { root, put } = await setup(t);
+  const app = join(root, "Open Computer Use.app");
+  const binary = join(app, "Contents", "MacOS", "OpenComputerUse");
+  await put(binary, "external");
+  const choice = { source: "external" as const, binary, appPath: app, version: "1.1.7" };
+  const base = { platform: "darwin" as const, home: join(root, "home"), pathEnv: "", override: null, choice };
+  const ok = await describeOcuRuntime({ ...base, run: fakeRun(goodSigning, "1.1.7") });
+  assert.equal(ok.installed, true);
+  assert.equal(ok.pinned, true);
+  const swapped = await describeOcuRuntime({
+    ...base, run: fakeRun(`Identifier=${OCU_MAC_BUNDLE_ID}\nTeamIdentifier=ATTACKER00\n`, "1.1.7"),
+  });
+  assert.equal(swapped.installed, false);
+  assert.equal(swapped.source, "none");
+  assert.match(swapped.detail ?? "", /signed by team/u);
+});
+
+test("cleanup removes only shims an older Frely wrote, never a user's own command", async (t) => {
   const { root, put } = await setup(t);
   const home = join(root, "home");
   await put(join(home, ".local", "bin", "ocu"), "#!/bin/sh\necho mine\n");
-  const first = await installOcuShims("/managed/OpenComputerUse", { home, platform: "darwin" });
-  assert.deepEqual(first.map(r => r.action), ["skipped-conflict", "installed"]);
+  await put(join(home, ".local", "bin", "open-computer-use"),
+    "#!/bin/sh\n# frely-managed-shim: open-computer-use\nexec \"/legacy/OpenComputerUse\" \"$@\"\n");
+  const removed = await removeOcuShims({ home });
+  assert.deepEqual(removed, [join(home, ".local", "bin", "open-computer-use")]);
   assert.match(await readFile(join(home, ".local", "bin", "ocu"), "utf8"), /echo mine/);
-  assert.match(await readFile(join(home, ".local", "bin", "open-computer-use"), "utf8"), /exec "\/managed\/OpenComputerUse" "\$@"/);
-  const second = await installOcuShims("/external/OpenComputerUse", { home, platform: "darwin" });
-  assert.deepEqual(second.map(r => r.action), ["skipped-conflict", "updated"]);
-  assert.match(await readFile(join(home, ".local", "bin", "open-computer-use"), "utf8"), /\/external\/OpenComputerUse/);
-});
-
-test("prune removes superseded versions, keeps pinned and a running directory", async (t) => {
-  const { root, put } = await setup(t);
-  const binRoot = join(root, "bin");
-  const digest = createHash("sha256").update("pinned-binary").digest("hex");
-  const releases = { "1.1.7": { "linux-x64": digest }, "0.3.6": { "linux-x64": createHash("sha256").update("old").digest("hex") } };
-  await put(managedOcuBinaryPath("1.1.7", "linux", binRoot), "pinned-binary");
-  await put(managedOcuBinaryPath("0.3.6", "linux", binRoot), "old");
-  await put(managedOcuBinaryPath("0.2.0", "linux", binRoot), "older");
-  const options = { binRoot, pinned: "1.1.7", platform: "linux" as const, arch: "x64", override: null, releases };
-  assert.deepEqual(await pruneManagedOcuVersions({ ...options, isRunning: async dir => dir.endsWith("0.2.0") }), ["0.3.6"]);
-  await assert.rejects(lstat(join(binRoot, "0.3.6")));
-  assert.ok(await lstat(join(binRoot, "0.2.0")));
-  assert.deepEqual(await pruneManagedOcuVersions({ ...options, isRunning: async () => false }), ["0.2.0"]);
-});
-
-test("a hash-mismatched pinned binary is not reachable; the verified previous release is", async (t) => {
-  const { root, put } = await setup(t);
-  const binRoot = join(root, "bin");
-  const releases = {
-    "1.1.7": { "linux-x64": createHash("sha256").update("genuine").digest("hex") },
-    "0.3.6": { "linux-x64": createHash("sha256").update("old").digest("hex") },
-  };
-  await put(managedOcuBinaryPath("1.1.7", "linux", binRoot), "tampered");
-  await put(managedOcuBinaryPath("0.3.6", "linux", binRoot), "old");
-  const options = { binRoot, pinned: "1.1.7", platform: "linux" as const, arch: "x64", override: null, releases, choice: { source: "managed" as const } };
-  assert.equal(await reachableOcuBinary(options), managedOcuBinaryPath("0.3.6", "linux", binRoot));
-  await put(managedOcuBinaryPath("1.1.7", "linux", binRoot), "genuine");
-  assert.equal(await reachableOcuBinary(options), managedOcuBinaryPath("1.1.7", "linux", binRoot));
-});
-
-test("shims refuse a temporary target binary", async (t) => {
-  const { root } = await setup(t);
-  const home = join(root, "home");
-  const results = await installOcuShims(join(tmpdir(), "ocu-stub"), { home, platform: "darwin" });
-  assert.deepEqual(results.map(r => r.action), ["skipped-invalid", "skipped-invalid"]);
 });

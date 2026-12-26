@@ -3,8 +3,8 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { reachableOcuBinary } from "./managed-upgrade.js";
-import { ocuBinaryPath } from "./ocu.js";
+import { resolveExternalOcuBinary } from "./external.js";
+import { OCU_INSTALL_GUIDANCE } from "./ocu.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -106,6 +106,20 @@ export function parseScreenLockedSince(raw: string): number | null {
   if (!/CGSSessionScreenIsLocked"=Yes/u.test(raw)) return null;
   const match = /CGSSessionScreenLockedTime"=(\d+)/u.exec(raw);
   return match ? Number(match[1]) * 1000 : null;
+}
+
+/** Tri-state lock probe for driver routing: true/false when ioreg answers, null when unknown. */
+export function parseScreenLocked(raw: string): boolean | null {
+  if (/CGSSessionScreenIsLocked"=Yes/u.test(raw)) return true;
+  if (/CGSSessionScreenIsLocked"=No/u.test(raw)) return false;
+  return null;
+}
+
+export async function screenLocked(): Promise<boolean | null> {
+  if (process.platform !== "darwin") return null;
+  const { stdout } = await execFile("/usr/sbin/ioreg", ["-n", "Root", "-d1"], { timeout: 10_000 })
+    .catch(() => ({ stdout: "" }));
+  return parseScreenLocked(stdout);
 }
 
 export async function screenLockedSince(): Promise<number | null> {
@@ -215,7 +229,7 @@ export function lockedUseBlocker(status: LockedUseStatus | null): string | null 
 }
 
 export function formatLockedUse(status: LockedUseStatus | null): string {
-  if (!status) return "  Locked Use: status unavailable (runtime not installed yet, or the check failed)\n";
+  if (!status) return "  Locked Use: status unavailable (external Open Computer Use not installed, or the check failed)\n";
   const lines = [
     `  Locked Use: ${status.available ? "available" : status.enabled ? "enabled but not available" : "not enabled"} (stage=${status.stage}, session=${status.sessionState})`,
     `    Components: broker ${status.brokerInstalled ? "installed" : "not installed"}, authorization plugin ${status.pluginInstalled ? "installed" : "not installed"}, client ${status.clientApproved ? "approved" : "not approved"}`,
@@ -230,7 +244,7 @@ export function formatLockedUse(status: LockedUseStatus | null): string {
 }
 
 export interface LockedUseDeps {
-  binary(): Promise<string>;
+  binary(): Promise<string | null>;
   status(binary: string): Promise<LockedUseStatus | null>;
   /** Runs the upstream enable/disable in the user's terminal; resolves with its exit code. */
   runInteractive(binary: string, action: "enable" | "disable"): Promise<number>;
@@ -239,7 +253,7 @@ export interface LockedUseDeps {
 }
 
 const defaults: LockedUseDeps = {
-  binary: async () => await reachableOcuBinary() ?? ocuBinaryPath(),
+  binary: () => resolveExternalOcuBinary(),
   status: fetchLockedUseStatus,
   runInteractive: (binary, action) => new Promise((resolve, reject) => {
     const child = spawn(binary, ["locked-use", action], { stdio: "inherit" });
@@ -260,6 +274,12 @@ export async function runLockedUseCommand(args: string[], deps: LockedUseDeps = 
     return "Locked Use is a macOS feature of open-computer-use; it is not available on this platform.\n";
   }
   const binary = await deps.binary();
+  if (!binary) {
+    const text = `Locked Use needs an externally installed Open Computer Use. ${OCU_INSTALL_GUIDANCE}`;
+    if (action === "status" && args.includes("--json")) return `${JSON.stringify({ lockedUse: null, blocker: text })}\n`;
+    if (action === "status") return `${text}\n`;
+    throw new Error(text);
+  }
   if (action === "status") {
     const status = await deps.status(binary);
     if (args.includes("--json")) return `${JSON.stringify({ lockedUse: status, blocker: lockedUseBlocker(status) })}\n`;

@@ -364,7 +364,7 @@ export class LocalMcpHub {
 
   private requireEnabled(enabled: readonly string[], name: string): LocalMcpEntry {
     if (!enabled.includes(name)) {
-      throw new Error(`Local MCP ${JSON.stringify(name)} is not enabled on this device. Enabled: ${enabled.length > 0 ? enabled.join(", ") : "none"}. Enable it on the Frely connections page.`);
+      throw new Error(`Local MCP ${JSON.stringify(name)} is not enabled on this device. Enabled: ${enabled.length > 0 ? enabled.join(", ") : "none"}. An agent can request enablement with the device.local_mcp account tool (action "enable", owner approval required), or the owner can turn it on on the Frely connections page.`);
     }
     const entry = this.entries.find((item) => item.name === name);
     if (!entry) throw new Error(`Local MCP ${JSON.stringify(name)} is enabled but not running on this device right now.`);

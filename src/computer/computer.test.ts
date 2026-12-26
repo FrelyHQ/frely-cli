@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertAppAllowed, isBlockedApp, redactBlockedAppLines } from "./guard.js";
@@ -14,10 +12,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { computerLocallyEnabled, createComputerMcpServer } from "./server.js";
 import { runComputerCommand } from "./command.js";
-import { installOcuRuntime, OcuRuntimeError } from "./runtime.js";
 import { addManualEntry, loadManualEntries, LocalMcpHub } from "../runtime/local-mcp.js";
 import { builtinLocalMcps } from "./builtin.js";
-import { MAC_OCU_SCOPED_ENV, pinnedOcuVersion, StdioOcuBackend } from "./ocu.js";
+import { MAC_OCU_SCOPED_ENV, OCU_MIN_VERSION, OcuNotInstalledError, StdioOcuBackend } from "./ocu.js";
 
 test("blocklist covers terminals, password managers, OS prompts, settings and Frely, by name and bundle id", () => {
   for (const app of ["Terminal", "com.apple.Terminal", "iTerm2", "com.googlecode.iterm2", "Windows Terminal", "powershell.exe", "gnome-terminal", "1Password", "com.1password.1password", "Bitwarden", "KeePassXC", "Keychain Access", "SecurityAgent", "consent.exe", "System Settings", "com.apple.systempreferences", "Frely", "com.frely.app", "  TERMINAL  "]) {
@@ -158,9 +155,7 @@ test("background parameters pass through; other upstream tools and native pointe
     { name: "click", args: { app: "Safari", element_index: "3" } },
     { name: "scroll", args: { app: "Safari", direction: "down", element_index: "1", pages: 0.5 } },
   ]);
-  assert.equal(pinnedOcuVersion("darwin"), "1.1.7");
-  assert.equal(pinnedOcuVersion("linux"), "0.3.6");
-  assert.equal(pinnedOcuVersion("win32"), "0.3.6");
+  assert.equal(OCU_MIN_VERSION, "1.1.7"); // external floor on every platform
   assert.deepEqual(MAC_OCU_SCOPED_ENV, {
     OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS: "0",
     OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "false",
@@ -252,78 +247,33 @@ test("the hub lists the built-in computer entry first, a manual entry of that na
   assert.deepEqual(await scanned(builtin, async () => [{ name: "computer", source: "manual" as const, transport: "http" as const, url: "http://127.0.0.1:9/mcp" }]), [{ name: "computer", transport: "http" }]);
 });
 
-test("the runtime installs on first use, once for concurrent calls, and a failed install is reported", async () => {
-  const home = await mkdtemp(join(tmpdir(), "frely-computer-first-"));
-  const binary = join(home, "bin", "open-computer-use");
-  try {
-    let installs = 0;
-    const install = async () => { installs += 1; await new Promise((resolve) => setTimeout(resolve, 20)); await mkdir(join(home, "bin"), { recursive: true }); await writeFile(binary, "stub"); };
-    const backend = new StdioOcuBackend(binary, install);
-    // The stub is not a real MCP server, so connecting fails after the install; the install itself is what is under test.
-    await Promise.allSettled([backend.listTools(), backend.listTools()]);
-    assert.equal(installs, 1);
-    await access(binary);
-    const failing = new StdioOcuBackend(join(home, "missing", "open-computer-use"), async () => { throw new Error("offline"); });
-    await assert.rejects(failing.listTools(), /Could not install the computer-use runtime: offline/);
-    await assert.rejects(new StdioOcuBackend(join(home, "none")).listTools(), /not installed/);
-  } finally { await rm(home, { recursive: true, force: true }); }
+test("a missing external OCU is install guidance, never a silent download", async () => {
+  const backend = new StdioOcuBackend(async () => { throw new OcuNotInstalledError(); });
+  await assert.rejects(backend.listTools(), (error: unknown) =>
+    error instanceof OcuNotInstalledError
+    && /not installed/u.test(error.message)
+    && /npm i -g open-computer-use/u.test(error.message)
+    && /never downloads or installs/u.test(error.message));
+  const missingBinary = new StdioOcuBackend(async () => "/nonexistent/OpenComputerUse");
+  await assert.rejects(missingBinary.listTools(), /not installed.*expected \/nonexistent\/OpenComputerUse/su);
+  assert.equal(OCU_MIN_VERSION, "1.1.7");
+  assert.equal(MAC_OCU_SCOPED_ENV.OPEN_COMPUTER_USE_IMAGE_FORMAT, "png");
 });
 
-async function runtimeFixture(platform: NodeJS.Platform, arch: string, appExecutable = true) {
-  const root = await mkdtemp(join(tmpdir(), "frely-computer-rt-"));
-  const pkg = join(root, "package", "dist");
-  const cpu = arch === "arm64" ? "arm64" : "amd64";
-  if (platform === "darwin") { await mkdir(join(pkg, "Open Computer Use.app", "Contents", "MacOS"), { recursive: true }); await writeFile(join(pkg, "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse"), "mac", { mode: appExecutable ? 0o755 : 0o644 }); }
-  else if (platform === "win32") { await mkdir(join(pkg, "windows", cpu), { recursive: true }); await writeFile(join(pkg, "windows", cpu, "open-computer-use.exe"), "win"); }
-  else { await mkdir(join(pkg, "linux", cpu), { recursive: true }); await writeFile(join(pkg, "linux", cpu, "open-computer-use"), "linux"); }
-  await mkdir(join(pkg, "other"), { recursive: true }); await writeFile(join(pkg, "other", "x"), "x");
-  execFileSync("tar", ["-czf", join(root, "pkg.tgz"), "-C", root, "package"]);
-  const bytes = await readFile(join(root, "pkg.tgz"));
-  return { root, bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` };
-}
-
-test("runtime install verifies the pinned checksum and installs only this platform's binary", async () => {
-  for (const [platform, arch, relative, content] of [["linux", "x64", "open-computer-use", "linux"], ["win32", "arm64", "open-computer-use.exe", "win"], ["darwin", "arm64", join("Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse"), "mac"]] as const) {
-    const fixture = await runtimeFixture(platform, arch);
-    const home = await mkdtemp(join(tmpdir(), "frely-computer-bin-"));
-    try {
-      const binaryPath = join(home, "bin", "0.0.0", relative);
-      const fetchImpl = (async () => new Response(fixture.bytes)) as typeof fetch;
-      const installed = await installOcuRuntime({ fetchImpl, url: "http://fixture/pkg.tgz", integrity: fixture.integrity, platform, arch, binaryPath });
-      assert.equal(installed, binaryPath);
-      assert.equal(await readFile(binaryPath, "utf8"), content);
-      await assert.rejects(access(join(home, "bin", "0.0.0", "other")));
-      if (platform === "linux" && process.platform !== "win32") assert.notEqual((await stat(binaryPath)).mode & 0o111, 0);
-      await installOcuRuntime({ fetchImpl, url: "http://fixture/pkg.tgz", integrity: fixture.integrity, platform, arch, binaryPath });
-    } finally { await rm(home, { recursive: true, force: true }); await rm(fixture.root, { recursive: true, force: true }); }
+test("runtime use managed explains the managed runtime is gone; status guides installation", async () => {
+  const home = await mkdtemp(join(tmpdir(), "frely-computer-managed-"));
+  const previous = process.env.XDG_CONFIG_HOME;
+  const previousBin = process.env.FRELY_COMPUTER_BIN;
+  process.env.XDG_CONFIG_HOME = home;
+  delete process.env.FRELY_COMPUTER_BIN;
+  try {
+    await assert.rejects(runComputerCommand(["runtime", "use", "managed"]),
+      /managed computer-use runtime has been removed.*npm i -g open-computer-use/su);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous;
+    if (previousBin === undefined) delete process.env.FRELY_COMPUTER_BIN; else process.env.FRELY_COMPUTER_BIN = previousBin;
+    await rm(home, { recursive: true, force: true });
   }
-});
-
-test("on POSIX a macOS bundle without an executable bit is refused before publication", { skip: process.platform === "win32" }, async () => {
-  const fixture = await runtimeFixture("darwin", "arm64", false);
-  const home = await mkdtemp(join(tmpdir(), "frely-computer-mode-"));
-  const binaryPath = join(home, "bin", "0.0.0", "Open Computer Use.app", "Contents", "MacOS", "OpenComputerUse");
-  try {
-    await assert.rejects(installOcuRuntime({
-      fetchImpl: async () => new Response(fixture.bytes), url: "https://fixture.invalid/pinned.tgz",
-      integrity: fixture.integrity, platform: "darwin", arch: "arm64", binaryPath,
-    }), (error: unknown) => error instanceof OcuRuntimeError && error.code === "extract_failed");
-    await assert.rejects(access(binaryPath));
-  } finally { await rm(home, { recursive: true, force: true }); await rm(fixture.root, { recursive: true, force: true }); }
-});
-
-test("runtime install refuses a wrong checksum, a failed download and unsupported platforms", async () => {
-  const fixture = await runtimeFixture("linux", "x64");
-  const home = await mkdtemp(join(tmpdir(), "frely-computer-bin-"));
-  const binaryPath = join(home, "bin", "0.0.0", "open-computer-use");
-  try {
-    const good = (async () => new Response(fixture.bytes)) as typeof fetch;
-    await assert.rejects(installOcuRuntime({ fetchImpl: good, url: "http://fixture/pkg.tgz", integrity: "sha512-AAAA", platform: "linux", arch: "x64", binaryPath }), (error: unknown) => error instanceof OcuRuntimeError && error.code === "integrity_mismatch");
-    await assert.rejects(access(binaryPath));
-    await assert.rejects(installOcuRuntime({ fetchImpl: (async () => new Response("no", { status: 503 })) as typeof fetch, url: "http://fixture/pkg.tgz", integrity: fixture.integrity, platform: "linux", arch: "x64", binaryPath }), (error: unknown) => error instanceof OcuRuntimeError && error.code === "download_failed");
-    await assert.rejects(installOcuRuntime({ fetchImpl: good, url: "http://fixture/pkg.tgz", integrity: fixture.integrity, platform: "freebsd", arch: "x64", binaryPath }), (error: unknown) => error instanceof OcuRuntimeError && error.code === "unsupported_platform");
-    await assert.rejects(installOcuRuntime({ url: "http://example.invalid/pkg.tgz", platform: "linux", arch: "x64", binaryPath }), (error: unknown) => error instanceof OcuRuntimeError && error.code === "download_failed");
-  } finally { await rm(home, { recursive: true, force: true }); await rm(fixture.root, { recursive: true, force: true }); }
 });
 
 test("a missing-permission error is rewritten and starts doctor once per interval", async () => {

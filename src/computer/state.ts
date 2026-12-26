@@ -21,15 +21,18 @@ export async function appendComputerAudit(entry: ComputerAuditEntry): Promise<vo
 }
 
 /**
- * Which open-computer-use runtime Frely runs: the pinned managed download (default) or a copy the
- * user installed themselves and explicitly opted into with `frely link computer runtime use external`.
- * The choice is recorded only after signature/version verification; detection alone never selects it.
+ * The externally installed open-computer-use copy the owner explicitly
+ * pinned with `frely link computer runtime use external`, recorded only
+ * after signature/version verification. Without a pin, Frely discovers and
+ * verifies a user-installed copy on each use; there is no managed runtime
+ * to fall back to. A choice file written by an older CLI with
+ * `source: "managed"` reads as no pin.
  */
 export interface OcuRuntimeChoice {
-  source: "managed" | "external";
-  /** External only: absolute path of the verified binary. */
-  binary?: string;
-  /** External on macOS: the .app bundle that owns TCC permissions. */
+  source: "external";
+  /** Absolute path of the verified binary. */
+  binary: string;
+  /** macOS: the .app bundle that owns TCC permissions. */
   appPath?: string;
   version?: string;
   bundleId?: string;
@@ -39,10 +42,10 @@ export interface OcuRuntimeChoice {
 
 export const runtimeChoicePath = (): string => join(computerDir(), "runtime-choice.json");
 
-export function readRuntimeChoiceSync(path: string = runtimeChoicePath()): OcuRuntimeChoice {
+export function readRuntimeChoiceSync(path: string = runtimeChoicePath()): OcuRuntimeChoice | null {
   try {
     const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (typeof value !== "object" || !value) return { source: "managed" };
+    if (typeof value !== "object" || !value) return null;
     const row = value as Partial<OcuRuntimeChoice>;
     if (row.source === "external" && typeof row.binary === "string" && row.binary.startsWith("/")) {
       return {
@@ -54,9 +57,9 @@ export function readRuntimeChoiceSync(path: string = runtimeChoicePath()): OcuRu
         ...(typeof row.optedAt === "string" ? { optedAt: row.optedAt } : {}),
       };
     }
-  } catch { /* missing or unreadable choice means the managed runtime */ }
-  return { source: "managed" };
+  } catch { /* missing or unreadable choice means discover, never a managed fallback */ }
+  return null;
 }
 
-/** Receipt proving Frely installed ~/Applications/Open Computer Use.app (see applications.ts). */
+/** Legacy receipt proving an older Frely installed ~/Applications/Open Computer Use.app. */
 export const ocuApplicationsReceiptPath = (): string => join(computerDir(), "applications-ocu.json");
