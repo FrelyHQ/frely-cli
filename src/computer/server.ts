@@ -9,6 +9,7 @@ import { ComputerToolset } from "./toolset.js";
 import { fetchLockedUseStatus, lockedUseBlocker, prepareLockedUseLease, probeLockedUseLease, screenLocked, screenLockedSince, type LockedUseStatus } from "./locked-use.js";
 import { CuaBackend, discoverCua } from "./cua.js";
 import { RoutingBackend } from "./routing-backend.js";
+import { ScreensaverGuard } from "./screensaver-guard.js";
 import type { DriverStatus } from "./driver-router.js";
 import { describeOcuRuntime, ensureExternalOcuBinary, resolveExternalOcuBinary } from "./external.js";
 
@@ -105,5 +106,19 @@ export function createComputerMcpServer(toolset: ComputerToolset): Server {
 }
 
 export async function runComputerMcpServer(transport: Transport = new StdioServerTransport(), toolset: ComputerToolset = createComputerToolset()): Promise<void> {
-  await createComputerMcpServer(toolset).connect(transport);
+  // Screensaver scheme (not caffeinate -d always-on): block idle system sleep
+  // during the task window, let the black saver take the display at the idle
+  // timeout, prepare the OCU lease on lock, re-arm after manual unlock.
+  const guard = process.platform === "darwin"
+    ? new ScreensaverGuard({
+        probeLocked: () => screenLocked().catch(() => null),
+        prepareLockedUse: () => prepareLockedUseLease(),
+      })
+    : undefined;
+  guard?.start();
+  try {
+    await createComputerMcpServer(toolset).connect(transport);
+  } finally {
+    guard?.stop();
+  }
 }
