@@ -11,22 +11,35 @@ import { computerDir, ocuApplicationsReceiptPath, readRuntimeChoiceSync } from "
 
 const execFile = promisify(execFileCallback);
 
-/** Pinned open-computer-use release the CLI is built and tested against (plan computer-use D1/D7). */
-export function pinnedOcuVersion(platform = process.platform): string {
-  // The signed 1.1.7 Mac bundle is the reviewed upgrade; leave other shipped targets unchanged.
-  return platform === "darwin" ? "1.1.7" : "0.3.6";
-}
-export const OCU_VERSION = pinnedOcuVersion();
+/**
+ * Minimum externally installed open-computer-use release Frely will run:
+ * the newest upstream release verified against the unified tool contract
+ * (incl. Locked Use) on 2026-12-26. Frely no longer downloads, installs or
+ * updates OCU; the owner installs it from the official channel and Frely
+ * only discovers, verifies (signature + version) and routes to it.
+ */
+export const OCU_MIN_VERSION = "1.1.7";
+
+/** Official install guidance, shown whenever no usable external OCU is found. */
+export const OCU_INSTALL_GUIDANCE =
+  "Install Open Computer Use yourself from its official channel: `npm i -g open-computer-use`, " +
+  "or on macOS `brew tap ifuryst/open-computer-use && brew install open-computer-use` " +
+  "(https://github.com/iFurySt/open-computer-use). Frely never downloads or installs it. " +
+  "Then run `frely link computer runtime use external` to pin the verified copy, grant that exact app " +
+  "Accessibility and Screen Recording, and confirm Locked Use pre-authorization before the screen locks.";
 
 /** Identity of the genuine upstream macOS bundle; an external copy must match both to be reused. */
 export const OCU_MAC_BUNDLE_ID = "com.ifuryst.opencomputeruse";
 export const OCU_MAC_TEAM_ID = "J9P29FA5BX";
 
 /**
- * sha256 of the managed binary per release/platform, from the checksum-pinned tarballs. Verified
- * before every launch of a managed copy, so a replaced or corrupted binary is never run silently.
+ * sha256 of the binaries earlier Frely versions installed as the managed
+ * runtime. Identification only: it tells a legacy Frely-installed
+ * ~/Applications bundle (never reported as a user-installed external copy,
+ * removable by `frely self uninstall`) from the owner's own copy. Nothing
+ * is downloaded, installed, updated or run from these pins any more.
  */
-export const OCU_BINARY_SHA256: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
+export const LEGACY_OCU_BINARY_SHA256: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
   "1.1.7": {
     "darwin-arm64": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81",
     "darwin-x64": "1ec3b8e2879000f21a0082dab83ee5cb5d12ecbc638ccde8f0434cada9016d81",
@@ -34,10 +47,6 @@ export const OCU_BINARY_SHA256: Readonly<Record<string, Readonly<Record<string, 
   "0.3.6": {
     "darwin-arm64": "abe51795827df19404de662beb69f5bc6262a1d1fdf35bab99f9978476678a58",
     "darwin-x64": "abe51795827df19404de662beb69f5bc6262a1d1fdf35bab99f9978476678a58",
-    "linux-x64": "1e8d4cff6e6d96a5174d83934dc5b6eb11c4ccb9de794ad55c3e25dd070f5b6c",
-    "linux-arm64": "3f1fe9878c7f3341e4595e088f331e9da109c492733de8a01e8cce1c3b302794",
-    "win32-x64": "4c70eb1ed8c3fb77e4b8f7c8a89e4ed1ddaa475ff5a8f7c987493bc8b71b82b9",
-    "win32-arm64": "5534a0f21f50d2fcccb91b29fc8540b45fa1e2a4a1c81b8e30e204b0dc1c9fc5",
   },
 });
 
@@ -65,16 +74,7 @@ export interface OcuBackend {
 export const OCU_APP_NAME = "Open Computer Use.app";
 export const OCU_BINARY_RELATIVE = join("Contents", "MacOS", "OpenComputerUse");
 
-/** The checksum-pinned cache copy: verified source and rollback, kept under Frely's config directory. */
-export function managedOcuBinaryPath(version = OCU_VERSION, platform = process.platform, binRoot = join(computerDir(), "bin")): string {
-  const dir = join(binRoot, version);
-  if (platform === "darwin") return join(dir, OCU_APP_NAME, OCU_BINARY_RELATIVE);
-  return join(dir, platform === "win32" ? "open-computer-use.exe" : "open-computer-use");
-}
-export function managedOcuAppPath(version = OCU_VERSION, binRoot = join(computerDir(), "bin")): string {
-  return join(binRoot, version, OCU_APP_NAME);
-}
-/** The real bundle Frely runs on macOS: ~/Applications, where the owner can see and delete it. */
+/** Where a user-installed macOS bundle usually lives in the owner's home. */
 export function applicationsOcuAppPath(home: string = homedir()): string {
   return join(applicationsDir(home), OCU_APP_NAME);
 }
@@ -82,89 +82,76 @@ export function applicationsOcuBinaryPath(home: string = homedir()): string {
   return join(applicationsOcuAppPath(home), OCU_BINARY_RELATIVE);
 }
 
-async function ocuBinaryHashMatches(appPath: string, version: string, arch: string): Promise<boolean> {
-  const expected = OCU_BINARY_SHA256[version]?.[`darwin-${arch}`];
-  if (!expected) return false;
-  const bytes = await readFile(join(appPath, OCU_BINARY_RELATIVE)).catch(() => null);
-  return Boolean(bytes && createHash("sha256").update(bytes).digest("hex") === expected);
+/** The legacy managed cache location, only so a bundle symlinked into it is recognised as Frely's. */
+function legacyCacheAppPath(binRoot = join(computerDir(), "bin")): string {
+  return join(binRoot, OCU_MIN_VERSION, OCU_APP_NAME);
 }
 
-/** How the pinned cache bundle is published into ~/Applications (see applications.ts). */
-export function ocuManagedAppSpec(options: { version?: string; binRoot?: string; cacheAppPath?: string; receiptPath?: string; arch?: string; verifySignature?: boolean; binarySha256?: string } = {}): ManagedAppSpec {
-  const version = options.version ?? OCU_VERSION;
+async function legacyBinaryHashMatches(appPath: string, arch: string): Promise<boolean> {
+  const bytes = await readFile(join(appPath, OCU_BINARY_RELATIVE)).catch(() => null);
+  if (!bytes) return false;
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  return Object.values(LEGACY_OCU_BINARY_SHA256).some((byArch) => byArch[`darwin-${arch}`] === digest);
+}
+
+/**
+ * How a legacy Frely-installed ~/Applications bundle is recognised (receipt
+ * or pinned-build hash) so discovery never reports it as user-installed and
+ * uninstall can remove exactly it. There is no install path behind this
+ * spec any more; `recoveryCommand` names the external opt-in instead.
+ */
+export function legacyOcuManagedAppSpec(options: { binRoot?: string; receiptPath?: string; arch?: string } = {}): ManagedAppSpec {
   const arch = options.arch ?? process.arch;
-  const hashMatches = (appPath: string) => options.binarySha256
-    ? readFile(join(appPath, OCU_BINARY_RELATIVE)).then((bytes) => createHash("sha256").update(bytes).digest("hex") === options.binarySha256, () => false)
-    : ocuBinaryHashMatches(appPath, version, arch);
+  const hashMatches = (appPath: string) => legacyBinaryHashMatches(appPath, arch);
   return {
     label: "Open Computer Use",
     appName: OCU_APP_NAME,
     binaryRelative: OCU_BINARY_RELATIVE,
-    version,
-    cacheAppPath: options.cacheAppPath ?? managedOcuAppPath(version, options.binRoot),
+    version: OCU_MIN_VERSION,
+    cacheAppPath: legacyCacheAppPath(options.binRoot),
     receiptPath: options.receiptPath ?? ocuApplicationsReceiptPath(),
-    recoveryCommand: "frely link computer on",
+    recoveryCommand: "frely link computer runtime use external",
     adoptable: hashMatches,
     verifyInstalled: hashMatches,
-    verifyStaged: async (appPath) => {
-      if (!await hashMatches(appPath)) {
-        throw new Error("The staged Open Computer Use bundle does not match the pinned checksum; the installed copy was left in place.");
-      }
-      if (options.verifySignature ?? process.platform === "darwin") {
-        await execFile("/usr/bin/codesign", ["--verify", "--strict", appPath], { timeout: 30_000 })
-          .catch(() => { throw new Error("The staged Open Computer Use bundle failed signature verification; the installed copy was left in place."); });
-      }
-    },
   };
 }
 
 /**
- * The binary Frely runs: FRELY_COMPUTER_BIN override first, then a user-installed copy the owner
- * explicitly opted into (verified at opt-in time), otherwise the pinned managed download.
+ * The pinned external binary, when one is configured without discovery:
+ * FRELY_COMPUTER_BIN override first, then the copy the owner explicitly
+ * opted into. Undefined means "discover" (see external.ts); there is no
+ * managed fallback path.
  */
-export function ocuBinaryPath(): string {
+export function pinnedOcuBinaryPath(): string | undefined {
   if (process.env.FRELY_COMPUTER_BIN) return process.env.FRELY_COMPUTER_BIN;
-  const choice = readRuntimeChoiceSync();
-  if (choice.source === "external" && choice.binary) return choice.binary;
-  // macOS runs the real ~/Applications bundle; other platforms run the pinned cache copy directly.
-  return process.platform === "darwin" ? applicationsOcuBinaryPath() : managedOcuBinaryPath();
+  return readRuntimeChoiceSync()?.binary;
 }
 
 export class OcuNotInstalledError extends Error {
-  constructor(path: string) {
-    super(`The computer-use runtime is not installed (expected ${path}) and could not be installed automatically.`);
+  constructor(detail?: string) {
+    super(`Open Computer Use is not installed${detail ? ` (${detail})` : ""}. ${OCU_INSTALL_GUIDANCE}`);
     this.name = "OcuNotInstalledError";
   }
 }
 
-/** Lazily started stdio client for the open-computer-use binary; restarts on the next call after it dies. */
+/**
+ * Lazily started stdio client for an externally installed open-computer-use
+ * binary; restarts on the next call after it dies. `resolveBinary` discovers
+ * and verifies the external copy on each (re)connect, so installing OCU
+ * after Frely started is picked up without a restart; a missing copy is an
+ * install-guidance error, never a silent download.
+ */
 export class StdioOcuBackend implements OcuBackend {
   private client: Client | undefined;
   private starting: Promise<Client> | undefined;
 
-  private installing: Promise<string> | undefined;
-
-  /** `install` fetches the pinned runtime when the binary is missing; one install serves every call waiting on it. */
-  constructor(private readonly binary: string = ocuBinaryPath(), private readonly install?: () => Promise<unknown>) {}
-
-  private async ensureInstalled(): Promise<string> {
-    if (await access(this.binary).then(() => true, () => false)) return this.binary;
-    if (!this.install) throw new OcuNotInstalledError(this.binary);
-    this.installing ??= (async () => {
-      const selected = await this.install!();
-      const binary = typeof selected === "string" ? selected : this.binary;
-      await access(binary).catch(() => { throw new OcuNotInstalledError(binary); });
-      return binary;
-    })().finally(() => { this.installing = undefined; });
-    try { return await this.installing; } catch (error) {
-      throw new Error(`Could not install the computer-use runtime: ${error instanceof Error ? error.message : "install failed"}`);
-    }
-  }
+  constructor(private readonly resolveBinary: () => Promise<string>) {}
 
   private async connect(): Promise<Client> {
     if (this.client) return this.client;
     this.starting ??= (async () => {
-      const binary = await this.ensureInstalled();
+      const binary = await this.resolveBinary();
+      await access(binary).catch(() => { throw new OcuNotInstalledError(`expected ${binary}`); });
       const transport = new StdioClientTransport({ command: binary, args: ["mcp"], stderr: "ignore",
         ...(process.platform === "darwin" ? { env: { ...MAC_OCU_SCOPED_ENV } } : {}),
       });
@@ -200,11 +187,11 @@ export function needsPermissionText(text: string): boolean {
 
 /**
  * Checks permissions with the upstream runtime. macOS uses a passive JSON probe; the explicit CLI owns the macOS guide.
- * On macOS the managed app lives in ~/Applications; `frely link computer on` also installs
- * `ocu`/`open-computer-use` shims in ~/.local/bin so the bare command works in a terminal.
+ * Permissions belong to the exact externally installed app, so the binary
+ * must be the discovered/verified copy, never a Frely-managed one.
  */
-export async function runOcuDoctor(binary: string = ocuBinaryPath()): Promise<string> {
-  await access(binary).catch(() => { throw new OcuNotInstalledError(binary); });
+export async function runOcuDoctor(binary: string): Promise<string> {
+  await access(binary).catch(() => { throw new OcuNotInstalledError(`expected ${binary}`); });
   if (process.platform === "darwin") {
     // Permissions are granted to the app in ordinary OS settings; the probe must run through the
     // app-agent proxy so macOS attributes TCC to the app, not to this daemon process.

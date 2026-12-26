@@ -92,7 +92,7 @@ Tutorial [https://freely.cloud/docs/claude](https://freely.cloud/docs/claude/)
 | `frely link workspace add <path>` | Share another folder. `frely link workspace list` shows them all. `frely link workspace add <path> --primary` (or `-p`) makes a folder the primary one without a new authorization; `remove` only stops sharing, it never deletes files. |
 | `frely doctor` | Check sign-in, installation, service and connection (read-only). `-v` for details; `frely doctor computer` and `frely doctor agent` check computer use and the installed agents. |
 | `frely doctor computer [--json \| --guide]` | macOS: prints each permission and guides you through missing settings in an interactive terminal. `--guide` explicitly walks both settings; `--json` and piped output remain non-interactive. |
-| `frely self update` | Update the CLI and refresh an existing Frely-managed computer-use runtime if the new CLI pins a newer one. |
+| `frely self update` | Update the CLI. Computer-use drivers (Cua Driver, Open Computer Use) are externally installed; Frely only discovers and routes between them and never downloads, installs or updates them. |
 | `frely login` / `frely logout` | Sign in or out of Freely account. |
 | `frely service share --type http --port <n> --background` | Share a web service on `127.0.0.1:<n>` as an approved Frely link the background service keeps connected (`--type folder <path> --background` shares a folder read-only; `--label`, `--ttl` and `--visibility` apply to both). AI clients use the unified `port_share` device tool instead: probe first, the owner approves a link, then poll its list. |
 | `frely service list` / `frely service stop <id|label>` | List every share on this computer (model, mcp, a2a, http, folder, pending approvals) with its origin, and stop any of them. |
@@ -100,10 +100,14 @@ Tutorial [https://freely.cloud/docs/claude](https://freely.cloud/docs/claude/)
 | `frely link tunnel <host>:<port>` | Inside a sandboxed command: listen on `127.0.0.1` and forward TCP connections to `host:port` through the sandbox, for database and redis clients. `--local-port N` picks the local port. |
 | `frely self uninstall` | Remove Freely from this computer (lists everything first). |
 
-An update does not install computer use on a machine where it is absent, touch
-an independently installed runtime, or change desktop access or OS permissions.
-If the pinned runtime cannot be downloaded or verified, the previous verified
-runtime stays available. An unchanged pin does not trigger a runtime download.
+Computer use runs on externally installed drivers: Cua Driver while the
+screen is unlocked, Open Computer Use (Locked Use) while it is locked.
+Install them from their official channels (for OCU: `npm i -g
+open-computer-use`, or on macOS `brew tap ifuryst/open-computer-use &&
+brew install open-computer-use`), then `frely link computer on` and
+`frely link computer runtime use external`. An update never installs,
+touches or updates either driver, and a missing driver is reported with
+install guidance instead of being downloaded.
 
 All commands and options: [command reference](https://cli.frely.cloud/docs/help/commands/). In the terminal, a command with subcommands lists its options when run bare (`frely device`), and a leaf command lists its parameters under `-h` (`frely device run -h`). `frely help --agent --json` prints the full machine-readable contract.
 

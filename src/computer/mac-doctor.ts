@@ -2,8 +2,8 @@ import { execFile } from "node:child_process";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { describeOcuRuntime, type RuntimeDescription } from "./external.js";
-import { reachableOcuBinary } from "./managed-upgrade.js";
-import { ocuBinaryPath, runOcuDoctor } from "./ocu.js";
+import { resolveExternalOcuBinary } from "./external.js";
+import { OCU_INSTALL_GUIDANCE, runOcuDoctor } from "./ocu.js";
 import { fetchLockedUseStatus, formatLockedUse, lockedUseBlocker, type LockedUseStatus } from "./locked-use.js";
 
 const panes = {
@@ -20,7 +20,7 @@ interface DoctorIo {
   question(prompt: string): Promise<string>;
 }
 interface DoctorDeps {
-  runtime(): Promise<string>;
+  runtime(): Promise<string | null>;
   describe?(): Promise<RuntimeDescription>;
   status(binary: string): Promise<string>;
   openPane(url: string): Promise<unknown>;
@@ -29,7 +29,7 @@ interface DoctorDeps {
   lockedUse?(binary: string): Promise<LockedUseStatus | null>;
 }
 const defaults: DoctorDeps = {
-  runtime: async () => await reachableOcuBinary() ?? ocuBinaryPath(),
+  runtime: () => resolveExternalOcuBinary(),
   describe: describeOcuRuntime,
   status: runOcuDoctor,
   openPane: url => promisify(execFile)("/usr/bin/open", [url], { timeout: 10_000 }),
@@ -39,12 +39,9 @@ const defaults: DoctorDeps = {
 
 const settingsCommand = (url: string) => `open "${url}"`;
 const sourceLabel = (source: RuntimeDescription["source"]) =>
-  source === "external" ? "user-installed, opted in" : source === "override" ? "FRELY_COMPUTER_BIN override"
-  : source === "managed-applications" ? "Frely-managed, ~/Applications" : "Frely-managed";
+  source === "external" ? "user-installed" : source === "override" ? "FRELY_COMPUTER_BIN override" : "not installed";
 const recoveryLine = (runtime?: RuntimeDescription) =>
-  runtime?.optedOut ? `Open Computer Use was removed from ${runtime.appPath ?? "~/Applications"}. Frely will not reinstall it silently; run \`${runtime.recovery ?? "frely link computer on"}\` to install it again.`
-  : runtime?.conflict ? `${runtime.appPath ?? "~/Applications/Open Computer Use.app"} was not installed by Frely and is left untouched. Opt into it with \`frely link computer runtime use external\`, or remove it and run \`frely link computer on\`.`
-  : "";
+  runtime && !runtime.installed ? `Open Computer Use is not installed. ${runtime.detail ? `${runtime.detail} ` : ""}${runtime.guidance ?? OCU_INSTALL_GUIDANCE}` : "";
 
 function parseStatus(raw: string): DoctorStatus | null {
   try {
@@ -84,6 +81,17 @@ export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: D
   if (guide && (json || !io.isTerminal)) throw new Error("--guide needs an interactive terminal and cannot be combined with --json.");
   const binary = await deps.runtime();
   const runtime = await deps.describe?.().catch(() => undefined);
+  if (!binary) {
+    const detail = recoveryLine(runtime) || `Open Computer Use is not installed. ${OCU_INSTALL_GUIDANCE}`;
+    if (json || !io.isTerminal) {
+      io.write(`${JSON.stringify({ platform: "macos", error: "not_installed", detail,
+        ...(runtime ? { runtime: { source: runtime.source, version: runtime.version, installed: false } } : {}),
+        lockedUse: null })}\n`);
+    } else {
+      io.write(`${detail}\n`);
+    }
+    return;
+  }
   const probe = async () => {
     try { return (await deps.status(binary)).trim(); }
     catch (error) { return error instanceof Error ? error.message : "Permission check failed."; }
@@ -107,9 +115,7 @@ export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: D
   if (json || !io.isTerminal) {
     // Compact structured payload; --open-settings is the only UI side effect, and only when asked.
     const extra = {
-      ...(runtime ? { runtime: { source: runtime.source, version: runtime.version, binary: runtime.binary, ...(runtime.appPath ? { appPath: runtime.appPath } : {}), installed: runtime.installed,
-        ...(runtime.optedOut ? { optedOut: true, recovery: runtime.recovery } : {}),
-        ...(runtime.conflict ? { conflict: true, recovery: runtime.recovery } : {}) } } : {}),
+      ...(runtime ? { runtime: { source: runtime.source, version: runtime.version, ...(runtime.binary ? { binary: runtime.binary } : {}), ...(runtime.appPath ? { appPath: runtime.appPath } : {}), installed: runtime.installed } } : {}),
       ...(missing.length ? { settingsCommands: Object.fromEntries(missing.map(key => [key, settingsCommand(panes[key][1])])) } : {}),
       lockedUse, ...(lockedUseBlocker(lockedUse) ? { lockedUseBlocker: lockedUseBlocker(lockedUse) } : {}),
     };
@@ -125,7 +131,7 @@ export async function runMacComputerDoctor(args: string[], io: DoctorIo, deps: D
   if (status) io.write(formatStatus(status));
   else io.write(`Open Computer Use permission status unavailable: ${raw || "no response"}\n`);
   io.write(runtime
-    ? `  Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)})\n  Path: ${runtime.appPath ?? runtime.binary}\n`
+    ? `  Runtime: open-computer-use ${runtime.version} (${sourceLabel(runtime.source)})\n  Path: ${runtime.appPath ?? runtime.binary ?? "not installed"}\n`
     : `  Runtime: ${expectedApp(binary)}\n`);
   const recovery = recoveryLine(runtime);
   if (recovery) io.write(`  ${recovery}\n`);

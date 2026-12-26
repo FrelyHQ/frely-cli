@@ -48,12 +48,12 @@ export interface DriverStatus {
  * Version floors (provisional, tighten to the lowest verified release).
  * Cua >= 0.80.0: the 0.20.0 save-sheet blind spot and step latency were
  * fixed around 0.81; 0.86.0 retest verified save sheet + ~0.18s steps.
- * OCU >= 1.1.0: 1.1.7 behavior (incl. Locked Use) is verified; below
- * 1.1.0 is unverified.
+ * OCU >= 1.1.7: the verified external release (incl. Locked Use); below
+ * it is unverified and external verification refuses it.
  */
 export const MIN_DRIVER_VERSIONS: Readonly<Record<DriverId, string>> = Object.freeze({
   cua: "0.80.0",
-  ocu: "1.1.0",
+  ocu: "1.1.7",
 });
 
 const DRIVER_NAMES: Record<DriverId, string> = { cua: "Cua Driver", ocu: "Open Computer Use" };
@@ -116,7 +116,7 @@ export function versionAtLeast(version: string | undefined, floor: string): bool
 function installGuidance(driver: DriverId): string {
   return driver === "cua"
     ? "Install Cua Driver from its official channel (expected at ~/.local/bin/cua-driver or /Applications/CuaDriver.app), then re-detect; Frely never installs it silently. It still needs owner-approved enablement and its own Accessibility grant."
-    : "Install Open Computer Use from its official channel (expected at ~/Applications/Open Computer Use.app or ~/.local/bin/ocu), then re-detect; Frely never installs it silently. It still needs owner-approved enablement, its own Accessibility and Screen Recording grants, and Locked Use pre-authorization confirmed before the screen locks.";
+    : "Install Open Computer Use yourself from its official channel (`npm i -g open-computer-use`, or on macOS `brew tap ifuryst/open-computer-use && brew install open-computer-use`; expected at /Applications/Open Computer Use.app, ~/Applications/Open Computer Use.app or on PATH), then run `frely link computer runtime use external` and re-detect; Frely never downloads or installs it. It still needs owner-approved enablement, its own Accessibility and Screen Recording grants, and Locked Use pre-authorization confirmed before the screen locks.";
 }
 
 /**

@@ -50,7 +50,7 @@ export async function installedVersion(installation: Installation): Promise<stri
   return (await execFile(file, args, { cwd: homedir(), timeout: 10000, maxBuffer: 65536 })).stdout.trim();
 }
 
-/** Run the new CLI so it chooses its own pinned runtime, never the outgoing release's pin. */
+/** Run the new CLI's post-update cleanup. Computer-use drivers are externally installed, so this never downloads or updates OCU; it only cleans up what older versions installed. */
 export async function syncInstalledOcu(installation: Installation): Promise<"updated" | "kept_previous" | "skipped"> {
   const standalone = installation.method === "standalone";
   const file = standalone ? installation.entry : process.execPath;

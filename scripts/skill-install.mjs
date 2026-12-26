@@ -39,8 +39,9 @@ try {
 }
 
 
-// Official npm/Bun package installers run the newly installed CLI. This action is
-// local, never initiates desktop access, and cannot install an absent companion.
+// Official npm/Bun package installers run the newly installed CLI cleanup.
+// Local only: never initiates desktop access and installs no companion;
+// computer-use drivers are externally installed and only discovered.
 const entry = join(import.meta.dirname, '..', 'dist', 'index.js');
 if (existsSync(entry)) {
   const { FRELY_APP_PATH: _explicitBundle, FRELY_NO_APP_OVERLAY: _noOverlay, ...env } = process.env;

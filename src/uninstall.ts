@@ -23,7 +23,7 @@ import { readAppInstall } from "./agent/app-install.js";
 import { inspectInstallation, type Installation } from "./update/installation.js";
 import { inspectManagedApp, removeManagedApp } from "./computer/applications.js";
 import { removeOcuShims } from "./computer/external.js";
-import { ocuManagedAppSpec } from "./computer/ocu.js";
+import { legacyOcuManagedAppSpec } from "./computer/ocu.js";
 import { desktopHelperManagedAppSpec, desktopHelperRoot } from "./desktop-removed.js";
 
 const execFile = promisify(execFileCallback);
@@ -179,12 +179,12 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     if (await managedNetworkSkill(folder)) steps.push({ id: `network-skill:${folder}`, group: "agents", label: "Remove the Frely Network Skill", paths: [folder], run: () => removeNetworkSkill(folder) });
   }
 
-  // Managed ~/Applications apps and terminal shims (macOS): only bundles Frely installed
+  // Legacy ~/Applications apps and terminal shims (macOS): only bundles an older Frely installed
   // (receipt or cache symlink) are removed; a user's own copy at the same path stays.
   if (deps.platform === "darwin") {
     const helperRoot = desktopHelperRoot(env, home);
     const specs = [
-      ocuManagedAppSpec({ binRoot: join(configDir, "computer", "bin"), receiptPath: join(configDir, "computer", "applications-ocu.json"), verifySignature: false }),
+      legacyOcuManagedAppSpec({ binRoot: join(configDir, "computer", "bin"), receiptPath: join(configDir, "computer", "applications-ocu.json") }),
       desktopHelperManagedAppSpec(helperRoot),
     ];
     const appPaths: string[] = [];
@@ -199,7 +199,7 @@ export async function buildPlan(deps: UninstallDeps = defaultDeps()): Promise<Un
     }
     if (appPaths.length > 0 || shimPaths.length > 0) {
       steps.push({ id: "remove-applications", group: "data",
-        label: "Remove the Frely-managed ~/Applications apps (Open Computer Use, and the removed Frely Desktop Helper if present) and ocu terminal shims",
+        label: "Remove the ~/Applications apps an older Frely installed (legacy managed Open Computer Use, and the removed Frely Desktop Helper if present) and ocu terminal shims; an externally installed Open Computer Use stays",
         paths: [...appPaths, ...shimPaths],
         run: async () => {
           for (const spec of specs) await removeManagedApp(spec, { home });

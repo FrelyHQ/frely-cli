@@ -1,23 +1,20 @@
-import { randomBytes } from "node:crypto";
-import { cp, lstat, mkdir, readFile, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, readFile, readlink, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 /**
- * Managed macOS apps live as real bundles in ~/Applications (no administrator needed), so the owner
- * can see, grant permissions to, and delete the exact app Frely runs. The checksum-pinned cache copy
- * stays the verified source and rollback; this module only publishes it into ~/Applications.
- *
- * Ownership is a receipt Frely writes next to its own state when it installs the app. That receipt is
- * what tells three look-alike states apart:
- * - our app is present: updates replace it atomically (stage, verify, swap; the old bundle is kept
- *   until the new one is in place);
- * - our app was deleted by the owner (receipt remains, bundle gone): an opt-out. Nothing reinstalls
- *   it silently; doctor/status name the explicit recovery command instead;
- * - a bundle Frely did not install sits at the path (no receipt): never overwritten. The owner can
- *   opt into it as an external runtime where that exists, or remove it and retry.
- * A symlink into Frely's own cache (the pre-P1 manual arrangement) is ours and is replaced by the
- * real bundle on the next sync.
+ * Recognition and removal of macOS bundles earlier Frely versions installed
+ * into ~/Applications (the managed Open Computer Use runtime and the removed
+ * Frely Desktop Helper). Frely installs no app bundles any more: computer-use
+ * drivers are externally installed and only discovered. What remains is
+ * telling three look-alike states apart so discovery never mistakes a
+ * legacy Frely bundle for a user install, and uninstall removes exactly
+ * what Frely put there:
+ * - our bundle is present (receipt, cache symlink, or provably the pinned
+ *   build an older CLI published);
+ * - our bundle was deleted by the owner (receipt remains, bundle gone);
+ * - a bundle Frely did not install sits at the path (no receipt): never
+ *   overwritten, never removed, and eligible as an external copy.
  */
 export interface ManagedAppSpec {
   /** Display name used in messages, e.g. "Open Computer Use". */
@@ -26,26 +23,22 @@ export interface ManagedAppSpec {
   appName: string;
   /** Executable inside the bundle, relative to it. */
   binaryRelative: string;
-  /** Pinned version this build of Frely publishes. */
+  /** Version earlier Frely versions published; a different receipt version inspects as stale. */
   version: string;
-  /** Verified cache bundle to publish from. */
+  /** Legacy cache bundle a ~/Applications symlink may point into. */
   cacheAppPath: string;
   /** Frely-owned receipt file recording that Frely installed the ~/Applications bundle. */
   receiptPath: string;
-  /** Explicit command that reinstalls after the owner deleted the app. */
+  /** Command named in messages for the external replacement flow. */
   recoveryCommand: string;
-  /** Extra check on the staged bundle before the swap (signature, pinned hash). Throws to abort. */
-  verifyStaged?: (appPath: string) => Promise<void>;
-  /** True when a receipt-less bundle is provably the pinned build and may be adopted as ours. */
+  /** True when a receipt-less bundle is provably the pinned build Frely published. */
   adoptable?: (appPath: string) => Promise<boolean>;
-  /** True when the installed bundle still matches the pinned build; false forces a fresh swap. */
+  /** True when the installed bundle still matches the pinned build. */
   verifyInstalled?: (appPath: string) => Promise<boolean>;
 }
 
 export interface ManagedAppDeps {
   home?: string;
-  /** Explicit owner command (link ... on / runtime use managed): may reinstall after an opt-out. */
-  explicit?: boolean | undefined;
 }
 
 export type ManagedAppKind = "installed" | "stale" | "missing" | "opted-out" | "symlink-ours" | "conflict";
@@ -54,21 +47,8 @@ export interface ManagedAppState {
   appPath: string;
   binary: string;
   receiptVersion?: string;
-  /** Frely installed (or symlinked) this bundle; only owned bundles are replaced or removed. */
+  /** Frely installed (or symlinked) this bundle; only owned bundles are removed. */
   owned: boolean;
-}
-
-export class ManagedAppOptedOutError extends Error {
-  constructor(spec: ManagedAppSpec, appPath: string) {
-    super(`${spec.label} was removed from ${appPath}. Frely will not reinstall it silently; run \`${spec.recoveryCommand}\` to install it again.`);
-    this.name = "ManagedAppOptedOutError";
-  }
-}
-export class ManagedAppConflictError extends Error {
-  constructor(spec: ManagedAppSpec, appPath: string) {
-    super(`${appPath} already exists and was not installed by Frely, so Frely will not overwrite it. Remove it and run \`${spec.recoveryCommand}\`, or keep using your own copy.`);
-    this.name = "ManagedAppConflictError";
-  }
 }
 
 export function applicationsDir(home: string = homedir()): string {
@@ -88,15 +68,10 @@ async function readReceipt(spec: ManagedAppSpec): Promise<Receipt | null> {
     return row as Receipt;
   } catch { return null; }
 }
-async function writeReceipt(spec: ManagedAppSpec): Promise<void> {
-  await mkdir(dirname(spec.receiptPath), { recursive: true, mode: 0o700 });
-  const receipt: Receipt = { appName: spec.appName, version: spec.version, source: "managed-applications", installedAt: new Date().toISOString() };
-  await writeFile(spec.receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
-}
 
 const isFile = (path: string): Promise<boolean> => lstat(path).then((entry) => entry.isFile(), () => false);
 
-/** True when the bundle at appPath is a symlink resolving into Frely's cache copy (or its parent). */
+/** True when the bundle at appPath is a symlink resolving into Frely's legacy cache copy (or its parent). */
 async function symlinkIntoCache(spec: ManagedAppSpec, appPath: string): Promise<boolean> {
   const entry = await lstat(appPath).catch(() => null);
   if (!entry?.isSymbolicLink()) return false;
@@ -121,54 +96,12 @@ export async function inspectManagedApp(spec: ManagedAppSpec, deps: ManagedAppDe
   }
   if (!entry.isDirectory()) return { ...base, kind: "conflict" };
   if (!receipt) {
-    return { ...base, kind: await spec.adoptable?.(appPath).catch(() => false) ? "stale" : "conflict" };
+    const adoptable = await spec.adoptable?.(appPath).catch(() => false);
+    return { ...base, owned: Boolean(adoptable), kind: adoptable ? "stale" : "conflict" };
   }
   if (receipt.version !== spec.version || !await isFile(binary)) return { ...base, kind: "stale" };
   if (spec.verifyInstalled && !await spec.verifyInstalled(appPath).catch(() => false)) return { ...base, kind: "stale" };
   return { ...base, kind: "installed" };
-}
-
-export interface ManagedAppInstallResult { appPath: string; binary: string; action: "installed" | "updated" | "present" }
-
-/**
- * Publishes the verified cache bundle into ~/Applications. Idempotent when current; replaces our
- * symlink/stale bundle atomically; refuses an opt-out unless explicit, and never overwrites a
- * bundle Frely did not install.
- */
-export async function installManagedApp(spec: ManagedAppSpec, deps: ManagedAppDeps = {}): Promise<ManagedAppInstallResult> {
-  const state = await inspectManagedApp(spec, deps);
-  if (state.kind === "installed") return { appPath: state.appPath, binary: state.binary, action: "present" };
-  if (state.kind === "opted-out" && !deps.explicit) throw new ManagedAppOptedOutError(spec, state.appPath);
-  if (state.kind === "conflict") throw new ManagedAppConflictError(spec, state.appPath);
-  if (!await isFile(join(spec.cacheAppPath, spec.binaryRelative))) {
-    throw new Error(`The verified ${spec.label} cache copy is missing (${spec.cacheAppPath}); run \`${spec.recoveryCommand}\` to download it again.`);
-  }
-  const dir = applicationsDir(deps.home);
-  await mkdir(dir, { recursive: true });
-  const nonce = randomBytes(6).toString("hex");
-  const stage = join(dir, `.frely-${spec.appName.replace(/[^A-Za-z0-9]+/gu, "-")}-stage-${nonce}`);
-  const stagedApp = join(stage, spec.appName);
-  const backup = join(dir, `.frely-${spec.appName.replace(/[^A-Za-z0-9]+/gu, "-")}-old-${nonce}`);
-  try {
-    await mkdir(stage, { recursive: true });
-    await cp(spec.cacheAppPath, stagedApp, { recursive: true, verbatimSymlinks: true });
-    if (!await isFile(join(stagedApp, spec.binaryRelative))) throw new Error(`The staged ${spec.label} bundle is incomplete; the installed copy was left in place.`);
-    await spec.verifyStaged?.(stagedApp);
-    // Swap: move the current bundle aside first so a failed rename can put it back untouched.
-    const hadCurrent = Boolean(await lstat(state.appPath).catch(() => null));
-    if (hadCurrent) await rename(state.appPath, backup);
-    try {
-      await rename(stagedApp, state.appPath);
-    } catch (error) {
-      if (hadCurrent) await rename(backup, state.appPath).catch(() => undefined);
-      throw error;
-    }
-    if (hadCurrent) await rm(backup, { recursive: true, force: true }).catch(() => undefined);
-  } finally {
-    await rm(stage, { recursive: true, force: true }).catch(() => undefined);
-  }
-  await writeReceipt(spec);
-  return { appPath: state.appPath, binary: state.binary, action: state.kind === "missing" || state.kind === "opted-out" ? "installed" : "updated" };
 }
 
 /**

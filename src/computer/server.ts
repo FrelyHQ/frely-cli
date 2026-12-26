@@ -4,14 +4,13 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { VERSION } from "../version.js";
 import { COMPUTER_MCP_NAME, computerLocallyVetoed } from "./builtin.js";
-import { ocuBinaryPath, runOcuDoctor, StdioOcuBackend } from "./ocu.js";
-import { ensureReachableOcuRuntime, reachableOcuBinary } from "./managed-upgrade.js";
+import { runOcuDoctor, StdioOcuBackend } from "./ocu.js";
 import { ComputerToolset } from "./toolset.js";
 import { prepareLockedUseLease, probeLockedUseLease, screenLocked } from "./locked-use.js";
 import { CuaBackend, discoverCua } from "./cua.js";
 import { RoutingBackend } from "./routing-backend.js";
 import type { DriverStatus } from "./driver-router.js";
-import { describeOcuRuntime } from "./external.js";
+import { describeOcuRuntime, ensureExternalOcuBinary, resolveExternalOcuBinary } from "./external.js";
 
 export { COMPUTER_MCP_NAME };
 
@@ -21,14 +20,16 @@ export async function computerLocallyEnabled(): Promise<boolean> {
 }
 
 /**
- * External-driver routing: Cua and OCU are independently installed; Frely
- * discovers and routes under the one computer surface (unlocked -> Cua,
- * locked -> OCU Locked Use). The OCU managed runtime remains the fallback
- * install path when no external OCU is present. Owner enablement of the
- * computer surface itself is the two-key rule checked by the toolset.
+ * External-driver routing: Cua and OCU are both independently installed by
+ * the owner; Frely only discovers, verifies and routes under the one
+ * computer surface (unlocked -> Cua, locked -> OCU Locked Use). Neither
+ * driver is downloaded, installed or updated by Frely, and there is no
+ * managed fallback: a missing driver is an install-guidance error from
+ * the router. Owner enablement of the computer surface itself is the
+ * two-key rule checked by the toolset.
  */
 export function createRoutingBackend(): RoutingBackend {
-  const ocu = new StdioOcuBackend(ocuBinaryPath(), ensureReachableOcuRuntime);
+  const ocu = new StdioOcuBackend(() => ensureExternalOcuBinary());
   let cuaBackend: CuaBackend | undefined;
   const routing = new RoutingBackend({
     ocu,
@@ -47,7 +48,7 @@ export function createRoutingBackend(): RoutingBackend {
         ...(runtime && runtime.version !== "unknown" ? { version: runtime.version } : {}),
         enabled: true,
         permissions: {},
-        ...(runtime ? { binary: runtime.binary } : {}),
+        ...(runtime?.binary ? { binary: runtime.binary } : {}),
       };
       return { cua, ocu: ocuStatus };
     },
@@ -59,15 +60,18 @@ export function createRoutingBackend(): RoutingBackend {
   return routing;
 }
 
-/** The runtime is installed on first use (pinned download, checksum verified), so turning computer use on from the web is enough. */
+/** Drivers are externally installed and discovered per call, so installing one needs no restart. */
 export function createComputerToolset(): ComputerToolset {
   return new ComputerToolset({
-    backend: process.platform === "darwin" ? createRoutingBackend() : new StdioOcuBackend(ocuBinaryPath(), ensureReachableOcuRuntime),
+    backend: process.platform === "darwin" ? createRoutingBackend() : new StdioOcuBackend(() => ensureExternalOcuBinary()),
     isLocallyEnabled: computerLocallyEnabled,
     enforceReviewedArguments: process.platform === "darwin",
     ...(process.platform === "darwin"
       ? { prepareLockedUse: () => prepareLockedUseLease(), lockedUseProbe: () => probeLockedUseLease() }
-      : { runDoctor: async () => runOcuDoctor(await reachableOcuBinary() ?? undefined) }),
+      : { runDoctor: async () => {
+          const binary = await resolveExternalOcuBinary();
+          if (binary) await runOcuDoctor(binary);
+        } }),
   });
 }
 
