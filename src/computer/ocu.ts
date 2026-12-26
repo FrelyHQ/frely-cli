@@ -199,6 +199,20 @@ export function needsPermissionText(text: string): boolean {
  * Permissions belong to the exact externally installed app, so the binary
  * must be the discovered/verified copy, never a Frely-managed one.
  */
+/** Parses the passive macOS `doctor --json` probe into routing permissions.
+ * Unknown fields stay undefined (unknown is not a blocker). */
+export function parseOcuDoctorPermissions(raw: string): { accessibility?: boolean; screenRecording?: boolean } {
+  try {
+    const start = raw.indexOf("{");
+    if (start < 0) return {};
+    const row = JSON.parse(raw.slice(start)) as Record<string, unknown>;
+    return {
+      ...(typeof row.accessibilityTrusted === "boolean" ? { accessibility: row.accessibilityTrusted } : {}),
+      ...(typeof row.screenCaptureGranted === "boolean" ? { screenRecording: row.screenCaptureGranted } : {}),
+    };
+  } catch { return {}; }
+}
+
 export async function runOcuDoctor(binary: string): Promise<string> {
   await access(binary).catch(() => { throw new OcuNotInstalledError(`expected ${binary}`); });
   if (process.platform === "darwin") {

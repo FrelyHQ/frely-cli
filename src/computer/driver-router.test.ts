@@ -8,6 +8,8 @@ import {
   type DriverStatus,
 } from "./driver-router.js";
 import { CuaBackend, discoverCua, parseCuaPermissions, parseCuaVersion } from "./cua.js";
+import { parseOcuDoctorPermissions } from "./ocu.js";
+import { lockedUseReadiness, type LockedUseStatus } from "./locked-use.js";
 import { RoutingBackend } from "./routing-backend.js";
 import type { OcuBackend, OcuResult } from "./ocu.js";
 
@@ -210,4 +212,76 @@ test("CuaBackend maps unified tools to cua-driver calls with session tokens", as
   const press = seen.find((entry) => entry.name === "press_key")!;
   assert.equal(press.args.key, "s");
   assert.deepEqual(press.args.modifiers, ["command"]);
+});
+
+test("locked with known-not-ready Locked Use fails fast, unknown dispatches", () => {
+  const notReady = routeDriver({
+    lockState: "locked", cua: cuaOk,
+    ocu: { ...ocuOk, lockedUse: { ready: false, detail: "broker waits for a manual unlock" } },
+  });
+  assert.equal(notReady.ok, false);
+  assert.equal(notReady.error?.code, "locked_use_not_ready");
+  assert.match(notReady.error!.message, /manual unlock/);
+  assert.match(notReady.error!.guidance, /Unlock the Mac once by hand/);
+  const unknown = routeDriver({ lockState: "locked", cua: cuaOk, ocu: ocuOk });
+  assert.equal(unknown.driver, "ocu");
+  assert.match(unknown.warnings.join(" "), /readiness unknown/);
+  const ready = routeDriver({
+    lockState: "locked", cua: cuaOk, ocu: { ...ocuOk, lockedUse: { ready: true } },
+  });
+  assert.equal(ready.driver, "ocu");
+  assert.doesNotMatch(ready.warnings.join(" "), /readiness/);
+});
+
+test("unlocked warns before locking when Locked Use is not ready", () => {
+  const decision = routeDriver({
+    lockState: "unlocked", cua: cuaOk,
+    ocu: { ...ocuOk, lockedUse: { ready: false, detail: "client not approved" } },
+  });
+  assert.equal(decision.driver, "cua");
+  assert.match(decision.warnings.join(" "), /Locked Use is not ready.*client not approved/);
+  // OCU stays usable unlocked without a lease (single-driver degradation).
+  const ocuOnly = routeDriver({
+    lockState: "unlocked", cua: absent("cua"),
+    ocu: { ...ocuOk, lockedUse: { ready: false } },
+  });
+  assert.equal(ocuOnly.driver, "ocu");
+});
+
+test("OCU doctor probe parses into routing permissions", () => {
+  assert.deepEqual(
+    parseOcuDoctorPermissions('{"accessibilityTrusted":true,"allGranted":false,"screenCaptureGranted":false}'),
+    { accessibility: true, screenRecording: false },
+  );
+  assert.deepEqual(parseOcuDoctorPermissions("not json"), {});
+  assert.deepEqual(parseOcuDoctorPermissions('{"platform":"macos"}'), {});
+});
+
+test("lockedUseReadiness: ready only on full positive evidence", () => {
+  const base: LockedUseStatus = {
+    stage: "enabled", enabled: true, available: true, sessionState: "unlocked",
+    clientApproved: true, brokerInstalled: true, pluginInstalled: true, blockers: [],
+  };
+  assert.deepEqual(lockedUseReadiness(null), {});
+  assert.deepEqual(lockedUseReadiness(base), { ready: true });
+  const parked = lockedUseReadiness({ ...base, available: false, blockers: ["lease never unlocked"] });
+  assert.equal(parked.ready, false);
+  assert.match(parked.detail!, /lease never unlocked/);
+  assert.equal(lockedUseReadiness({ ...base, enabled: false, available: false }).ready, false);
+  assert.match(lockedUseReadiness({ ...base, clientApproved: false }).detail!, /client not approved/);
+});
+
+test("CuaBackend list_apps is one app per line (blocked-line redaction safe)", async () => {
+  const run = async (): Promise<string> => JSON.stringify({
+    apps: [
+      { name: "Calculator", bundle_id: "com.apple.calculator", pid: 38884, running: true },
+      { name: "Terminal", bundle_id: "com.apple.Terminal", pid: 999, running: true },
+      { name: "Finder", bundle_id: "com.apple.finder", pid: 677, running: true },
+    ],
+  });
+  const backend = new CuaBackend("/fake/cua-driver", { run, session: "test-session" });
+  const result = await backend.callTool("list_apps", {});
+  const lines = (result.content[0]?.text ?? "").split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[0]!, /Calculator \(com\.apple\.calculator\) pid=38884 running/);
 });

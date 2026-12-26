@@ -161,8 +161,21 @@ export class CuaBackend implements OcuBackend {
       content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
     });
     switch (name) {
-      case "list_apps":
-        return text(await this.call("list_apps", {}));
+      case "list_apps": {
+        // One app per line, like OCU: the toolset redacts blocked-app
+        // lines, and a single-line JSON blob mentioning one blocked app
+        // would be redacted whole (observed live: empty list_apps).
+        const listed = await this.call("list_apps", {});
+        const apps = Array.isArray(listed.apps) ? listed.apps as Record<string, unknown>[] : [];
+        if (!apps.length) return text(listed);
+        return text(apps.map((a) => {
+          const name = typeof a.name === "string" ? a.name : "unknown";
+          const bundle = typeof a.bundle_id === "string" ? ` (${a.bundle_id})` : "";
+          const pid = typeof a.pid === "number" && a.pid > 0 ? ` pid=${a.pid}` : "";
+          const running = a.running === true ? " running" : "";
+          return `${name}${bundle}${pid}${running}`;
+        }).join("\n"));
+      }
       case "list_windows": {
         const listed = await this.call("list_windows", { app });
         return text(listed.windows ?? listed);

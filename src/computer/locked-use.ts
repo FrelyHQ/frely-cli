@@ -217,6 +217,23 @@ export async function fetchLockedUseStatus(binary: string): Promise<LockedUseSta
   return applyLeaseProbe(status, probe, lockedSinceMs);
 }
 
+/** Routing readiness from the (lease-probe-folded) status. Unknown when
+ * the status could not be read; false only on positive evidence. */
+export function lockedUseReadiness(status: LockedUseStatus | null): { ready?: boolean; detail?: string } {
+  if (!status) return {};
+  if (status.enabled && status.available && status.clientApproved && status.brokerInstalled && status.pluginInstalled && status.blockers.length === 0) {
+    return { ready: true };
+  }
+  const parts: string[] = [];
+  if (!status.enabled) parts.push("Locked Use not enabled");
+  else if (!status.available) parts.push("Locked Use enabled but not available");
+  if (!status.brokerInstalled) parts.push("broker not installed");
+  if (!status.pluginInstalled) parts.push("authorization plugin not installed");
+  if (!status.clientApproved) parts.push("client not approved");
+  parts.push(...status.blockers);
+  return { ready: false, detail: parts.join("; ") || `stage=${status.stage}` };
+}
+
 export function lockedUseBlocker(status: LockedUseStatus | null): string | null {
   if (!status) return null;
   if (status.sessionState === "locked" && status.leaseProbe?.outcome === "never-unlocked" && !status.available) {

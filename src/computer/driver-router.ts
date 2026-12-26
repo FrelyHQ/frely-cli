@@ -42,6 +42,12 @@ export interface DriverStatus {
   daemonRunning?: boolean;
   permissions: DriverPermissions;
   binary?: string;
+  /** OCU only: Locked Use lease readiness. ready undefined = unknown
+   * (dispatch anyway; the toolset's lease guidance covers failure);
+   * ready false = known not ready (not enabled/available, blockers, or
+   * the current lock episode's lease already failed into
+   * awaitingManualUnlock), so a locked call would be doomed. */
+  lockedUse?: { ready?: boolean; detail?: string };
 }
 
 /**
@@ -64,7 +70,8 @@ export type RouterErrorCode =
   | "driver_below_min_version"
   | "permission_missing"
   | "driver_not_enabled"
-  | "daemon_not_running";
+  | "daemon_not_running"
+  | "locked_use_not_ready";
 
 export interface DriverIssue {
   driver: DriverId;
@@ -240,7 +247,21 @@ export function routeDriver(input: RouteInput): RouteDecision {
   });
 
   if (lock === "locked") {
+    if (ocu.usable && input.ocu.lockedUse?.ready === false) {
+      // Known-doomed lease: fail fast with the root cause instead of
+      // dispatching a call the broker will refuse without retrying.
+      const detail = input.ocu.lockedUse.detail ? ` ${input.ocu.lockedUse.detail}` : "";
+      return fail({
+        code: "locked_use_not_ready",
+        message: `The screen is locked and OCU Locked Use is not ready, so locked continuation cannot lease.${detail}`,
+        guidance: "Unlock the Mac once by hand, then GUI control works again (routing returns to Cua) and Locked Use can lease on the next lock. Before locking again, confirm Locked Use is enabled and pre-authorized (`frely doctor computer locked-use status --json` shows available=true with no blockers); retrying this call while locked will not help.",
+        driver: "ocu", issues,
+      });
+    }
     if (ocu.usable) {
+      if (input.ocu.lockedUse?.ready === undefined) {
+        warnings.push("OCU Locked Use lease readiness unknown; dispatching, lease failure guidance will surface if it cannot lease.");
+      }
       return select("ocu", bound === "ocu" ? "sticky" : bound === "cua" ? "switched_lock_change" : "preferred");
     }
     if (input.ocu.installed) {
@@ -258,6 +279,13 @@ export function routeDriver(input: RouteInput): RouteDecision {
       });
     }
     return fail(noDriver());
+  }
+
+  // Pre-lock readiness: warn while still unlocked so the owner can fix
+  // Locked Use before locking strands the task (design: confirm
+  // pre-authorization before the screen locks, not after).
+  if (lock === "unlocked" && input.ocu.installed && input.ocu.lockedUse?.ready === false) {
+    warnings.push(`OCU Locked Use is not ready${input.ocu.lockedUse.detail ? ` (${input.ocu.lockedUse.detail})` : ""}; if the screen locks now, locked continuation will fail until a manual unlock. Confirm enablement/pre-authorization before locking.`);
   }
 
   // Unlocked or unknown: stickiness first, then Cua preference, OCU fallback.
