@@ -49,7 +49,7 @@ export const CONTROLLER_USAGE = `Control your Frely devices from this computer.
     Durations (default is the narrowest): once = this command only (default with --command); lease = 15 minutes (default without a command);
     window = 12 hours; week = 7 days; long-term = authorization (until the device authorization ends; Cloud up to 1 year)
     or permanent (the owner may choose it for a narrow folder only; a strong factor — passkey or authenticator — is required, never an emailed code; --mode permanent is sent as authorization).
-    High-risk resources are capped at 12 hours by the server; the output names the actual mode when it caps or refuses a request.
+    High-risk resources are capped at 7 days by the server (no long-term); the output names the actual mode when it caps or refuses a request.
     Confirm choices: A once, E lease (15 minutes), B window (12 hours), F week (7 days), C authorization (long-term), D permanent (long-term, narrow folder only).
   frely file put <local file | device:path>... [--json]  Share one file or 2–20 files as one link; prints the link first
   frely file drop [<file>] [--shell sh|powershell]   Get a one-time command for a machine without Frely to upload a file to you (valid 30 minutes)
@@ -578,7 +578,7 @@ async function callCommand(args: string[], io: Output): Promise<number> {
  * The four authorization durations, plus `once` for a named command. Long-term has two spellings by resource:
  * `authorization` for ordinary resources (until the device authorization ends; Cloud up to 1 year) and
  * `permanent` for a narrow folder only, which needs a strong factor. The server enforces the high-risk
- * cap (12 hours); this CLI only suggests a mode and reports the actual mode the server answers with.
+ * cap (7 days, no long-term); this CLI only suggests a mode and reports the actual mode the server answers with.
  */
 export const PERMISSION_MODES = ["once", "lease", "window", "week", "authorization", "permanent"] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
@@ -638,14 +638,14 @@ function permissionModeNote(mode: PermissionMode, resolvedNote: string | undefin
   const lines: string[] = [];
   if (resolvedNote) lines.push(resolvedNote);
   if (result.isError === true) {
-    const capped = /cap|12 hours|high-risk/iu.test(resultText(result));
-    lines.push(`The server refused this request, so no duration was granted (requested mode: ${mode} — ${PERMISSION_MODE_LABELS[mode]}).${capped ? " High-risk resources are capped at 12 hours (window); ask again with --mode window or narrower." : ""}`);
+    const capped = /cap|7 days|high-risk/iu.test(resultText(result));
+    lines.push(`The server refused this request, so no duration was granted (requested mode: ${mode} — ${PERMISSION_MODE_LABELS[mode]}).${capped ? " High-risk resources are capped at 7 days (week); ask again with --mode week or narrower." : ""}`);
   } else if (actual !== undefined && actual !== mode) {
-    lines.push(`The server capped the duration: requested ${mode} (${PERMISSION_MODE_LABELS[mode]}), actual mode ${actual} (${PERMISSION_MODE_LABELS[actual]}). High-risk resources are capped at 12 hours (window).`);
+    lines.push(`The server capped the duration: requested ${mode} (${PERMISSION_MODE_LABELS[mode]}), actual mode ${actual} (${PERMISSION_MODE_LABELS[actual]}). High-risk resources are capped at 7 days (week).`);
   } else {
     lines.push(`Duration mode: ${actual ?? mode} (${PERMISSION_MODE_LABELS[actual ?? mode]}), as suggested to the owner; the owner can choose a narrower one.`);
   }
-  if (data?.capped === true && actual === undefined) lines.push("The server reports this duration was capped (high-risk resources are capped at 12 hours).");
+  if (data?.capped === true && actual === undefined) lines.push("The server reports this duration was capped (high-risk resources are capped at 7 days).");
   return lines.join("\n");
 }
 
