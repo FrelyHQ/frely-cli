@@ -105,16 +105,16 @@ test("permission durations: four tiers, narrowest default, long-term mapping by 
 });
 
 test("permission request shows the server cap and refusal instead of the requested mode", async () => {
-  const capped = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--mode", "week", "--no-wait"],
-    () => text("Approval required", { structuredContent: { status: "pending", shortCode: "QWERTY", mode: "window" } }));
+  const capped = await run(["permission", "request", "box", "--resource", "ssh", "--reason", "deploy", "--mode", "authorization", "--no-wait"],
+    () => text("Approval required", { structuredContent: { status: "pending", shortCode: "QWERTY", mode: "week" } }));
   assert.equal(capped.code, EXIT.approval);
-  assert.match(capped.err, /capped the duration: requested week \(7 days\), actual mode window \(12 hours\)/u);
+  assert.match(capped.err, /capped the duration: requested authorization .* actual mode week \(7 days\)/u);
   const refused = await run(["permission", "request", "box", "--resource", "unsandboxed", "--reason", "x", "--mode", "authorization", "--no-wait"],
-    () => text("High-risk resources are capped at 12 hours.", { isError: true, structuredContent: { status: "error" } }));
+    () => text("High-risk resources are capped at 7 days.", { isError: true, structuredContent: { status: "error" } }));
   assert.equal(refused.code, EXIT.tool);
-  assert.match(refused.out, /capped at 12 hours/u);
+  assert.match(refused.out, /capped at 7 days/u);
   assert.match(refused.err, /no duration was granted \(requested mode: authorization/u);
-  assert.match(refused.err, /--mode window or narrower/u);
+  assert.match(refused.err, /--mode week or narrower/u);
 });
 
 test("permission confirm takes every server choice letter and names its duration", async () => {
