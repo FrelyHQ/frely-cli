@@ -33,10 +33,13 @@ export interface LockedUseLeaseProbe {
   /** When the newest lease attempt ended (session-log mtime), ISO. */
   lastAttemptEndedAt: string;
   /** unlocked: the session reached unlocked under the shield. never-unlocked: the attempt
-   * ended with the session locked the whole time. incomplete: log has no terminal event. */
-  outcome: "unlocked" | "never-unlocked" | "incomplete";
+   * ended with the session locked the whole time. guardian-failed: the session unlocked, then
+   * the guardian lost display coverage (e.g. clamshell close) and relocked. incomplete: log
+   * has no terminal event. */
+  outcome: "unlocked" | "never-unlocked" | "guardian-failed" | "incomplete";
   ageSeconds: number;
   stopReason?: string;
+  coverageFailure?: string;
 }
 
 export function parseLockedUseStatus(raw: string): LockedUseStatus | null {
@@ -66,19 +69,23 @@ export function parseLockedUseSessionLog(content: string, endedAtMs: number, now
   let unlocked = false;
   let terminal = false;
   let stopReason: string | undefined;
+  let coverageFailure: string | undefined;
   for (const line of content.split("\n")) {
     if (!line.trim()) continue;
     let row: Record<string, unknown>;
     try { row = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
     if (row.event === "guardianState" && row.session === "unlocked") unlocked = true;
     if (row.event === "stopping" && typeof row.reason === "string") { terminal = true; stopReason = row.reason; }
+    if (row.event === "guardHealthFailure" && typeof row.coverageFailure === "string") coverageFailure = row.coverageFailure;
     if (row.event === "lockConfirmed" || row.event === "guardianReleaseAcknowledged") terminal = true;
   }
   return {
     lastAttemptEndedAt: new Date(endedAtMs).toISOString(),
-    outcome: unlocked ? "unlocked" : terminal ? "never-unlocked" : "incomplete",
+    outcome: stopReason === "guardianFailure" || coverageFailure ? "guardian-failed"
+      : unlocked ? "unlocked" : terminal ? "never-unlocked" : "incomplete",
     ageSeconds: Math.max(0, Math.round((nowMs - endedAtMs) / 1000)),
     ...(stopReason ? { stopReason } : {}),
+    ...(coverageFailure ? { coverageFailure } : {}),
   };
 }
 
@@ -132,7 +139,7 @@ export async function screenLockedSince(): Promise<number | null> {
 /** True when the newest failed attempt belongs to the current lock episode: after the screen
  * locked (1-minute slack for clock/log granularity), or, without a lock timestamp, recent. */
 export function leaseFailureIsCurrent(probe: LockedUseLeaseProbe | null | undefined, lockedSinceMs: number | null): boolean {
-  if (!probe || probe.outcome !== "never-unlocked") return false;
+  if (!probe || (probe.outcome !== "never-unlocked" && probe.outcome !== "guardian-failed")) return false;
   if (lockedSinceMs !== null) return Date.parse(probe.lastAttemptEndedAt) >= lockedSinceMs - 60_000;
   return probe.ageSeconds < 2 * 60 * 60;
 }
@@ -140,6 +147,11 @@ export function leaseFailureIsCurrent(probe: LockedUseLeaseProbe | null | undefi
 export const LOCKED_USE_LEASE_FAILED_BLOCKER =
   "The last Locked Use lease attempt never unlocked the screen (the guardian could not trigger the lock-screen authentication UI); " +
   "the broker then waits for a manual unlock and does not retry, so GUI control will keep failing until the Mac is unlocked once by hand.";
+export const LOCKED_USE_GUARDIAN_FAILED_BLOCKER =
+  "The last Locked Use lease unlocked, then the guardian lost display coverage and relocked " +
+  "(activeDisplayCountUnavailable, e.g. the lid was closed / display turned off); the broker then " +
+  "waits for a manual unlock and does not retry on its own. Open the lid or connect a display, " +
+  "then retry: Frely re-runs the display-wake prepare and restarts the upstream process between attempts.";
 
 /** Folds lease evidence into the upstream static status so doctor stops reporting a false
  * available=true while the broker is parked in awaitingManualUnlock. */
@@ -149,7 +161,8 @@ export function applyLeaseProbe(status: LockedUseStatus, probe: LockedUseLeasePr
   return {
     ...status,
     leaseProbe: probe,
-    ...(failed ? { available: false, blockers: [...status.blockers, LOCKED_USE_LEASE_FAILED_BLOCKER] } : {}),
+    ...(failed ? { available: false, blockers: [...status.blockers,
+      probe.outcome === "guardian-failed" ? LOCKED_USE_GUARDIAN_FAILED_BLOCKER : LOCKED_USE_LEASE_FAILED_BLOCKER] } : {}),
   };
 }
 
@@ -159,7 +172,12 @@ export function lockedUseUnavailableText(text: string): boolean {
 
 /** Explicit replacement for the upstream generic error, with the lease evidence when known. */
 export function lockedUseUnavailableMessage(probe?: LockedUseLeaseProbe | null, currentEpisode = true): string {
-  const evidence = probe && probe.outcome === "never-unlocked"
+  const evidence = probe && probe.outcome === "guardian-failed"
+    ? ` The last lease attempt unlocked, then the guardian lost display coverage` +
+      `${probe.coverageFailure ? ` (${probe.coverageFailure})` : ""} and relocked at ${probe.lastAttemptEndedAt} (${probe.ageSeconds}s ago); ` +
+      "this is the clamshell/display-off case, not a permission failure. Open the lid or connect a display, then retry; " +
+      "Frely re-runs the display-wake prepare and restarts the upstream process between attempts. If it still fails, unlock once by hand."
+    : probe && probe.outcome === "never-unlocked"
     ? ` The last lease attempt ended at ${probe.lastAttemptEndedAt} (${probe.ageSeconds}s ago) without ever unlocking the screen; ` +
       (currentEpisode
         ? "the Locked Use broker then waits for a manual unlock (awaitingManualUnlock) and does not retry, so retrying this call will not help."
@@ -197,8 +215,12 @@ export async function prepareLockedUseLease(deps: LockedUsePrepareDeps = prepare
   const lockedSinceMs = await deps.lockedSince().catch(() => null);
   if (lockedSinceMs === null) return false;
   const probe = await deps.probe().catch(() => null);
-  if (leaseFailureIsCurrent(probe, lockedSinceMs)) return false;
-  if (probe && Date.parse(probe.lastAttemptEndedAt) >= lockedSinceMs - 60_000) return false;
+  // A guardian display-coverage failure is transient (lid reopened / display back): let the
+  // display-wake prepare run again so the retry can present the authentication UI. A
+  // never-unlocked failure means the broker is parked; sleeping again cannot help.
+  if (probe?.outcome !== "guardian-failed" && leaseFailureIsCurrent(probe, lockedSinceMs)) return false;
+  if (probe && probe.outcome !== "guardian-failed" &&
+      Date.parse(probe.lastAttemptEndedAt) >= lockedSinceMs - 60_000) return false;
   await deps.sleepDisplay().catch(() => undefined);
   await deps.wait(1_200);
   return true;
@@ -219,8 +241,11 @@ export async function fetchLockedUseStatus(binary: string): Promise<LockedUseSta
 
 export function lockedUseBlocker(status: LockedUseStatus | null): string | null {
   if (!status) return null;
-  if (status.sessionState === "locked" && status.leaseProbe?.outcome === "never-unlocked" && !status.available) {
-    return `Blocker: ${LOCKED_USE_LEASE_FAILED_BLOCKER} Last attempt ended ${status.leaseProbe.lastAttemptEndedAt} (${status.leaseProbe.ageSeconds}s ago).`;
+  if (status.sessionState === "locked" && !status.available &&
+      (status.leaseProbe?.outcome === "never-unlocked" || status.leaseProbe?.outcome === "guardian-failed")) {
+    const text = status.leaseProbe.outcome === "guardian-failed"
+      ? LOCKED_USE_GUARDIAN_FAILED_BLOCKER : LOCKED_USE_LEASE_FAILED_BLOCKER;
+    return `Blocker: ${text} Last attempt ended ${status.leaseProbe.lastAttemptEndedAt} (${status.leaseProbe.ageSeconds}s ago).`;
   }
   if (status.sessionState === "locked" && !status.available) {
     return "Blocker: the screen is locked and Locked Use is not available, so GUI control will fail. Unlock the Mac, or run `frely doctor computer locked-use enable` in a desktop terminal.";
@@ -235,7 +260,7 @@ export function formatLockedUse(status: LockedUseStatus | null): string {
     `    Components: broker ${status.brokerInstalled ? "installed" : "not installed"}, authorization plugin ${status.pluginInstalled ? "installed" : "not installed"}, client ${status.clientApproved ? "approved" : "not approved"}`,
   ];
   if (status.lease !== undefined) lines.push(`    Lease: ${JSON.stringify(status.lease)}`);
-  if (status.leaseProbe) lines.push(`    Lease probe: last attempt ended ${status.leaseProbe.lastAttemptEndedAt} (${status.leaseProbe.ageSeconds}s ago), outcome=${status.leaseProbe.outcome}${status.leaseProbe.stopReason ? `, stopReason=${status.leaseProbe.stopReason}` : ""}`);
+  if (status.leaseProbe) lines.push(`    Lease probe: last attempt ended ${status.leaseProbe.lastAttemptEndedAt} (${status.leaseProbe.ageSeconds}s ago), outcome=${status.leaseProbe.outcome}${status.leaseProbe.stopReason ? `, stopReason=${status.leaseProbe.stopReason}` : ""}${status.leaseProbe.coverageFailure ? `, coverageFailure=${status.leaseProbe.coverageFailure}` : ""}`);
   for (const blocker of status.blockers) lines.push(`    ${blocker}`);
   const blocker = lockedUseBlocker(status);
   if (blocker) lines.push(`  ${blocker}`);

@@ -52,6 +52,15 @@ const failedLog = [
   { event: "stopping", reason: "stopRequested" },
   { event: "lockConfirmed", shieldReleased: true },
 ].map((row) => JSON.stringify(row)).join("\n");
+const guardianFailedLog = [
+  { event: "preparing", seconds: 300 },
+  { event: "guardianState", phase: "shielding", session: "locked" },
+  { event: "guardianState", phase: "shielding", session: "unlocked" },
+  { event: "guardHealthFailure", coverageFailure: "activeDisplayCountUnavailable", coverageHealthy: false },
+  { event: "stopping", reason: "guardianFailure" },
+  { event: "guardianState", phase: "relocking", session: "locked", reason: "guardianFailure" },
+  { event: "lockConfirmed", shieldReleased: true },
+].map((row) => JSON.stringify(row)).join("\n");
 const unlockedLog = [
   { event: "preparing", seconds: 300 },
   { event: "guardianState", phase: "shielding", session: "locked" },
@@ -114,5 +123,32 @@ test("prepare sleeps the display only on the first attempt of a lock episode", a
   assert.equal(await prepareLockedUseLease(deps(failed)), false);
   // Unlocked: never touch the display.
   assert.equal(await prepareLockedUseLease(deps(null, null)), false);
+  assert.equal(sleeps, 1);
+});
+
+test("guardian display-coverage failure is a current failure, not a healthy unlock", async () => {
+  const status = parseLockedUseStatus(JSON.stringify({
+    stage: "enabled", enabled: true, available: true,
+    session: { state: "locked", userID: 501 }, clientApproved: true,
+    brokerInstalled: true, pluginInstalled: true, blockers: [],
+  }))!;
+  const lockedSince = Date.parse("2026-12-27T18:17:14.000Z");
+  const probe = parseLockedUseSessionLog(guardianFailedLog, lockedSince + 1_970_000, lockedSince + 2_000_000);
+  assert.equal(probe.outcome, "guardian-failed");
+  assert.equal(probe.coverageFailure, "activeDisplayCountUnavailable");
+  assert.equal(leaseFailureIsCurrent(probe, lockedSince), true);
+  const enriched = applyLeaseProbe(status, probe, lockedSince);
+  assert.equal(enriched.available, false);
+  assert.match(lockedUseBlocker(enriched)!, /lid was closed/);
+  assert.match(lockedUseUnavailableMessage(probe), /clamshell\/display-off/);
+  assert.match(formatLockedUse(enriched), /coverageFailure=activeDisplayCountUnavailable/);
+  // Self-recovery: after the display returns, prepare may run again this lock episode.
+  let sleeps = 0;
+  assert.equal(await prepareLockedUseLease({
+    lockedSince: async () => lockedSince,
+    probe: async () => probe,
+    sleepDisplay: async () => { sleeps += 1; },
+    wait: async () => undefined,
+  }), true);
   assert.equal(sleeps, 1);
 });
