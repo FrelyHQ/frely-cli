@@ -176,7 +176,7 @@ test("services.register protocol: exact url/type/label, confirmation, repeat wit
   const controller = {
     async call(name: string, args: Record<string, unknown>) {
       calls.push({ name, args });
-      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      if (name === "approval") return { structuredContent: { status: "approved" }, content: [] };
       return (args.arguments as Record<string, unknown>).approvalCode === undefined ? needsApproval : { structuredContent: record, content: [] };
     },
   };
@@ -189,14 +189,14 @@ test("services.register protocol: exact url/type/label, confirmation, repeat wit
     id: record.serviceShareId, deviceId: "drd_x", type: "mcp", label: "docs-mcp",
     url: "http://127.0.0.1:8123", createdAt: "2026-12-20T00:00:00.000Z",
   });
-  assert.deepEqual(calls.map((call) => call.name), ["frely_api_call", "permission_status", "frely_api_call"]);
+  assert.deepEqual(calls.map((call) => call.name), ["frely_api_call", "approval", "frely_api_call"]);
   assert.deepEqual(calls[0]!.args, { tool: "services.register", arguments: { deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123" } });
   assert.deepEqual(calls[2]!.args, { tool: "services.register", arguments: { deviceId: "drd_x", type: "mcp", label: "docs-mcp", url: "http://127.0.0.1:8123", approvalCode: "JKLMNPQR" } });
   assert.equal(approvals.length, 1);
   // A record that names the id `id` instead (the account route's shape) is read the same way.
   const legacy = {
     async call(name: string) {
-      if (name === "permission_status") return { structuredContent: { status: "approved" }, content: [] };
+      if (name === "approval") return { structuredContent: { status: "approved" }, content: [] };
       return { structuredContent: { id: record.serviceShareId, deviceId: "drd_x", type: "mcp", label: "docs-mcp", createdAt: record.createdAt }, content: [] };
     },
   };
@@ -207,7 +207,7 @@ test("services.register protocol: exact url/type/label, confirmation, repeat wit
   let registers = 0;
   const denying = {
     async call(name: string) {
-      if (name === "permission_status") return { structuredContent: { status: "denied" }, content: [] };
+      if (name === "approval") return { structuredContent: { status: "denied" }, content: [] };
       registers += 1;
       return needsApproval;
     },

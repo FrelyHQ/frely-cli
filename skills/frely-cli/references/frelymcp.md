@@ -6,7 +6,7 @@ Read only when the request needs controlling another computer, Cloud MCPs, a con
 
 The steps above work without FrelyMCP. FrelyMCP is only needed to control another computer, use Cloud MCPs the user bought, drive a connected browser, or use Frely from a client with no shell (web ChatGPT or Claude).
 
-Check whether you already have it: your tool list has Frely tools such as `list_devices` or `frely_list`; or run `claude mcp list` (Claude Code) or `codex mcp list` (Codex) and look for `frely`.
+Check whether you already have it: your tool list has Frely tools such as `device` or `frely_api_list`; or run `claude mcp list` (Claude Code) or `codex mcp list` (Codex) and look for `frely`.
 
 If the user's request needs FrelyMCP and you do not have it, say so once in this conversation, in your own words: this needs Frely's remote connection, everything else already works, and setting it up takes one browser approval. Do nothing until the user agrees, and do not raise it again if they decline or when the request does not need it. If they agree:
 

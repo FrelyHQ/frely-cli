@@ -50,11 +50,11 @@ test("tool results map to the exit codes", () => {
   assert.equal(outcomeOf({ ...text("No device matches"), isError: true }).exitCode, EXIT.tool);
 });
 
-test("only a permission_status with wait=true gets the long timeout", () => {
+test("only an approval action=status with wait=true gets the long timeout", () => {
   const call = (name: string, args: object) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
-  assert.equal(holdsForWait(call("permission_status", { code: "ABCDEFGH", wait: true })), true);
-  assert.equal(holdsForWait(call("permission_status", { code: "ABCDEFGH" })), false);
-  assert.equal(holdsForWait(call("list_devices", { wait: true })), false);
+  assert.equal(holdsForWait(call("approval", { action: "status", code: "ABCDEFGH", wait: true })), true);
+  assert.equal(holdsForWait(call("approval", { action: "status", code: "ABCDEFGH" })), false);
+  assert.equal(holdsForWait(call("device", { action: "list", wait: true })), false);
   assert.equal(holdsForWait(undefined), false);
 });
 

@@ -12,7 +12,7 @@ MCP endpoint 使用账户级稳定地址，覆盖该账户下所有 MCP 授权�
 https://mcp.frely.cloud/mcp
 ```
 
-Relay 自己处理 `initialize` 与 `tools/list`，为每个设备工具注入必填参数 `device`（设备名或 id），`tools/call` 去掉该参数后转发给对应设备；另提供 `list_devices` 工具。设备不可达、授权过期等路由错误以工具错误（`isError`）返回。
+Relay 自己处理 `initialize` 与 `tools/list`，为每个设备工具注入必填参数 `device`（设备名或 id），`tools/call` 去掉该参数后转发给对应设备；另提供 `device` 工具（action=list/upgrade/doctor）。设备不可达、授权过期等路由错误以工具错误（`isError`）返回。
 
 地址不包含凭证。远程客户端通过 OAuth 访问该 resource。MCP 本机执行授权保留 90 天默认期限和 365 天上限。
 

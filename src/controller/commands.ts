@@ -170,11 +170,11 @@ async function devices(args: string[], io: Output): Promise<number> {
   if (prefill && !adding) throw new ControllerError("Use frely device add --prefill to generate a prefilled pairing code.", EXIT.cli);
   return withController(io, async (controller) => {
     // Older Relays mint an install token for addDevice. Never request one during a rolling upgrade.
-    const setupSchema = adding ? (await controller.tools()).find((tool) => tool.name === "list_devices")?.inputSchema : undefined;
+    const setupSchema = adding ? (await controller.tools()).find((tool) => tool.name === "device")?.inputSchema : undefined;
     const supportsPairing = setupSchema !== null && typeof setupSchema === "object" && "properties" in setupSchema
       && setupSchema.properties !== null && typeof setupSchema.properties === "object" && "prefillPairing" in setupSchema.properties;
     if (prefill && !supportsPairing) throw new ControllerError("Prefilled pairing is not enabled on this Frely server. Install the CLI and run frely link on to pair manually.", EXIT.tool);
-    const result = await controller.call("list_devices", adding && supportsPairing ? { addDevice: true, ...(prefill ? { prefillPairing: true } : {}) } : {});
+    const result = await controller.call("device", { action: "list", ...(adding && supportsPairing ? { addDevice: true, ...(prefill ? { prefillPairing: true } : {}) } : {}) });
     const outcome = outcomeOf(result);
     const data = resultData(result);
     const list = Array.isArray(data?.devices) ? data.devices as Array<Record<string, unknown>> : null;
@@ -680,7 +680,7 @@ async function permissionCommand(args: string[], io: Output): Promise<number> {
       throw new ControllerError("Usage: frely device permission confirm <code> [A|B|C|D|E|F]  (A once, E lease 15 minutes, B window 12 hours, F week 7 days, C authorization long-term, D permanent long-term narrow folder only)", EXIT.cli);
     }
     return withController(io, async (controller) => {
-      const result = await controller.call("confirm_permission", { code, ...(choice ? { choice } : {}) });
+      const result = await controller.call("approval", { action: "confirm", code, ...(choice ? { choice } : {}) });
       const outcome = outcomeOf(result);
       const mode = choice ? PERMISSION_CHOICES[choice as PermissionChoice] : undefined;
       const note = mode

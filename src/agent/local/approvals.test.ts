@@ -57,12 +57,12 @@ test("the relay's current answer carries an approval object, also inside a tool 
 test("at a terminal the request waits for the owner, and a declined site is left out", async () => {
   const { controller, calls } = fake({
     request_permission: [data({ status: "pending", shortCode: "ABCDEFGH", approveUrl: "https://frely.cloud/device?g=ABCDEFGH" }), data({ status: "pending", shortCode: "JKLMNPQR", approveUrl: "https://frely.cloud/device?g=JKLMNPQR" })],
-    permission_status: [data({ status: "pending" }), data({ status: "approved", mode: "window", expiresAt: "2026-10-29T12:00:00Z" }), data({ status: "denied" })],
+    approval: [data({ status: "pending" }), data({ status: "approved", mode: "window", expiresAt: "2026-10-29T12:00:00Z" }), data({ status: "denied" })],
   });
   const output = io(true);
   const gained = await approveSites(record(), output, { open: async () => controller, deviceId: async () => "dev_1", sleep: async () => undefined, pollMs: 1 });
   assert.deepEqual(gained, { "pypi.org": "2026-10-29T12:00:00Z" });
-  assert.equal(calls.filter((call) => call.name === "permission_status").length, 3);
+  assert.equal(calls.filter((call) => call.name === "approval").length, 3);
   assert.match(output.lines.join(""), /api\.example\.com was declined; helper will run without it/u);
 });
 
