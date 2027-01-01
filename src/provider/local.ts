@@ -20,7 +20,7 @@ export interface LocalEndpointProbe {
   authRequired?: true;
 }
 
-/** Probes loopback OpenAI-compatible endpoints; a URL where nothing (usable) listens is left out. One implementation for `frely service share model` and the `local_models` device tool. */
+/** Probes loopback OpenAI-compatible endpoints; a URL where nothing (usable) listens is left out. One implementation for `frely service share model` and `port_share` type=model. */
 export async function probeLocalEndpoints(urls: readonly string[], timeoutMs: number, signal?: AbortSignal): Promise<LocalEndpointProbe[]> {
   const probed = await Promise.all(urls.map(async (url): Promise<LocalEndpointProbe[]> => {
     try {

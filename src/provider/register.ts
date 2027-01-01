@@ -16,7 +16,7 @@ export interface RegisterIo {
 
 /**
  * A LAN address is opened to this computer's background service (and, for a shared Provider, to the callers it serves), so the owner
- * confirms it in person: at the terminal, by typing yes. A remote session cannot answer, and the remote `local_models` tool never gets here.
+ * confirms it in person: at the terminal, by typing yes. A remote session cannot answer, and the remote `port_share` type=model tool never gets here.
  */
 export async function confirmLanEndpoint(baseUrl: string, io: RegisterIo): Promise<void> {
   if (!isLanBaseUrl(baseUrl)) return;

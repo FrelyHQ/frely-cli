@@ -30,7 +30,7 @@ test("twenty calls send no initialize and reuse pooled connections", async () =>
   const { server, url, seen, connections } = await relay((message) => ok(message, { content: [{ type: "text", text: "ok" }] }));
   try {
     const mcp = session(url);
-    for (let i = 0; i < 20; i++) await mcp.request("tools/call", { name: "list_devices", arguments: {} });
+    for (let i = 0; i < 20; i++) await mcp.request("tools/call", { name: "device", arguments: {} });
     assert.equal(seen.length, 20);
     assert.ok(seen.every((entry) => entry.method === "tools/call"));
     // Undici may open a second pooled socket while the first is being released; the point is reuse, not one socket per call.
@@ -40,11 +40,11 @@ test("twenty calls send no initialize and reuse pooled connections", async () =>
 });
 
 test("instructions send initialize once, however often they are asked for", async () => {
-  const { server, url, seen } = await relay((message) => ok(message, { instructions: "Call list_devices first." }));
+  const { server, url, seen } = await relay((message) => ok(message, { instructions: "Call device first." }));
   try {
     const mcp = session(url);
-    assert.equal(await mcp.instructions(), "Call list_devices first.");
-    assert.equal(await mcp.instructions(), "Call list_devices first.");
+    assert.equal(await mcp.instructions(), "Call device first.");
+    assert.equal(await mcp.instructions(), "Call device first.");
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.deepEqual(seen.map((entry) => entry.method), ["initialize", "notifications/initialized"]);
   } finally { server.closeAllConnections(); server.close(); }

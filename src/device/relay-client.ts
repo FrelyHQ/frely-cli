@@ -40,7 +40,6 @@ import { RelayMcpSession } from "../runtime/relay-mcp.js";
 import { CommandRecordStore, defaultRecordsPath } from "../runtime/command-records.js";
 import type { LocalMcpHub } from "../runtime/local-mcp.js";
 import type { LocalSkillHub } from "../runtime/local-skill.js";
-import type { LocalModelsHub } from "../provider/local-models.js";
 import { OWNER_HTTP_PREVIEW_CAPABILITY, createOwnerPreviewDaemon, ownerPreviewSigner } from "../share/owner-http-preview.js";
 import { loadOrCreateDeviceIdentity } from "./identity.js";
 import type { PortShareHub } from "../share/port-share.js";
@@ -81,8 +80,6 @@ export interface RelayServeOptions {
   localMcp?: LocalMcpHub;
   /** Device-local Agent Skills; who may read the global ones arrives on each mcp request (`localSkillAccess`). */
   localSkill?: LocalSkillHub;
-  /** Lets device MCP probe and share loopback model servers (the local_models tool). */
-  localModels?: LocalModelsHub;
   /** Lets the web page share an endpoint this device can reach (the relay-made port_share tool). */
   portShare?: PortShareHub;
   /** The relay-made `browser_takeover` tool and its frames. Default off. */
@@ -362,7 +359,6 @@ export async function serveDeviceRelay(options: RelayServeOptions): Promise<void
                 assertAuthorized: () => guard.assert(), signal: guard.controller.signal, log, records, ...(maintenance ? { maintenance } : {}),
                 ...(options.localMcp ? { localMcp: options.localMcp } : {}),
                 ...(options.localSkill ? { localSkill: options.localSkill } : {}),
-                ...(options.localModels ? { localModels: options.localModels } : {}),
                 ...(options.portShare ? { portShare: options.portShare } : {}),
                 ...(options.browserTakeover ? { browserTakeover: options.browserTakeover } : {}),
                 deviceAdmin,

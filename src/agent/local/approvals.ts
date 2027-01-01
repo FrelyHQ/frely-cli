@@ -15,7 +15,7 @@ export type ApprovalSubject = Pick<LocalAgentRecord, "slug" | "network" | "appro
   readonly command?: string;
 };
 
-/** The shape of FrelyMCP's request_permission / permission_status answers that this file reads. */
+/** The shape of FrelyMCP's request_permission / approval action=status answers that this file reads. */
 export interface ApprovalIo {
   err(text: string): void;
   /** A person is at the terminal and can be waited for. */

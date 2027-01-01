@@ -7,6 +7,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../runtime/mcp.js";
+import { createPortShareHub } from "../share/port-share.js";
 import { LocalModelAuthError } from "./local.js";
 import { createLocalModelsHub, localCallName, type LocalModelsHub } from "./local-models.js";
 import { isSupportedLocalModelName, saveLocalProvider } from "./state.js";
@@ -71,7 +72,7 @@ test("the hub refuses unsupported model names before it contacts Frely", async (
   await assert.rejects(() => createLocalModelsHub().share({ url: "http://127.0.0.1:1234/v1", models: ["org//bad"] }, new AbortController().signal), /not supported/u);
 });
 
-test("local_models is listed only when the daemon injects a hub, and its actions reach the hub", async () => {
+test("port_share type=model reaches the hub; no local_models tool is listed", async () => {
   const root = await mkdtemp(join(tmpdir(), "frely-cli-local-models-mcp-"));
   const calls: unknown[] = [];
   const hub: LocalModelsHub = {
@@ -79,7 +80,7 @@ test("local_models is listed only when the daemon injects a hub, and its actions
     async share(input) { calls.push(["share", input]); return { providerId: "prv_x", slot: "personal", models: input.models ?? [], notice: "n" }; },
   };
   const connect = async (withHub: boolean) => {
-    const server = await createMcpServer(root, withHub ? { localModels: hub } : {});
+    const server = await createMcpServer(root, withHub ? { portShare: createPortShareHub({ models: hub }) } : {});
     const client = new Client({ name: "t", version: "1" }, { capabilities: {} });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -88,26 +89,22 @@ test("local_models is listed only when the daemon injects a hub, and its actions
   const plain = await connect(false);
   const hidden = (await plain.client.listTools()).tools.map((tool) => tool.name);
   assert.ok(!hidden.includes("local_models"));
+  assert.ok(!hidden.includes("port_share"));
   const refused = await plain.client.callTool({ name: "local_models", arguments: { action: "list" } });
   assert.equal(refused.isError, true);
   await plain.client.close(); await plain.server.close();
 
   const withHub = await connect(true);
   try {
-    const tool = (await withHub.client.listTools()).tools.find((candidate) => candidate.name === "local_models");
-    assert.ok(tool);
-    assert.match(tool.description ?? "", /port_share type=model/u);
-    assert.match(tool.description ?? "", /Provider slot/u);
-    assert.match(tool.description ?? "", /models_list/u);
-    assert.deepEqual([tool.annotations?.readOnlyHint, tool.annotations?.openWorldHint], [false, true]);
-    await withHub.client.callTool({ name: "local_models", arguments: { action: "list", url: "http://127.0.0.1:1234/v1" } });
-    const shared = await withHub.client.callTool({ name: "local_models", arguments: { action: "share", url: "http://127.0.0.1:1234/v1", models: [" a/b ", ""], name: "Mine" } });
+    const names = (await withHub.client.listTools()).tools.map((tool) => tool.name);
+    assert.ok(names.includes("port_share"));
+    assert.ok(!names.includes("local_models"));
+    await withHub.client.callTool({ name: "port_share", arguments: { type: "model", action: "probe", url: "http://127.0.0.1:1234/v1" } });
+    const shared = await withHub.client.callTool({ name: "port_share", arguments: { type: "model", action: "share", url: "http://127.0.0.1:1234/v1", models: ["a/b"], name: "Mine" } });
     assert.deepEqual(JSON.parse((shared.content as Array<{ text: string }>)[0]!.text), { providerId: "prv_x", slot: "personal", models: ["a/b"], notice: "n" });
     assert.deepEqual(calls, [["list", "http://127.0.0.1:1234/v1"], ["share", { url: "http://127.0.0.1:1234/v1", origin: "agent", models: ["a/b"], name: "Mine" }]]);
-    const noUrl = await withHub.client.callTool({ name: "local_models", arguments: { action: "share" } });
+    const noUrl = await withHub.client.callTool({ name: "port_share", arguments: { type: "model", action: "share" } });
     assert.equal(noUrl.isError, true);
-    const badAction = await withHub.client.callTool({ name: "local_models", arguments: { action: "drop" } });
-    assert.equal(badAction.isError, true);
   } finally {
     await withHub.client.close(); await withHub.server.close();
     await rm(root, { recursive: true, force: true });

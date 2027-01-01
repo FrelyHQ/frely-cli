@@ -13,7 +13,7 @@ export class ControllerError extends Error {
 }
 
 const MCP_TIMEOUT_MS = 15_000;
-/** A permission_status with wait=true is held by the server for up to 50 seconds; the request must outlast that hold. */
+/** An approval action=status with wait=true is held by the server for up to 50 seconds; the request must outlast that hold. */
 const MCP_WAIT_TIMEOUT_MS = 65_000;
 
 /** A FreyMCP connection as the CLI uses it: the login's own token, no separate sign-in. */
@@ -83,14 +83,14 @@ async function refreshLoginMcpSession(): Promise<LoginMcpSession> {
   return { mcpUrl: frelyMcpUrl(config.instance), mcpToken: credential.mcpToken };
 }
 
-/** True for a permission_status call with wait=true, which the server holds open for up to 50 seconds before it answers. */
+/** True for an approval action=status call with wait=true, which the server holds open for up to 50 seconds before it answers. */
 export function holdsForWait(body: unknown): boolean {
-  if (typeof body !== "string" || !body.includes("permission_status")) return false;
+  if (typeof body !== "string" || !body.includes("\"approval\"")) return false;
   try {
     const messages = JSON.parse(body) as unknown;
     return (Array.isArray(messages) ? messages : [messages]).some((message) => {
-      const params = (message as { params?: { name?: unknown; arguments?: { wait?: unknown } } } | null)?.params;
-      return params?.name === "permission_status" && params.arguments?.wait === true;
+      const params = (message as { params?: { name?: unknown; arguments?: { action?: unknown; wait?: unknown } } } | null)?.params;
+      return params?.name === "approval" && params.arguments?.action === "status" && params.arguments?.wait === true;
     });
   } catch { return false; }
 }

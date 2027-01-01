@@ -16,7 +16,7 @@ const sleepFor = (ms: number) => new Promise<void>((done) => setTimeout(done, ms
 const STATUSES = new Set(["approved", "denied", "expired", "revoked", "used"]);
 
 /**
- * The one wait for every kind of approval: asks `permission_status` with wait=true, which holds each call until the owner answers (at most
+ * The one wait for every kind of approval: asks `approval` action=status with wait=true, which holds each call until the owner answers (at most
  * about 50 s), until the owner decides or `timeoutMs` has passed. It only reads; what to do after "approved" is up to the caller.
  */
 export async function waitForApproval(controller: Pick<Controller, "call">, ref: ApprovalRef, timeoutMs: number, options: ApprovalWaitOptions = {}): Promise<ApprovalOutcome> {
@@ -24,7 +24,7 @@ export async function waitForApproval(controller: Pick<Controller, "call">, ref:
   const deadline = now() + timeoutMs;
   for (;;) {
     const began = now();
-    const result = await controller.call("permission_status", { ...ref, wait: true });
+    const result = await controller.call("approval", { action: "status", ...ref, wait: true });
     const data = resultData(result);
     if (result.isError === true || !data) return { status: "error", data: null, message: resultText(result) || "The approval could not be checked." };
     const status = String(data.status);

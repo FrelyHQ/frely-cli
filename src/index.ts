@@ -1611,7 +1611,7 @@ async function main(): Promise<void> {
         }
         return report;
       };
-      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(localSkill ? { localSkill } : {}), ...(providerOnly ? {} : { localModels, portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
+      await serveDeviceRelay({ ...(workspace ? { workspace } : {}), ...(localMcp ? { localMcp } : {}), ...(localSkill ? { localSkill } : {}), ...(providerOnly ? {} : { portShare, ...(takeoverAvailable() ? { browserTakeover: createBrowserTakeoverHub() } : {}) }), capabilities, managedService: Boolean(serviceConfigHome), restartForUpdate: stop, restartForStuck: () => { process.exitCode = SERVICE_STUCK_EXIT_CODE; stop(); }, signal: controller.signal, log: (message) => process.stderr.write(`${message}\n`) });
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
@@ -1682,7 +1682,7 @@ async function main(): Promise<void> {
     workspace = login.workspace ?? workspace;
     days = login.days ?? days;
     const authorization = await startMcp({ ...(workspace ? { workspace } : {}), ...(days ? { days } : {}), ...(login.preset ? { preset: login.preset } : {}), notify });
-    if (login.preset) process.stderr.write("This computer now appears in your FrelyMCP device list (list_devices).\n");
+    if (login.preset) process.stderr.write("This computer now appears in your FrelyMCP device list (device action=list).\n");
     process.stderr.write("Note: Frely App is paused; link on does not install or launch it (its Pi Node stays off unless FRELY_APP_PI_NODE=1).\n");
     if (activeDataDir()) process.stderr.write(`No background service with --data-dir. Keep the device online with: frely --data-dir ${activeDataDir()} mcp serve\n`);
     const value = { deviceId: authorization.grant.deviceId, mcpUrl: authorization.mcpUrl, transport: "http", authentication: "oauth", workspace: authorization.grant.workspace, expiresAt: authorization.grant.expiresAt };

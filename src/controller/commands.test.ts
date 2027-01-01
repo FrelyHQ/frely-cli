@@ -13,7 +13,7 @@ const text = (value: unknown, extra: Partial<ToolResult> = {}): ToolResult => ({
 
 async function run(args: string[], reply: (name: string, input: Record<string, unknown>) => ToolResult, supportsPairing = true) {
   const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
-  const fake: Controller = { instructions: () => "Call list_devices first.", tools: async () => [{ name: "process", description: "Run things" }, { name: "read", annotations: { readOnlyHint: true } }, { name: "list_devices", inputSchema: { properties: supportsPairing ? { prefillPairing: {} } : {} } }], call: async (name, input) => { calls.push({ name, input }); return reply(name, input); }, close: async () => undefined };
+  const fake: Controller = { instructions: () => "Call device action=list first.", tools: async () => [{ name: "process", description: "Run things" }, { name: "read", annotations: { readOnlyHint: true } }, { name: "device", inputSchema: { properties: supportsPairing ? { prefillPairing: {} } : {} } }], call: async (name, input) => { calls.push({ name, input }); return reply(name, input); }, close: async () => undefined };
   const restore = useControllerOpener(async () => fake);
   let out = "", err = "";
   try {
@@ -32,14 +32,14 @@ test("devices prints a table", async () => {
 test("device add uses token-free setup unless a pending prefill is explicitly requested", async () => {
   const reply = () => text({ devices: [], setup: "Approve in Frely", setupCommands: [{ label: "macOS", command: "frely link on" }] });
   const normal = await run(["devices", "--add"], reply);
-  assert.deepEqual(normal.calls[0], { name: "list_devices", input: { addDevice: true } });
+  assert.deepEqual(normal.calls[0], { name: "device", input: { action: "list", addDevice: true } });
   assert.match(normal.out, /Approve in Frely/u);
   assert.match(normal.out, /frely link on/u);
   const optedIn = await run(["devices", "--add", "--prefill"], reply);
-  assert.deepEqual(optedIn.calls[0], { name: "list_devices", input: { addDevice: true, prefillPairing: true } });
+  assert.deepEqual(optedIn.calls[0], { name: "device", input: { action: "list", addDevice: true, prefillPairing: true } });
   assert.equal((await run(["devices", "--prefill"], reply)).code, EXIT.cli);
   const legacy = await run(["devices", "--add"], () => text({ devices: [] }), false);
-  assert.deepEqual(legacy.calls[0], { name: "list_devices", input: {} });
+  assert.deepEqual(legacy.calls[0], { name: "device", input: { action: "list" } });
   assert.match(legacy.out, /frely link on/u);
   const legacyPrefill = await run(["devices", "--add", "--prefill"], reply, false);
   assert.equal(legacyPrefill.code, EXIT.tool);
@@ -122,11 +122,11 @@ test("permission confirm takes every server choice letter and names its duration
   for (const [choice, mode] of Object.entries(PERMISSION_CHOICES)) {
     const result = await run(["permission", "confirm", "123456", choice], () => text("Approved"));
     assert.equal(result.code, EXIT.ok, choice);
-    assert.deepEqual(result.calls[0], { name: "confirm_permission", input: { code: "123456", choice } }, choice);
+    assert.deepEqual(result.calls[0], { name: "approval", input: { action: "confirm", code: "123456", choice } }, choice);
     assert.match(result.err, new RegExp(`Sent choice ${choice} = ${mode}`, "u"), choice);
   }
   const lower = await run(["permission", "confirm", "123456", "e"], () => text("Approved"));
-  assert.deepEqual(lower.calls[0]!.input, { code: "123456", choice: "E" });
+  assert.deepEqual(lower.calls[0]!.input, { action: "confirm", code: "123456", choice: "E" });
   assert.match(lower.err, /15 minutes/u);
   const permanent = await run(["permission", "confirm", "123456", "D"], () => text("An emailed code cannot grant permanent.", { isError: true }));
   assert.equal(permanent.code, EXIT.tool);
@@ -186,7 +186,7 @@ test("call takes a JSON object after --json, and a bare --json asks for the full
 
 test("tools prints the server's own instructions first", async () => {
   const result = await run(["tools"], () => text({}));
-  assert.ok(result.out.startsWith("Call list_devices first."));
+  assert.ok(result.out.startsWith("Call device action=list first."));
   assert.match(result.out, /read \[read\]/u);
 });
 
@@ -208,7 +208,7 @@ test("waiting for a permission: approved is 0, denied 2, expired or out of time 
 
 test("permission wait asks the server to hold the call and takes only an approval code", async () => {
   const byCode = await run(["permission", "wait", "abcd-efgh"], () => text("", { structuredContent: { status: "approved" } }));
-  assert.deepEqual(byCode.calls[0]!.input, { code: "ABCDEFGH", wait: true });
+  assert.deepEqual(byCode.calls[0]!.input, { action: "status", code: "ABCDEFGH", wait: true });
   assert.equal(byCode.code, EXIT.ok);
   assert.equal((await run(["permission", "wait", "cloud_confirm_0123"], () => text({}))).code, EXIT.cli);
 });
