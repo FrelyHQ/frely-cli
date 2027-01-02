@@ -53,6 +53,18 @@ export class RoutingBackend implements OcuBackend {
     this.backends[driver] = backend;
   }
 
+  /** Locked Use belongs to OCU, so the toolset's restart-between-retries must reach the
+   * OCU backend through this router; without it restart?.() was a no-op in production and
+   * the parked awaitingManualUnlock upstream process was never reset (td_1b7839d1). No OCU
+   * wired: no-op. Bound stays/becomes ocu: restart only happens on the locked retry path,
+   * and the retry must dispatch to the fresh OCU process without a spurious driver switch. */
+  async restart(): Promise<void> {
+    const ocu = this.backends.ocu;
+    if (!ocu) return;
+    this.bound = "ocu";
+    await ocu.restart?.();
+  }
+
   async listTools(): Promise<OcuTool[]> {
     const backend = this.backends.cua ?? this.backends.ocu;
     return backend ? backend.listTools() : [];

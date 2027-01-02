@@ -300,3 +300,30 @@ test("RoutingBackend blocks stale-reference calls after a switch until resnapsho
   assert.equal(click.isError, undefined);
   assert.deepEqual(ocu.calls, ["get_app_state", "click"]);
 });
+
+test("RoutingBackend.restart forwards to OCU only and binds ocu for the retry", async () => {
+  let cuaRestarts = 0;
+  let ocuRestarts = 0;
+  const cua = { ...fakeBackend(() => ({ content: [{ type: "text", text: "cua" }] })), restart: async () => { cuaRestarts += 1; } };
+  const ocu = { ...fakeBackend(() => ({ content: [{ type: "text", text: "ocu" }] })), restart: async () => { ocuRestarts += 1; } };
+  const router = new RoutingBackend({
+    cua, ocu,
+    discover: async () => ({ cua: cuaOk, ocu: ocuOk }),
+    lockState: async () => "locked",
+  });
+  await router.restart();
+  assert.equal(ocuRestarts, 1);
+  assert.equal(cuaRestarts, 0);
+  // The locked retry dispatches to the fresh OCU process with no spurious switch note.
+  const result = await router.callTool("list_windows", {});
+  assert.equal(result.content[0]?.text, "ocu");
+  assert.deepEqual(ocu.calls, ["list_windows"]);
+  // No OCU wired: restart is a no-op, not a throw.
+  const cuaOnly = new RoutingBackend({
+    cua,
+    discover: async () => ({ cua: cuaOk, ocu: absent("ocu") }),
+    lockState: async () => "unlocked",
+  });
+  await cuaOnly.restart();
+  assert.equal(cuaRestarts, 0);
+});

@@ -136,17 +136,27 @@ export async function screenLockedSince(): Promise<number | null> {
   return parseScreenLockedSince(stdout);
 }
 
+/** A failed lease stops counting as "current" after this long, even inside the same lock
+ * episode: without a TTL one failure (2026-12-29) parked Locked Use indefinitely, because
+ * every later call was blocked by the stale probe before a fresh lease could ever start
+ * (td_1b7839d1). After the TTL the next call dispatches again (restart + prepare + retry). */
+export const LEASE_FAILURE_TTL_SECONDS = 30 * 60;
+
 /** True when the newest failed attempt belongs to the current lock episode: after the screen
- * locked (1-minute slack for clock/log granularity), or, without a lock timestamp, recent. */
+ * locked (1-minute slack for clock/log granularity), or, without a lock timestamp, recent.
+ * Failures older than LEASE_FAILURE_TTL_SECONDS are never current. */
 export function leaseFailureIsCurrent(probe: LockedUseLeaseProbe | null | undefined, lockedSinceMs: number | null): boolean {
   if (!probe || (probe.outcome !== "never-unlocked" && probe.outcome !== "guardian-failed")) return false;
+  if (probe.ageSeconds > LEASE_FAILURE_TTL_SECONDS) return false;
   if (lockedSinceMs !== null) return Date.parse(probe.lastAttemptEndedAt) >= lockedSinceMs - 60_000;
   return probe.ageSeconds < 2 * 60 * 60;
 }
 
 export const LOCKED_USE_LEASE_FAILED_BLOCKER =
   "The last Locked Use lease attempt never unlocked the screen (the guardian could not trigger the lock-screen authentication UI); " +
-  "the broker then waits for a manual unlock and does not retry, so GUI control will keep failing until the Mac is unlocked once by hand.";
+  "the broker then waits for a manual unlock (awaitingManualUnlock) and does not retry on its own. " +
+  "Frely restarts the upstream process, re-runs the display-wake prepare and retries a fresh lease on the next computer call; " +
+  "if that still fails, unlock the Mac once by hand (open the lid or connect a display first if it is closed with no external display).";
 export const LOCKED_USE_GUARDIAN_FAILED_BLOCKER =
   "The last Locked Use lease unlocked, then the guardian lost display coverage and relocked " +
   "(activeDisplayCountUnavailable, e.g. the lid was closed / display turned off); the broker then " +
@@ -166,12 +176,53 @@ export function applyLeaseProbe(status: LockedUseStatus, probe: LockedUseLeasePr
   };
 }
 
+/** Whether routing may dispatch a locked call to OCU to attempt a lease. Component-complete
+ * (enabled + broker + plugin + client approved) is ready even when the lease probe folded
+ * available=false for a failed attempt: that failure is exactly what dispatching (restart +
+ * prepare + bounded retry) recovers from, so it must not pre-block the call as
+ * locked_use_not_ready forever (td_1b7839d1). A genuine component gap, or available=false
+ * for a reason other than the probe blockers, is still not ready. */
+export function lockedUseLeaseReady(status: LockedUseStatus): boolean {
+  if (!status.enabled || !status.brokerInstalled || !status.pluginInstalled || !status.clientApproved) return false;
+  if (status.sessionState !== "locked" || status.available) return true;
+  const probeBlockers = new Set([LOCKED_USE_LEASE_FAILED_BLOCKER, LOCKED_USE_GUARDIAN_FAILED_BLOCKER]);
+  const failedProbe = status.leaseProbe?.outcome === "never-unlocked" || status.leaseProbe?.outcome === "guardian-failed";
+  return failedProbe && status.blockers.every((blocker) => probeBlockers.has(blocker));
+}
+
 export function lockedUseUnavailableText(text: string): boolean {
   return /Locked Use is unavailable/iu.test(text);
 }
 
+/** What the bounded restart+prepare retry proved, by comparing the lease-probe timestamp
+ * before the call with the one after the retries: fresh-failure = a new lease attempt ran
+ * and still failed; no-new-lease = upstream never started one (parked state / stale cache). */
+export type LockedUseRetryOutcome = "fresh-failure" | "no-new-lease";
+
 /** Explicit replacement for the upstream generic error, with the lease evidence when known. */
-export function lockedUseUnavailableMessage(probe?: LockedUseLeaseProbe | null, currentEpisode = true): string {
+export function lockedUseUnavailableMessage(
+  probe?: LockedUseLeaseProbe | null,
+  currentEpisode = true,
+  retryOutcome?: LockedUseRetryOutcome,
+): string {
+  if (retryOutcome === "fresh-failure") {
+    return "Locked Use is unavailable: the screen is locked and the Locked Use lease did not unlock it. " +
+      "Frely restarted the upstream process, re-ran the display-wake prepare and retried; a fresh lease attempt " +
+      `${probe ? `ended at ${probe.lastAttemptEndedAt} (${probe.ageSeconds}s ago) ` : ""}` +
+      "and still did not unlock, so this is a current failure, not a stale cached one. " +
+      "If the lid is closed with no external display, open the lid or connect a display, then retry. " +
+      "Unlock the Mac once by hand, then GUI control works again (and Locked Use can lease on the next lock). " +
+      "Check `frely doctor computer locked-use status --json` for the lease probe; list_apps still works while locked.";
+  }
+  if (retryOutcome === "no-new-lease") {
+    return "Locked Use is unavailable: the screen is locked and the Locked Use lease did not unlock it. " +
+      "Frely restarted the upstream process, re-ran the display-wake prepare and retried, but no new lease attempt was logged" +
+      `${probe ? ` (the newest attempt still ended at ${probe.lastAttemptEndedAt}, ${probe.ageSeconds}s ago)` : ""}` +
+      ": the upstream broker never started a fresh lease, so its parked awaitingManualUnlock state / the old failure is what is answering. " +
+      "If the lid is closed with no external display, open the lid or connect a display, then retry. " +
+      "Unlock the Mac once by hand to clear the parked state, then GUI control works again (and Locked Use can lease on the next lock). " +
+      "Check `frely doctor computer locked-use status --json` for the lease probe; list_apps still works while locked.";
+  }
   const evidence = probe && probe.outcome === "guardian-failed"
     ? ` The last lease attempt unlocked, then the guardian lost display coverage` +
       `${probe.coverageFailure ? ` (${probe.coverageFailure})` : ""} and relocked at ${probe.lastAttemptEndedAt} (${probe.ageSeconds}s ago); ` +
@@ -219,7 +270,10 @@ export async function prepareLockedUseLease(deps: LockedUsePrepareDeps = prepare
   // display-wake prepare run again so the retry can present the authentication UI. A
   // never-unlocked failure means the broker is parked; sleeping again cannot help.
   if (probe?.outcome !== "guardian-failed" && leaseFailureIsCurrent(probe, lockedSinceMs)) return false;
-  if (probe && probe.outcome !== "guardian-failed" &&
+  // An attempt already ran this episode (e.g. it unlocked under the shield): no display
+  // sleep needed. Past the failure TTL this guard releases too, so an old never-unlocked
+  // failure cannot block prepare (and with it the fresh lease) indefinitely.
+  if (probe && probe.outcome !== "guardian-failed" && probe.ageSeconds <= LEASE_FAILURE_TTL_SECONDS &&
       Date.parse(probe.lastAttemptEndedAt) >= lockedSinceMs - 60_000) return false;
   await deps.sleepDisplay().catch(() => undefined);
   await deps.wait(1_200);
