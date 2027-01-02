@@ -137,6 +137,20 @@ export class ComputerToolset {
     return Boolean(result.isError && result.content.some((item) => item.type === "text" && lockedUseUnavailableText(item.text ?? "")));
   }
 
+  /** One backend attempt. The production OCU backend surfaces Locked Use unavailable as a
+   * thrown MCP error, not an isError result (observed 2027-01-02 on wyatt-mbp: instant
+   * unavailable, retry never ran); normalize that one error into a result so the retry
+   * loop and the outcome wording see it. Every other throw propagates unchanged. */
+  private async attemptCall(tool: string, sent: Record<string, unknown>, signal?: AbortSignal): Promise<OcuResult> {
+    try {
+      return await this.backend.callTool(tool, sent, signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!lockedUseUnavailableText(message)) throw error;
+      return { isError: true, content: [{ type: "text", text: message }] };
+    }
+  }
+
   /** Locked Use recovery with backoff: upstream can answer instant-unavailable without ever
    * starting a lease when its parked awaitingManualUnlock state survives a manual
    * unlock+relock (2026-12-25: fresh lock, no new session log, prepare's display sleep did
@@ -153,7 +167,7 @@ export class ComputerToolset {
     const probeBefore = tool === "list_apps" || !this.prepareLockedUse
       ? null
       : await this.lockedUseProbe?.().catch(() => null) ?? null;
-    let result = await this.backend.callTool(tool, sent, signal);
+    let result = await this.attemptCall(tool, sent, signal);
     if (tool === "list_apps" || !this.prepareLockedUse) return { result };
     let retried = false;
     for (const delay of this.lockedUseRetryDelaysMs) {
@@ -163,7 +177,7 @@ export class ComputerToolset {
       await this.backend.restart?.().catch(() => undefined);
       this.lastPrepare = Date.now();
       await this.prepareLockedUse().catch(() => undefined);
-      result = await this.backend.callTool(tool, sent, signal);
+      result = await this.attemptCall(tool, sent, signal);
     }
     if (!retried || !ComputerToolset.isLockedUseUnavailable(result) || !this.lockedUseProbe) return { result };
     const probeAfter = await this.lockedUseProbe().catch(() => null);
