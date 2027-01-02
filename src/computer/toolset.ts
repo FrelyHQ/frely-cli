@@ -3,7 +3,7 @@ import { downscalePng, pngSize } from "./image.js";
 import { needsPermissionText, type OcuBackend, type OcuContent, type OcuResult, type OcuTool } from "./ocu.js";
 import { appendComputerAudit, type ComputerAuditEntry } from "./state.js";
 import { checkedComputerArguments, computerToolContract } from "./contract.js";
-import { leaseFailureIsCurrent, lockedUseUnavailableMessage, lockedUseUnavailableText, type LockedUseLeaseProbe } from "./locked-use.js";
+import { leaseFailureIsCurrent, lockedUseUnavailableMessage, lockedUseUnavailableText, type LockedUseLeaseProbe, type LockedUseRetryOutcome } from "./locked-use.js";
 
 const COORDINATE_ARGS: Record<string, string[]> = { click: ["x", "y"], drag: ["from_x", "from_y", "to_x", "to_y"] };
 /** A relay frame is capped at 8 MiB including JSON and base64 overhead; stay well under it. */
@@ -109,7 +109,8 @@ export class ComputerToolset {
       }
       const sent = this.scaleCoordinates(tool, checked);
       if (tool !== "list_apps") await this.maybePrepareLockedUse();
-      const result = await this.guideLockedUse(this.guidePermission(await this.callWithLockedUseRetry(tool, sent, signal)));
+      const attempt = await this.callWithLockedUseRetry(tool, sent, signal);
+      const result = await this.guideLockedUse(this.guidePermission(attempt.result), attempt.retryOutcome);
       const shaped = tool === "list_apps" ? redactList(result) : this.shapeScreenshots(result, app);
       const lockedOut = shaped.isError && shaped.content.some((item) => item.type === "text" && lockedUseUnavailableText(item.text ?? ""));
       return finish(shaped, lockedOut ? "locked_use_unavailable" : undefined);
@@ -142,31 +143,46 @@ export class ComputerToolset {
    * not help). Restarting the upstream process is the cli-side reset; between attempts also
    * re-run prepare so the display wake presents the authentication UI to the fresh process.
    * Only retries the unavailable error, never a call that may have taken effect. */
-  private async callWithLockedUseRetry(tool: string, sent: Record<string, unknown>, signal?: AbortSignal): Promise<OcuResult> {
+  private async callWithLockedUseRetry(
+    tool: string,
+    sent: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ result: OcuResult; retryOutcome?: LockedUseRetryOutcome }> {
+    // Probe before the call so a still-unavailable result after the bounded retries can
+    // tell a fresh lease failure from upstream never starting a lease (stale parked state).
+    const probeBefore = tool === "list_apps" || !this.prepareLockedUse
+      ? null
+      : await this.lockedUseProbe?.().catch(() => null) ?? null;
     let result = await this.backend.callTool(tool, sent, signal);
-    if (tool === "list_apps" || !this.prepareLockedUse) return result;
+    if (tool === "list_apps" || !this.prepareLockedUse) return { result };
+    let retried = false;
     for (const delay of this.lockedUseRetryDelaysMs) {
-      if (!ComputerToolset.isLockedUseUnavailable(result)) return result;
+      if (!ComputerToolset.isLockedUseUnavailable(result)) return { result };
+      retried = true;
       await this.lockedUseRetryWait(delay).catch(() => undefined);
       await this.backend.restart?.().catch(() => undefined);
       this.lastPrepare = Date.now();
       await this.prepareLockedUse().catch(() => undefined);
       result = await this.backend.callTool(tool, sent, signal);
     }
-    return result;
+    if (!retried || !ComputerToolset.isLockedUseUnavailable(result) || !this.lockedUseProbe) return { result };
+    const probeAfter = await this.lockedUseProbe().catch(() => null);
+    const freshAttempt = probeAfter !== null &&
+      (probeBefore === null || Date.parse(probeAfter.lastAttemptEndedAt) > Date.parse(probeBefore.lastAttemptEndedAt));
+    return { result, retryOutcome: freshAttempt ? "fresh-failure" : "no-new-lease" };
   }
 
-  private async lockedUseMessage(): Promise<string> {
+  private async lockedUseMessage(retryOutcome?: LockedUseRetryOutcome): Promise<string> {
     const probe = await this.lockedUseProbe?.().catch(() => null) ?? null;
     const lockedSinceMs = await this.lockedUseLockedSince?.().catch(() => null) ?? null;
-    return lockedUseUnavailableMessage(probe, leaseFailureIsCurrent(probe, lockedSinceMs));
+    return lockedUseUnavailableMessage(probe, leaseFailureIsCurrent(probe, lockedSinceMs), retryOutcome);
   }
 
   /** Replaces the upstream generic Locked Use error with the lease evidence and the one
    * action that recovers (manual unlock); retrying cannot help while the broker is parked. */
-  private async guideLockedUse(result: OcuResult): Promise<OcuResult> {
+  private async guideLockedUse(result: OcuResult, retryOutcome?: LockedUseRetryOutcome): Promise<OcuResult> {
     if (!ComputerToolset.isLockedUseUnavailable(result)) return result;
-    return { isError: true, content: [{ type: "text", text: await this.lockedUseMessage() }] };
+    return { isError: true, content: [{ type: "text", text: await this.lockedUseMessage(retryOutcome) }] };
   }
 
   /** Rewrites the upstream "run open-computer-use doctor" error, which names a command that is not on PATH, and runs doctor for the user. */

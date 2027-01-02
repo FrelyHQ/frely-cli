@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyLeaseProbe, formatLockedUse, leaseFailureIsCurrent, lockedUseBlocker, lockedUseUnavailableMessage,
+  applyLeaseProbe, formatLockedUse, LEASE_FAILURE_TTL_SECONDS, leaseFailureIsCurrent, lockedUseBlocker,
+  lockedUseLeaseReady, lockedUseUnavailableMessage,
   parseLockedUseSessionLog, parseLockedUseStatus, parseScreenLockedSince, prepareLockedUseLease, runLockedUseCommand,
 } from "./locked-use.js";
 
@@ -151,4 +152,66 @@ test("guardian display-coverage failure is a current failure, not a healthy unlo
     wait: async () => undefined,
   }), true);
   assert.equal(sleeps, 1);
+});
+
+test("a lease failure older than the TTL no longer blocks prepare or availability (td_1b7839d1)", async () => {
+  const status = parseLockedUseStatus(JSON.stringify({
+    stage: "enabled", enabled: true, available: true,
+    session: { state: "locked", userID: 501 }, clientApproved: true,
+    brokerInstalled: true, pluginInstalled: true, blockers: [],
+  }))!;
+  const lockedSince = Date.parse("2026-12-29T10:00:00.000Z");
+  const ended = lockedSince + 60_000;
+  // At the TTL boundary the failure is still current; past it, it is stale history.
+  const atTtl = parseLockedUseSessionLog(failedLog, ended, ended + LEASE_FAILURE_TTL_SECONDS * 1000);
+  assert.equal(leaseFailureIsCurrent(atTtl, lockedSince), true);
+  const stale = parseLockedUseSessionLog(failedLog, ended, ended + (LEASE_FAILURE_TTL_SECONDS + 1) * 1000);
+  assert.equal(leaseFailureIsCurrent(stale, lockedSince), false);
+  assert.equal(applyLeaseProbe(status, stale, lockedSince).available, true);
+  // Prepare (display-wake) runs again for the stale failure, same lock episode.
+  let sleeps = 0;
+  assert.equal(await prepareLockedUseLease({
+    lockedSince: async () => lockedSince,
+    probe: async () => stale,
+    sleepDisplay: async () => { sleeps += 1; },
+    wait: async () => undefined,
+  }), true);
+  assert.equal(sleeps, 1);
+});
+
+test("lease-ready: probe failure alone still dispatches; component gaps do not", () => {
+  const status = parseLockedUseStatus(JSON.stringify({
+    stage: "enabled", enabled: true, available: true,
+    session: { state: "locked", userID: 501 }, clientApproved: true,
+    brokerInstalled: true, pluginInstalled: true, blockers: [],
+  }))!;
+  const lockedSince = Date.parse("2026-12-29T10:00:00.000Z");
+  const probe = parseLockedUseSessionLog(failedLog, lockedSince + 60_000, lockedSince + 120_000);
+  const enriched = applyLeaseProbe(status, probe, lockedSince);
+  assert.equal(enriched.available, false);
+  // The old failure must not pre-block dispatch: the call itself starts the fresh lease.
+  assert.equal(lockedUseLeaseReady(enriched), true);
+  assert.equal(lockedUseLeaseReady(status), true);
+  // Genuine component gaps stay not-ready.
+  assert.equal(lockedUseLeaseReady({ ...enriched, clientApproved: false }), false);
+  assert.equal(lockedUseLeaseReady({ ...enriched, brokerInstalled: false }), false);
+  assert.equal(lockedUseLeaseReady({ ...enriched, pluginInstalled: false }), false);
+  assert.equal(lockedUseLeaseReady({ ...enriched, enabled: false }), false);
+  // available=false for a non-probe reason stays not-ready.
+  assert.equal(lockedUseLeaseReady({ ...enriched, blockers: [...enriched.blockers, "upstream says no"] }), false);
+  assert.equal(lockedUseLeaseReady({ ...status, available: false }), false);
+});
+
+test("unavailable message distinguishes a fresh retry failure from no new lease", () => {
+  const probe = parseLockedUseSessionLog(failedLog, Date.parse("2026-12-29T10:01:00.000Z"), Date.parse("2026-12-29T10:02:00.000Z"));
+  const fresh = lockedUseUnavailableMessage(probe, true, "fresh-failure");
+  assert.match(fresh, /fresh lease attempt ended at 2026-12-29T10:01:00/);
+  assert.match(fresh, /current failure, not a stale cached one/);
+  assert.match(fresh, /open the lid or connect a display/);
+  assert.match(fresh, /Unlock the Mac once by hand|unlock the Mac once by hand/);
+  const parked = lockedUseUnavailableMessage(probe, true, "no-new-lease");
+  assert.match(parked, /no new lease attempt was logged/);
+  assert.match(parked, /awaitingManualUnlock/);
+  assert.match(parked, /open the lid or connect a display/);
+  assert.match(parked, /Unlock the Mac once by hand/);
 });

@@ -15,6 +15,8 @@ import { runComputerCommand } from "./command.js";
 import { addManualEntry, loadManualEntries, LocalMcpHub } from "../runtime/local-mcp.js";
 import { builtinLocalMcps } from "./builtin.js";
 import { MAC_OCU_SCOPED_ENV, OCU_MIN_VERSION, OcuNotInstalledError, StdioOcuBackend } from "./ocu.js";
+import { RoutingBackend } from "./routing-backend.js";
+import { applyLeaseProbe, lockedUseLeaseReady, parseLockedUseSessionLog, parseLockedUseStatus } from "./locked-use.js";
 
 test("blocklist covers terminals, password managers, OS prompts, settings and Frely, by name and bundle id", () => {
   for (const app of ["Terminal", "com.apple.Terminal", "iTerm2", "com.googlecode.iterm2", "Windows Terminal", "powershell.exe", "gnome-terminal", "1Password", "com.1password.1password", "Bitwarden", "KeePassXC", "Keychain Access", "SecurityAgent", "consent.exe", "System Settings", "com.apple.systempreferences", "Frely", "com.frely.app", "  TERMINAL  "]) {
@@ -378,4 +380,99 @@ test("Locked Use message does not claim parked broker for a pre-episode attempt"
   const result = await toolset.call("list_windows", { app: "Finder" });
   assert.match(result.content[0]!.text!, /predates the current lock/);
   assert.doesNotMatch(result.content[0]!.text!, /awaitingManualUnlock/);
+});
+
+test("old lease failure: locked call still dispatches through RoutingBackend and restart reaches OCU", async () => {
+  // Status as discover() sees it after applyLeaseProbe folded a current-episode failure.
+  const status = parseLockedUseStatus(JSON.stringify({
+    stage: "enabled", enabled: true, available: true,
+    session: { state: "locked", userID: 501 }, clientApproved: true,
+    brokerInstalled: true, pluginInstalled: true, blockers: [],
+  }))!;
+  const lockedSince = Date.parse("2026-12-29T10:00:00.000Z");
+  const probe = parseLockedUseSessionLog(
+    [{ event: "stopping", reason: "stopRequested" }, { event: "lockConfirmed" }]
+      .map((row) => JSON.stringify(row)).join("\n"),
+    lockedSince + 60_000, lockedSince + 120_000);
+  const enriched = applyLeaseProbe(status, probe, lockedSince);
+  assert.equal(enriched.available, false);
+  assert.equal(lockedUseLeaseReady(enriched), true);
+
+  let ocuCalls = 0;
+  let ocuRestarts = 0;
+  const ocu: OcuBackend = {
+    listTools: async () => TOOLS,
+    callTool: async () => {
+      ocuCalls += 1;
+      return ocuCalls < 2
+        ? { isError: true, content: [{ type: "text", text: "Locked Use is unavailable." }] }
+        : { content: [{ type: "text", text: "window ok" }] };
+    },
+    close: async () => undefined,
+    restart: async () => { ocuRestarts += 1; },
+  };
+  const routing = new RoutingBackend({
+    ocu,
+    discover: async () => ({
+      cua: { driver: "cua", installed: false, enabled: false, permissions: {} },
+      ocu: {
+        driver: "ocu", installed: true, version: "1.1.7", enabled: true,
+        permissions: { accessibility: true, screenRecording: true },
+        lockedUseReady: lockedUseLeaseReady(enriched),
+      },
+    }),
+    lockState: async () => "locked",
+  });
+  const toolset = new ComputerToolset({
+    backend: routing, isLocallyEnabled: async () => true, audit: async () => undefined,
+    prepareLockedUse: async () => undefined,
+    lockedUseProbe: async () => probe,
+    lockedUseLockedSince: async () => lockedSince,
+    lockedUseRetryDelaysMs: [1, 1],
+    lockedUseRetryWait: async () => undefined,
+  });
+  const result = await toolset.call("list_windows", { app: "Finder" });
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0]!.text!, /window ok/);
+  assert.equal(ocuCalls, 2);
+  assert.equal(ocuRestarts, 1);
+});
+
+test("retry outcome wording: fresh attempt vs no new lease, retries bounded", async () => {
+  const before = {
+    lastAttemptEndedAt: "2026-12-29T10:01:00.000Z", outcome: "never-unlocked" as const, ageSeconds: 86_400,
+  };
+  const run = async (after: typeof before) => {
+    let calls = 0;
+    let probes = 0;
+    const backend: OcuBackend = {
+      listTools: async () => [],
+      callTool: async () => {
+        calls += 1;
+        return { isError: true, content: [{ type: "text", text: "Locked Use is unavailable." }] };
+      },
+      close: async () => undefined,
+      restart: async () => undefined,
+    };
+    const toolset = new ComputerToolset({
+      backend, isLocallyEnabled: async () => true, audit: async () => undefined,
+      prepareLockedUse: async () => undefined,
+      // First probe is the pre-call snapshot; later probes see the post-retry state.
+      lockedUseProbe: async () => { probes += 1; return probes === 1 ? before : after; },
+      lockedUseRetryDelaysMs: [1, 1],
+      lockedUseRetryWait: async () => undefined,
+    });
+    const result = await toolset.call("list_windows", { app: "Finder" });
+    return { text: result.content[0]!.text!, calls };
+  };
+  const parked = await run(before);
+  assert.match(parked.text, /no new lease attempt was logged/);
+  assert.match(parked.text, /awaitingManualUnlock/);
+  assert.equal(parked.calls, 3); // 1 initial + 2 bounded retries, no storm
+  const fresh = await run({
+    lastAttemptEndedAt: "2027-01-02T02:00:00.000Z", outcome: "never-unlocked" as const, ageSeconds: 5,
+  });
+  assert.match(fresh.text, /fresh lease attempt ended at 2027-01-02T02:00:00/);
+  assert.match(fresh.text, /current failure, not a stale cached one/);
+  assert.equal(fresh.calls, 3);
 });
