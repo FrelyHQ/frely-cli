@@ -476,3 +476,59 @@ test("retry outcome wording: fresh attempt vs no new lease, retries bounded", as
   assert.match(fresh.text, /current failure, not a stale cached one/);
   assert.equal(fresh.calls, 3);
 });
+
+test("thrown Locked Use unavailable (production OCU shape) also retries via restart", async () => {
+  let calls = 0;
+  let restarts = 0;
+  const backend: OcuBackend = {
+    listTools: async () => [],
+    callTool: async () => {
+      calls += 1;
+      if (calls < 3) throw new Error("Locked Use is unavailable. Enable and validate it in Open Computer Use settings.");
+      return { content: [{ type: "text", text: "window ok" }] };
+    },
+    close: async () => undefined,
+    restart: async () => { restarts += 1; },
+  };
+  const toolset = new ComputerToolset({
+    backend, isLocallyEnabled: async () => true, audit: async () => undefined,
+    prepareLockedUse: async () => undefined,
+    lockedUseProbe: async () => ({
+      lastAttemptEndedAt: "2026-12-29T12:11:57.608Z", outcome: "guardian-failed" as const, ageSeconds: 312_592,
+    }),
+    lockedUseRetryDelaysMs: [1, 1],
+    lockedUseRetryWait: async () => undefined,
+  });
+  const result = await toolset.call("list_windows", { app: "Finder" });
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0]!.text!, /window ok/);
+  assert.equal(calls, 3);
+  assert.equal(restarts, 2);
+});
+
+test("thrown Locked Use unavailable exhausting retries reports no new lease", async () => {
+  let calls = 0;
+  const backend: OcuBackend = {
+    listTools: async () => [],
+    callTool: async () => {
+      calls += 1;
+      throw new Error("Locked Use is unavailable.");
+    },
+    close: async () => undefined,
+    restart: async () => undefined,
+  };
+  const probe = {
+    lastAttemptEndedAt: "2026-12-29T12:11:57.608Z", outcome: "guardian-failed" as const, ageSeconds: 312_592,
+  };
+  const toolset = new ComputerToolset({
+    backend, isLocallyEnabled: async () => true, audit: async () => undefined,
+    prepareLockedUse: async () => undefined,
+    lockedUseProbe: async () => probe,
+    lockedUseRetryDelaysMs: [1, 1],
+    lockedUseRetryWait: async () => undefined,
+  });
+  const result = await toolset.call("list_windows", { app: "Finder" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]!.text!, /no new lease attempt was logged/);
+  assert.equal(calls, 3);
+});
